@@ -56,9 +56,11 @@ jobs:
       - name: Zig tests
         run: zig build test --summary all
 
+      # package-lock.json is the reference install (it pins the ESLint the
+      # differential oracle uses); npm ci also fails if it drifts from package.json.
       - name: Install JS dependencies
         working-directory: js
-        run: bun install --frozen-lockfile
+        run: npm ci --no-audit --no-fund
 
       # Loads zig-out/lib/ez.node from the Build step.
       - name: JS unit tests
