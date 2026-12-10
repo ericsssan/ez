@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only the four parser corpora. The ESLint and plugin submodules are much
+      # larger and only the differential suite uses them.
+      - name: Fetch parser conformance corpora
+        run: >-
+          git submodule update --init --depth 1 --jobs 4
+          tests/conformance/test262-parser-tests
+          tests/conformance/test262
+          tests/conformance/babel
+          tests/conformance/typescript
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Matches minimum_zig_version in build.zig.zon.
+          version: 0.17.0
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+
+      # Default install step: the ez CLI, ez.node and bench_pool.
+      - name: Build
+        run: zig build --summary all
+
+      - name: Zig tests
+        run: zig build test --summary all
+
+      - name: Install JS dependencies
+        working-directory: js
+        run: bun install --frozen-lockfile
+
+      # Loads zig-out/lib/ez.node from the Build step.
+      - name: JS unit tests
+        run: bun test tests/unit
+
+      - name: Build parser conformance runners
+        run: zig build conformance-runners --summary all
+
+      - name: Parser conformance
+        run: scripts/check-parser-conformance.sh
