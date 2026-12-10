@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
         files.deinit(allocator);
     }
 
-    const base_dir = Io.Dir.cwd().openDir(io, cases_dir, .{}) catch {
+    const base_dir = Io.Dir.cwd().openDir(io, cases_dir, .{ .iterate = true }) catch {
         try stdout.print("Cannot open {s}\n", .{cases_dir});
         try stdout.flush();
         std.process.exit(1);
@@ -210,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
         baseline_names.deinit(allocator);
     }
     if (baselines_dir.len > 0) {
-        if (Io.Dir.cwd().openDir(io, baselines_dir, .{})) |bdir| {
+        if (Io.Dir.cwd().openDir(io, baselines_dir, .{ .iterate = true })) |bdir| {
             var biter = bdir.iterate();
             while (biter.next(io) catch null) |entry| {
                 if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".errors.txt")) {
@@ -732,7 +732,7 @@ fn walkTs(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, base_p
             const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
 
             if (entry.kind == .directory) {
-                const sub_dir = item.dir.openDir(io, entry.name, .{}) catch continue;
+                const sub_dir = item.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
                 try stack.append(allocator, .{ .dir = sub_dir, .path = try allocator.dupe(u8, full_path) });
             } else if (std.mem.endsWith(u8, entry.name, ".ts") or std.mem.endsWith(u8, entry.name, ".tsx")) {
                 try list.append(allocator, try allocator.dupe(u8, full_path));
