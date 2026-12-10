@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
         files.deinit(allocator);
     }
 
-    const base_dir = Io.Dir.cwd().openDir(io, fixtures_dir, .{}) catch {
+    const base_dir = Io.Dir.cwd().openDir(io, fixtures_dir, .{ .iterate = true }) catch {
         try stdout.print("Cannot open {s}\n", .{fixtures_dir});
         try stdout.flush();
         std.process.exit(1);
@@ -436,7 +436,7 @@ fn walkCollect(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, b
             const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
 
             if (entry.kind == .directory) {
-                const sub_dir = item.dir.openDir(io, entry.name, .{}) catch continue;
+                const sub_dir = item.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
                 try stack.append(allocator, .{ .dir = sub_dir, .path = try allocator.dupe(u8, full_path) });
             } else if (std.mem.eql(u8, entry.name, target_name)) {
                 try list.append(allocator, try allocator.dupe(u8, full_path));
