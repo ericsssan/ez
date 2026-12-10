@@ -69,9 +69,15 @@ jobs:
       - name: DEBUG per-file JS tests
         if: always()
         run: |
-          sw_vers 2>/dev/null || uname -a
-          bun -e 'const b = require("./zig-out/lib/ez.node"); console.log("ez.node loaded", Object.keys(b).length)'; echo "load exit=$?"
-          for f in tests/unit/*.test.js; do echo "== $f"; bun test "$f" 2>&1 | tail -15; echo "exit=${PIPESTATUS[0]}"; done
+          mkdir -p /tmp/bt && printf 'const {test,expect}=require("bun:test");\ntest("t",()=>expect(1).toBe(1));\n' > /tmp/bt/a.test.js
+          echo "== trivial test outside repo"; (cd /tmp/bt && bun test 2>&1 | tail -5); echo "exit=$?"
+          echo "== trivial test inside repo"; cp /tmp/bt/a.test.js tests/unit/zz-trivial.test.js; bun test tests/unit/zz-trivial.test.js 2>&1 | tail -5; echo "exit=${PIPESTATUS[0]}"
+          echo "== same, GITHUB_ACTIONS unset"; env -u GITHUB_ACTIONS -u CI bun test tests/unit/zz-trivial.test.js 2>&1 | tail -5; echo "exit=${PIPESTATUS[0]}"
+          echo "== config-loader test, GITHUB_ACTIONS unset"; env -u GITHUB_ACTIONS -u CI bun test tests/unit/config-loader.test.js 2>&1 | tail -8; echo "exit=${PIPESTATUS[0]}"
+          echo "== require modules"; bun -e 'require("./js/config-loader"); console.log("config-loader ok"); require("./js/api"); console.log("api ok")'; echo "exit=$?"
+          echo "== node require"; node -e 'require("./js/config-loader"); console.log("node config-loader ok")'; echo "exit=$?"
+          ls -la bunfig.toml js/bunfig.toml 2>&1; cat bunfig.toml 2>/dev/null
+          rm -f tests/unit/zz-trivial.test.js
 
       - name: Build parser conformance runners
         run: zig build conformance-runners --summary all
