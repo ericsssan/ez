@@ -3,8 +3,22 @@
 const { nodeView, _nodeViewRaw, NONE, effectiveTypeName, T, getChainExprIfOutermost } = require("./estree-adapter");
 const { RuleMetadataIndex, DEFAULT_STRATEGY } = require("./rule-metadata");
 
-// Rules verified to work with the native type facade. Exported for the
-// facade audit harness (ts_facade_runner.js); not used for runtime gating.
+// Rules verified to work with the native type facade (js/ts-type-facade.js) at
+// its current surface. When the caller did not say whether type information
+// was requested (`_typeInfoRequested === undefined`: the CLI and LSP, which
+// go through api.js), ONLY these get a real `parserServices.program`; every
+// other type-aware rule keeps `program: null` and skips gracefully — an
+// incomplete facade would otherwise turn a clean skip into a crash or a false
+// positive for rules calling checker methods we haven't implemented. Grow this
+// set as the facade gains surface and each rule is verified
+// (tests/ts_facade_runner.js, tests/differential/facade_audit.js).
+// Callers that pass languageOptions (the differential harness) gate on the
+// case's parserOptions instead; see `_parserOptionsHaveTypeInfo`.
+// Only rules whose report fires on a DEFINITE `any` (or that were audited at
+// 0 FP) are allowlisted: the native checker is incomplete (some refs resolve
+// to Unknown), so a rule that fires on "type is NOT X" would false-positive on
+// those. "fire on any" rules are robust because Unknown != Any → no spurious
+// report.
 const _TYPE_FACADE_RULES = new Set([
   "@typescript-eslint/no-unsafe-member-access",
   "@typescript-eslint/no-unsafe-assignment",
@@ -146,18 +160,45 @@ const _TYPE_FACADE_RULES = new Set([
   "@typescript-eslint/require-array-sort-compare",    // 8/16, 50% (PARTIAL: 0 FP; checker user-shadowed-Array guard fixed 2 FP)
   "@typescript-eslint/no-unnecessary-type-constraint", // 18/18, 100% (CLEAN: TSTypeParameterDeclaration via getAncestorsFor; arrow/method type_params materialized in Zig resolved_parents)
   "@typescript-eslint/no-unnecessary-qualifier",      // 5/9, 56% (PARTIAL: 0 FP; ESTree scope-manager namespace resolution; FN on dotted-ns/enum-member/import-alias)
-  // ── Batch: remaining @typescript-eslint corpus rules (not yet audited) ──
-  "@typescript-eslint/no-for-in-array",
-  "@typescript-eslint/no-unnecessary-type-parameters",
-  "@typescript-eslint/no-unsafe-unary-minus",
-  "@typescript-eslint/no-unused-private-class-members",
-  "@typescript-eslint/non-nullable-type-assertion-style",
-  "@typescript-eslint/only-throw-error",
-  "@typescript-eslint/prefer-for-of",
-  "@typescript-eslint/prefer-promise-reject-errors",
-  "@typescript-eslint/prefer-readonly-parameter-types",
-  "@typescript-eslint/prefer-return-this-type",
+  // Not yet audited, so deliberately NOT allowlisted (add once facade_audit
+  // shows 0 FP): no-for-in-array, no-unnecessary-type-parameters,
+  // no-unsafe-unary-minus, no-unused-private-class-members,
+  // non-nullable-type-assertion-style, only-throw-error, prefer-for-of,
+  // prefer-promise-reject-errors, prefer-readonly-parameter-types,
+  // prefer-return-this-type.
 ]);
+// Rule id whose create() (or, for allowlisted rules, visitor) is currently
+// executing. The `program` getter on the light parserServices consults this
+// when `_typeInfoRequested` is undefined: only an allowlisted rule reading
+// `parserServices.program` gets the native facade — everyone else gets null
+// and skips. Gating here (not via a getParserServices monkey-patch) is
+// required because that package blocks the deep import the patch needs AND
+// rules capture the function by value. Set around each rule's create() by the
+// runner, and around allowlisted rules' visitors by `_wrapVisitorsForFacade`.
+let _activeRuleId = null;
+
+// Allowlisted type-facade rules may read `parserServices.program` inside their
+// VISITORS (not just create()) — e.g. `checker.getTypeChecker()`,
+// `isBuiltinSymbolLike(services.program, …)`. `_activeRuleId` is set during
+// create() but reset before the walk, so wrap such a rule's handlers to
+// restore it for the duration of each visitor call. Only allowlisted rules are
+// wrapped, so the hot dispatch path and every other rule are untouched.
+function _wrapVisitorsForFacade(visitors, ruleId) {
+  if (!visitors || !_TYPE_FACADE_RULES.has(ruleId)) return visitors;
+  for (const k in visitors) {
+    const h = visitors[k];
+    if (typeof h === "function") {
+      visitors[k] = function _facadeRuleHandler(...a) {
+        const prev = _activeRuleId;
+        _activeRuleId = ruleId;
+        try { return h.apply(this, a); }
+        finally { _activeRuleId = prev; }
+      };
+    }
+  }
+  return visitors;
+}
+
 // Monkey-patch @typescript-eslint/utils' getParserServices so rules that gate
 // on parserServices.esTreeNodeToTSNodeMap (TS-aware rules with the
 // allowWithoutFullTypeInformation=true flag) can run against ez's light
@@ -278,8 +319,8 @@ function _makeLightParserServices(sourceCode) {
     // Type-aware rules see `program` only when the case requested type info
     // (projectService / project / program). When the runner explicitly marks
     // it absent, keep `program` null so type-aware rules (sonarjs, etc.) bail
-    // exactly like the oracle. `undefined` (non-differential entry points)
-    // preserves the facade's default-on behavior.
+    // exactly like the oracle. `undefined` (CLI / LSP) leaves the facade
+    // available; the `program` getter then restricts it to allowlisted rules.
     if (sourceCode._typeInfoRequested === false) { _facade = null; return null; }
     const mod = typeFacadeMod();
     if (!mod || !mod.isAvailable()) { _facade = null; return null; }
@@ -412,8 +453,17 @@ function _makeLightParserServices(sourceCode) {
     // Close hook used by the runner after each file's walk.
     __ez_closeFacade() { if (_facade) { try { _facade.close(); } catch {} } _facade = undefined; },
   };
+  // `program`: when the caller stated whether type info was requested
+  // (differential harness), openFacade() alone decides — every rule sees the
+  // facade iff the case asked for type info. When it is unknown (CLI / LSP),
+  // only an allowlisted rule that is currently running sees it; every other
+  // rule sees null and skips rather than hitting unimplemented facade surface.
   Object.defineProperty(base, "program", {
-    get() { const f = openFacade(); return f ? f.program : null; },
+    get() {
+      if (sourceCode._typeInfoRequested === undefined && !_TYPE_FACADE_RULES.has(_activeRuleId)) return null;
+      const f = openFacade();
+      return f ? f.program : null;
+    },
     enumerable: true, configurable: true,
   });
   return base;
@@ -5689,6 +5739,7 @@ class RuleContext {
     const sc = new SourceCode(ast, sourceText, effectiveSrcType, effectiveEcmaVer, options.envGlobals, lo?.globals ?? null);
     sc._globalReturn = !!(lo?.parserOptions?.ecmaFeatures?.globalReturn);
     sc._impliedStrict = !!(lo?.parserOptions?.ecmaFeatures?.impliedStrict);
+    sc._typeInfoRequested = options.typeInfoRequested;
     this.sourceCode = sc;
     if (options.parserServices) sc.parserServices = options.parserServices;
     sc._hasLiveParserServices = !!options.parserServices;
@@ -5740,9 +5791,11 @@ class RuleContext {
     // isRequiredParserServices bails otherwise. We mirror that so the light
     // facade's `program` is exposed ONLY when type info was requested,
     // matching the oracle (which has no type checker for plain-JS cases).
-    // Left undefined for non-differential entry points (LSP etc.) so they keep
-    // the facade's default-on behavior.
-    this.sourceCode._typeInfoRequested = _parserOptionsHaveTypeInfo(lo?.parserOptions);
+    // Computed once by runPlugins: `undefined` when the caller passed no
+    // languageOptions at all (CLI / LSP via api.js), which keeps the
+    // allowlist-gated facade; a boolean only for callers that describe the
+    // case's parserOptions (the differential harness).
+    this.sourceCode._typeInfoRequested = options.typeInfoRequested;
     if (options.parserServices) this.sourceCode.parserServices = options.parserServices;
     // Mirror of `parserServices != null` that the Proxy-wrapped value trips when
     // read via prop access. Lets buildVisitorMap skip empty-recipe rules on JS
@@ -6027,13 +6080,16 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       const fileCtx = Object.create(perRuleCtxs[pi]);
       fileCtx._onListeners = null; // own property — context.on() appends here, not to perRuleCtxs[pi]
       let visitors = null;
+      _activeRuleId = pluginRuleIds[pi]; // gate parserServices.program to this rule during create()
       try {
         if (globalThis.__EZ_BENCH_CREATE_COUNTER__) globalThis.__EZ_BENCH_CREATE_COUNTER__(pluginRuleIds[pi]);
         visitors = plugins[pi].create(fileCtx);
       } catch { /* empty-recipe match */ }
+      _activeRuleId = null;
       if (!visitors || typeof visitors !== 'object') visitors = {};
       // Merge context.on() listeners into visitors (used by unicorn / ESLint 9 rules).
       if (fileCtx._onListeners) Object.assign(visitors, fileCtx._onListeners);
+      _wrapVisitorsForFacade(visitors, pluginRuleIds[pi]);
       if (Object.keys(visitors).length === 0) {
         if (recipe.length !== 0) { mismatch = true; break; }
         continue;
@@ -6150,13 +6206,16 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     const recipe = [];
     let visitors;
     perRuleCtx._onListeners = null; // reset before create() so context.on() accumulates fresh
+    _activeRuleId = ruleId; // gate parserServices.program to this rule during create()
     try {
       if (globalThis.__EZ_BENCH_CREATE_COUNTER__) globalThis.__EZ_BENCH_CREATE_COUNTER__(ruleId);
       visitors = plugin.create(perRuleCtx);
-    } catch { perPluginRecipe.push(recipe); pluginTagBitsets.push(null); continue; }
+    } catch { _activeRuleId = null; perPluginRecipe.push(recipe); pluginTagBitsets.push(null); continue; }
+    _activeRuleId = null;
     if (!visitors || typeof visitors !== 'object') visitors = {};
     // Merge context.on() listeners (used by unicorn and ESLint 9 rules) into visitors.
     if (perRuleCtx._onListeners) Object.assign(visitors, perRuleCtx._onListeners);
+    _wrapVisitorsForFacade(visitors, ruleId);
     if (Object.keys(visitors).length === 0) {
       perPluginRecipe.push(recipe);
       pluginTagBitsets.push(null); // empty visitors — no tags, but we don't skip empty rules
@@ -10182,6 +10241,13 @@ let _nodeCachePoolUsed = 0;
 
 function runPlugins(ast, plugins, options = {}) {
   const { filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget, sourceType, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {} } = options;
+  // Tri-state, computed from the caller's ORIGINAL options (before the `{}`
+  // default above): `undefined` when no languageOptions were passed (CLI / LSP
+  // through api.js) so the facade stays on for allowlisted rules, otherwise
+  // whether the case's parserOptions requested type information.
+  const typeInfoRequested = options.languageOptions === undefined
+    ? undefined
+    : _parserOptionsHaveTypeInfo(options.languageOptions && options.languageOptions.parserOptions);
 
   if (!tagNames) {
     throw new Error("runPlugins requires options.tagNames (call getTagNames() first)");
@@ -10235,10 +10301,10 @@ function runPlugins(ast, plugins, options = {}) {
   // Items 4+5: Reuse master RuleContext; stable prototype for cached perRuleCtxs.
   let context;
   if (_cachedContext) {
-    _cachedContext.reset(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions });
+    _cachedContext.reset(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
     context = _cachedContext;
   } else {
-    context = new RuleContext(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions });
+    context = new RuleContext(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
     _cachedContext = context;
   }
   // Stash configured severities on the context so _execReport can stamp the right
