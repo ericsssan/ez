@@ -346,6 +346,31 @@ pub fn build(b: *std.Build) void {
     const bench_be_step = b.step("bench-backend", "Zig backend profile (lex+parse+resolve+traversal+writebuf)");
     bench_be_step.dependOn(&bench_be_cmd.step);
 
+    // ── Parser conformance runners ───────────────────────────
+    // `zig build conformance-runners` installs test262_runner,
+    // parser_tests_runner, babel_runner and typescript_runner to zig-out/bin.
+    // `make test-conformance` runs them against the tests/conformance
+    // submodules.  They are ReleaseFast (the TypeScript and test262 suites are
+    // tens of thousands of files) and not part of the default install step.
+    const conformance_ez_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    conformance_ez_mod.addImport("es_parser", es_parser_mod);
+    conformance_ez_mod.addImport("ez_checker", ez_checker_mod);
+    const conformance_step = b.step("conformance-runners", "Build the parser conformance runners");
+    inline for (.{ "test262_runner", "parser_tests_runner", "babel_runner", "typescript_runner" }) |name| {
+        const runner_mod = b.createModule(.{
+            .root_source_file = b.path("tests/conformance/" ++ name ++ ".zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+        });
+        runner_mod.addImport("ez", conformance_ez_mod);
+        const runner_exe = b.addExecutable(.{ .name = name, .root_module = runner_mod });
+        conformance_step.dependOn(&b.addInstallArtifact(runner_exe, .{}).step);
+    }
+
     // ezlint (the user-facing CLI) is no longer built by Zig.
     //
     // The previous architecture forked N Bun subprocesses from a Zig host

@@ -1,44 +1,28 @@
-ZIG ?= /Users/ericsan/.local/share/zigup/master/files/zig
-LINK_FLAGS :=
+ZIG ?= zig
 
-.PHONY: test test-unit test-linter test-recovery test-config test-fuzz test-js test-all build build-conformance test-conformance run napi ezlint ezlint-matrix ezlint-rules submodules
+.PHONY: test test-fuzz test-js test-all build build-conformance test-conformance run napi ezlint ezlint-matrix ezlint-rules submodules
 
-test: test-unit test-linter test-recovery test-config
+# Every target goes through `zig build`: ez's modules import the es_parser and
+# ez_checker packages declared in build.zig.zon, which a bare `zig test` or
+# `zig build-exe` invocation can't see.
 
-test-unit:
-	$(ZIG) test src/root.zig $(LINK_FLAGS)
-
-test-linter:
-	$(ZIG) test --dep ez -Mroot=tests/linter_test.zig -Mez=src/root.zig $(LINK_FLAGS)
-
-test-recovery:
-	$(ZIG) test --dep ez -Mroot=tests/error_recovery_test.zig -Mez=src/root.zig $(LINK_FLAGS)
-
-test-config:
-	$(ZIG) test --dep ez -Mroot=tests/config_integration_test.zig -Mez=src/root.zig $(LINK_FLAGS)
+# Unit, linter, error-recovery and config integration tests.
+test:
+	$(ZIG) build test
 
 test-fuzz:
-	$(ZIG) test --dep ez -Mroot=tests/fuzz_test.zig -Mez=src/root.zig $(LINK_FLAGS) -ffuzz
+	$(ZIG) build fuzz
 
+# JS unit tests against the freshly built ez.node (run `cd js && bun install` first).
 test-js: napi
-	node tests/test_lint_batch.js
+	bun test tests/unit
 
 build-conformance:
-	@mkdir -p zig-out/bin
-	@$(ZIG) build-exe --dep ez -Mroot=tests/conformance/parser_tests_runner.zig -Mez=src/root.zig -femit-bin=zig-out/bin/parser_tests_runner $(LINK_FLAGS)
-	@$(ZIG) build-exe --dep ez -Mroot=tests/conformance/test262_runner.zig -Mez=src/root.zig -femit-bin=zig-out/bin/test262_runner $(LINK_FLAGS)
-	@$(ZIG) build-exe --dep ez -Mroot=tests/conformance/babel_runner.zig -Mez=src/root.zig -femit-bin=zig-out/bin/babel_runner $(LINK_FLAGS)
-	@$(ZIG) build-exe --dep ez -Mroot=tests/conformance/typescript_runner.zig -Mez=src/root.zig -femit-bin=zig-out/bin/typescript_runner $(LINK_FLAGS)
+	$(ZIG) build conformance-runners
 
-test-conformance: build-conformance napi
-	@echo ""
-	@echo "Parser Conformance"
-	@echo "────────────────────────────────────────────────────────────"
-	@./zig-out/bin/test262_runner tests/conformance/test262/test/language --compact
-	@./zig-out/bin/parser_tests_runner tests/conformance/test262-parser-tests --compact
-	@./zig-out/bin/babel_runner tests/conformance/babel/packages/babel-parser/test/fixtures --compact
-	@./zig-out/bin/typescript_runner tests/conformance/typescript/tests/cases/conformance --compact
-	@echo ""
+# Needs the parser corpora: git submodule update --init --depth 1 tests/conformance/{test262-parser-tests,test262,babel,typescript}
+test-conformance: build-conformance
+	scripts/check-parser-conformance.sh
 
 
 test-differential: build napi
@@ -53,11 +37,10 @@ test-e2e: build
 test-all: test test-fuzz test-js test-e2e test-differential test-conformance
 
 build:
-	@mkdir -p zig-out/bin
-	$(ZIG) build-exe src/main.zig -O ReleaseFast -femit-bin=zig-out/bin/ez $(LINK_FLAGS)
+	$(ZIG) build -Doptimize=ReleaseFast
 
 napi:
-	zig build napi
+	$(ZIG) build napi
 
 # ezlint: standalone CLI binary built by `bun build --compile`.
 # Bun is bundled into the binary itself — no runtime Bun/Node dependency at
