@@ -66,13 +66,6 @@ jobs:
       - name: JS unit tests
         run: bun test tests/unit
 
-      - name: DEBUG per-file JS tests
-        if: always()
-        run: |
-          sw_vers 2>/dev/null || uname -a
-          bun -e 'const b = require("./zig-out/lib/ez.node"); console.log("ez.node loaded", Object.keys(b).length)'; echo "load exit=$?"
-          for f in tests/unit/*.test.js; do echo "== $f"; bun test "$f" 2>&1 | tail -15; echo "exit=${PIPESTATUS[0]}"; done
-
       - name: Build parser conformance runners
         run: zig build conformance-runners --summary all
 
