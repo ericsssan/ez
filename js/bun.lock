@@ -19,6 +19,7 @@
         "espree": "^10.3.0",
         "esutils": "^2.0.3",
         "js-yaml": "^4.1.1",
+        "minimatch": "^10.2.5",
         "oxc-parser": "^0.127.0",
       },
       "devDependencies": {

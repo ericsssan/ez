@@ -97,7 +97,7 @@ function runCase(ruleName, c) {
       ruleConfig: { [fullName]: c.options || [] },
       ecmaVersion: c.ecmaVersion || 2022, envGlobals: false,
       filename: c.filename || `t${c.ext || ".ts"}`,
-      languageOptions: {}, ruleSeverities: { [fullName]: 2 },
+      ruleSeverities: { [fullName]: 2 },
     });
   } catch (e) { return { crash: true, reason: "run:" + (e.message || e) }; }
   const real = reports.filter(r => !r.crash);

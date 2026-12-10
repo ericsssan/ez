@@ -40,7 +40,7 @@ for (const short of rules) {
     let ast; try { ast = parseSource(c.code, { filename: c.filename || "t.ts", lang, sourceType: c.sourceType || "module" }); } catch { continue; }
     const p = { meta: { name: full, messages: rule.meta && rule.meta.messages, schema: rule.meta && rule.meta.schema }, create: rule.create };
     let reps; try {
-      reps = runPlugins(ast, [p], { tagNames, sourceType: c.sourceType || "module", ruleConfig: { [full]: c.options || [] }, ecmaVersion: 2022, envGlobals: false, filename: c.filename || "t.ts", languageOptions: {}, ruleSeverities: { [full]: 2 } });
+      reps = runPlugins(ast, [p], { tagNames, sourceType: c.sourceType || "module", ruleConfig: { [full]: c.options || [] }, ecmaVersion: 2022, envGlobals: false, filename: c.filename || "t.ts", ruleSeverities: { [full]: 2 } });
     } catch { continue; }
     const real = reps.filter(r => !r.crash && !/Plugin error/.test(r.message || ""));
     const fired = real.length > 0;
