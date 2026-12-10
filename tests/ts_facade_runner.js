@@ -31,7 +31,7 @@ function runRule(ruleName, src, options = []) {
     tagNames, sourceType: "module",
     ruleConfig: { [fullName]: options },
     ecmaVersion: 2022, envGlobals: false, filename: "test.ts",
-    languageOptions: {}, ruleSeverities: { [fullName]: 2 },
+    ruleSeverities: { [fullName]: 2 },
   });
   const out = reports.filter(r => !r.crash);
   // Surface plugin errors (missing facade methods) instead of counting them as diagnostics.
