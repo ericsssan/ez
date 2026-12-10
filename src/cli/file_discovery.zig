@@ -1,4 +1,5 @@
 const std = @import("std");
+const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 const GitIgnore = @import("../linter/gitignore.zig").GitIgnore;
 const Language = @import("es_parser").token.Language;
@@ -189,12 +190,7 @@ fn statFileSize(path: []const u8) u64 {
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-    var st: std.posix.Stat = undefined;
-    const AT_FDCWD: std.posix.fd_t = -2;
-    const fd = std.posix.openatZ(AT_FDCWD, path_z, .{ .ACCMODE = .RDONLY }, 0) catch return 0;
-    defer _ = std.c.close(fd);
-    if (std.c.fstat(fd, &st) != 0) return 0;
-    return @intCast(st.size);
+    return stat_size.pathSize(path_z) orelse 0;
 }
 
 /// Returns `true` if `name` ends with a recognized source file extension.
