@@ -1330,6 +1330,22 @@ const _varProto = {
         const refId = symRefBySym ? symRefBySym[j] : j;
         refs.push(sc._buildReference(refId));
       }
+      // Ref ranges of same-name siblings merged into this variable (see
+      // `_mergeSiblingVar`). Re-sort so the combined list stays in source order.
+      const extraRanges = this._extraRefRanges;
+      if (extraRanges !== null) {
+        for (const [s, e] of extraRanges) {
+          for (let j = s; j < e; j++) {
+            const refId = symRefBySym ? symRefBySym[j] : j;
+            refs.push(sc._buildReference(refId));
+          }
+        }
+        const startOf = (r) => {
+          const id = r.identifier;
+          return id && id.range ? id.range[0] : (id ? ast._nodeStartPos(id._i) : Infinity);
+        };
+        refs.sort((a, b) => startOf(a) - startOf(b));
+      }
       // Filter type_read refs inside type alias bodies where this variable's name
       // is shadowed by a type parameter (e.g. `type T<Foo> = Foo` — the import
       // `Foo` should have 0 references, since `Foo` in `= Foo` refers to the type param).
@@ -1435,6 +1451,7 @@ function _Variable(name, ast, sc, symId, flags16, hasWriteInitRef, declNodeIdx, 
   this._identifiers = undefined; // lazy → derived from defs
   this._refs = null;             // lazy → references getter
   this._synthRefs = undefined;   // lazy → _computeVariableSynthRefs
+  this._extraRefRanges = null;   // [start, end) ref ranges of merged siblings
   this.writeable = writeable;
   this.eslintImplicitGlobalSetting = eslintImplicitGlobalSetting;
 }
@@ -3268,21 +3285,7 @@ class SourceCode {
           if (idx >= 0) variables[idx] = v;
           set.set(v.name, v);
         }
-        // Guard against double-merge if both this path and
-        // `_computeDeclaredVariables` enrich the same canonical.
-        if (!canonical._sibMerged) canonical._sibMerged = new Set();
-        if (!canonical._sibMerged.has(sibling._symId)) {
-          canonical._sibMerged.add(sibling._symId);
-          Array.prototype.push.apply(canonical.identifiers, sibling.identifiers);
-          Array.prototype.push.apply(canonical.defs, sibling.defs);
-          // If sibling has refs but canonical has none (es-parser dup-sym: destructuring
-          // params create two symbols where Zig routes refs to the higher-id copy),
-          // absorb the sibling's ref range so the canonical sees the read references.
-          if (canonical._refEnd === canonical._refStart && sibling._refEnd > sibling._refStart) {
-            canonical._refStart = sibling._refStart;
-            canonical._refEnd = sibling._refEnd;
-          }
-        }
+        this._mergeSiblingVar(canonical, sibling);
         continue;
       } else {
         set.set(v.name, v);
@@ -4017,6 +4020,37 @@ class SourceCode {
   }
 
   /** Build an ESLint Variable object for a symbol. Cached so same symId → same object (identity for indexOf). */
+  /**
+   * Fold a same-scope, same-name sibling symbol into its canonical Variable:
+   * its defs and identifiers, and its references.
+   *
+   * Zig's `sym_to_canonical` routes a plain redeclaration's references to the
+   * lowest sym_id, so the sibling's ref range is usually empty. It is not
+   * when the two live in different namespaces (`type X` + `import X`, merged
+   * by `_computeDeclaredVariables`) or for es-parser's duplicate destructured
+   * params, where Zig routes refs to the higher-id copy. Those ranges are
+   * recorded, not copied, so no large array goes through Function.apply.
+   *
+   * Both `_buildScopeVarsAndSet` and `_computeDeclaredVariables` call this;
+   * `_sibMerged` keeps a sibling from being folded in twice.
+   */
+  _mergeSiblingVar(canonical, sibling) {
+    if (!canonical._sibMerged) canonical._sibMerged = new Set();
+    if (canonical._sibMerged.has(sibling._symId)) return;
+    canonical._sibMerged.add(sibling._symId);
+    Array.prototype.push.apply(canonical.identifiers, sibling.identifiers);
+    Array.prototype.push.apply(canonical.defs, sibling.defs);
+    if (sibling._refEnd > sibling._refStart) {
+      if (canonical._extraRefRanges === null) canonical._extraRefRanges = [];
+      canonical._extraRefRanges.push([sibling._refStart, sibling._refEnd]);
+      // References already built (and synth refs consumed into them): rebuild.
+      if (canonical._refs !== null) {
+        canonical._refs = null;
+        canonical._synthRefs = undefined;
+      }
+    }
+  }
+
   _buildVariable(symId) {
     if (!this._varCache) this._varCache = new Array(this._ast._semSymbolCount || 256);
     const cached = this._varCache[symId];
@@ -4649,12 +4683,7 @@ class SourceCode {
               if (idx >= 0) mergeVars[idx] = v;
               mergeSet.set(key, v);
             }
-            if (!canonical._sibMerged) canonical._sibMerged = new Set();
-            if (!canonical._sibMerged.has(sibling._symId)) {
-              canonical._sibMerged.add(sibling._symId);
-              Array.prototype.push.apply(canonical.identifiers, sibling.identifiers);
-              Array.prototype.push.apply(canonical.defs, sibling.defs);
-            }
+            this._mergeSiblingVar(canonical, sibling);
             continue;
           } else {
             mergeSet.set(key, v);
