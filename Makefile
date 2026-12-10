@@ -15,7 +15,7 @@ test-fuzz:
 
 # JS unit tests against the freshly built ez.node (run `cd js && bun install` first).
 test-js: napi
-	bun test tests/unit
+	cd tests/unit && bun test
 
 build-conformance:
 	$(ZIG) build conformance-runners

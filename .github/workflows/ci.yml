@@ -62,9 +62,13 @@ jobs:
         working-directory: js
         run: npm ci --no-audit --no-fund
 
-      # Loads zig-out/lib/ez.node from the Build step.
+      # Loads zig-out/lib/ez.node from the Build step. Runs from tests/unit:
+      # `bun test` scans its cwd tree for test files, and from the repo root
+      # that includes the corpora and setup-zig's in-repo cache, where on the
+      # macOS runner it exited 1 without output before running any test.
       - name: JS unit tests
-        run: bun test tests/unit
+        working-directory: tests/unit
+        run: bun test
 
       - name: Build parser conformance runners
         run: zig build conformance-runners --summary all
