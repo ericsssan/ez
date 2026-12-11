@@ -1027,6 +1027,8 @@ fn parseImpl(
 
     const t_tok_cmt_end = if (trace_main) TraceTs.now() else undefined;
 
+    const parse_errors = try js_buffer.copyParseErrors(alloc, buf_ptr, &tree);
+
     // Write the header at offset 0.
     js_buffer.writeHeader(buf_ptr, &tree, .{
         .source_start = if (bom.has_bom) source_start + 3 else source_start,
@@ -1061,6 +1063,7 @@ fn parseImpl(
         .parent_kind_offset = parent_kind_offset,
         .node_name_starts_offset = node_name_starts_offset,
         .node_name_ends_offset = node_name_ends_offset,
+        .parse_errors = parse_errors,
     });
 
     const t_header_end = if (trace_main) TraceTs.now() else undefined;
@@ -1133,7 +1136,7 @@ pub export fn ez_parse_and_lint(
     out_ptr: [*]u8,
     out_len: u32,
 ) u32 {
-    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, lang_val, false, &.{}, out_ptr, out_len, null) catch 0;
+    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, lang_val, false, false, &.{}, out_ptr, out_len, null) catch 0;
 }
 
 fn parseAndLintImpl(
@@ -1143,6 +1146,7 @@ fn parseAndLintImpl(
     source_len: u32,
     lang_val: u8,
     is_module: bool,
+    global_return: bool,
     globals: []const u8,
     out_ptr: [*]u8,
     out_len: u32,
@@ -1164,8 +1168,10 @@ fn parseAndLintImpl(
     var tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
         .language = language,
         .is_module = is_module,
+        .global_return = global_return,
         .emit_events = true,
     }) catch |e| return e;
+    const parse_errors = try js_buffer.copyParseErrors(alloc, buf_ptr, &tree);
 
     const traversal = traversal_builder.buildTraversal(&tree, alloc) catch |e| return e;
     const parent_indices_offset = js_buffer.ptrOffsetPub(buf_ptr, traversal.parents.ptr);
@@ -1207,7 +1213,12 @@ fn parseAndLintImpl(
     const sem_ptr: *const semantic_mod.SemanticResult =
         if (sem_result_opt != null) &sem_result_opt.? else &empty_sem;
 
-    const raw_diagnostics = linter_mod.lint(lint_arena, &tree, sem_ptr, config, language) catch &.{};
+    // A file that doesn't parse gets no rule diagnostics: rules would only
+    // report noise on the recovered AST. JS reports the parse error instead.
+    var raw_diagnostics: []const linter_root.LintDiagnostic = &.{};
+    if (parse_errors.count == 0) {
+        raw_diagnostics = linter_mod.lint(lint_arena, &tree, sem_ptr, config, language) catch &.{};
+    }
     const diagnostics = filterDiagsByDisables(lint_arena, raw_diagnostics, source) catch raw_diagnostics;
 
     // Serialize diagnostics into out_ptr (same format as ez_lint).
@@ -1459,6 +1470,7 @@ fn parseAndLintImpl(
         .parent_kind_offset     = parent_kind_offset,
         .node_name_starts_offset = node_name_starts_offset2,
         .node_name_ends_offset   = node_name_ends_offset2,
+        .parse_errors            = parse_errors,
     });
 
     return backing.bytesUsed();
@@ -2072,6 +2084,19 @@ fn readFileIntoBuf(buf_ptr: [*]u8, buf_len: u32, path_z: [:0]const u8) !ReadFile
     return .{ .source_start = source_start, .source_len = file_size };
 }
 
+// The `lang` argument of parse/parseFile/parseAndLint/parseAndLintFile packs
+// the source type with the Language enum: bit 7 = module, bit 6 = globalReturn
+// (CommonJS-style top level), bits 0–5 = Language.
+fn langOf(lang_val: u32) u8 {
+    return @intCast(lang_val & 0x3F);
+}
+fn isModuleFlag(lang_val: u32) bool {
+    return (lang_val & 0x80) != 0;
+}
+fn globalReturnFlag(lang_val: u32) bool {
+    return (lang_val & 0x40) != 0;
+}
+
 // ── parseFile(buf, path, lang) → bytesUsed ──────────────────────
 //
 // Single NAPI call: reads file + parses. Returns bytesUsed on success.
@@ -2103,7 +2128,7 @@ fn napiParseFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
 
     const file_info = readFileIntoBuf(buf_ptr, @intCast(buf_len), path_z) catch return returnU32(env, 0);
 
-    const result = parseImpl(buf_ptr, @intCast(buf_len), file_info.source_start, file_info.source_len, @intCast(lang_val), false, false, &.{}) catch return returnU32(env, 0);
+    const result = parseImpl(buf_ptr, @intCast(buf_len), file_info.source_start, file_info.source_len, langOf(lang_val), isModuleFlag(lang_val), globalReturnFlag(lang_val), &.{}) catch return returnU32(env, 0);
     return returnU32(env, result);
 }
 
@@ -2150,8 +2175,8 @@ fn napiParseAndLintFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value 
 
     const bytes_used = parseAndLintImpl(
         buf_ptr, @intCast(buf_len),
-        file_info.source_start, file_info.source_len, @intCast(lang_val),
-        false, &.{},
+        file_info.source_start, file_info.source_len, langOf(lang_val),
+        isModuleFlag(lang_val), globalReturnFlag(lang_val), &.{},
         out_ptr, @intCast(out_len),
         config_ptr,
     ) catch return returnU32(env, 0);
@@ -2185,8 +2210,9 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     _ = n.napi_get_value_uint32(env, argv[2], &source_len);
     _ = n.napi_get_value_uint32(env, argv[3], &lang_val);
 
-    const is_module: bool = (lang_val & 0x80) != 0;
-    const lang_enum: u8 = @intCast(lang_val & 0x7F);
+    const is_module = isModuleFlag(lang_val);
+    const global_return = globalReturnFlag(lang_val);
+    const lang_enum = langOf(lang_val);
 
     var out_data: ?*anyopaque = null;
     var out_buf_len: usize = 0;
@@ -2205,7 +2231,7 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     const bytes_used = parseAndLintImpl(
         buf_ptr, @intCast(buf_len),
         source_start, source_len, lang_enum,
-        is_module, globals,
+        is_module, global_return, globals,
         out_ptr, @intCast(out_buf_len),
         config_ptr,
     ) catch return returnU32(env, 0);

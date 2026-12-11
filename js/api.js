@@ -15,7 +15,7 @@ const fs   = require("fs");
 const path = require("path");
 const {
   parseSource, parseAndLintNative, lintSourceNative, discoverFiles,
-  getTagNames, getNativeRules, buildNativeConfig, detectLang, LANG,
+  getTagNames, getNativeRules, buildNativeConfig, detectLang, LANG, sourceTypeForFile,
 } = require("./index");
 const { runPlugins, applyDisableDirectives } = require("./eslint-runner");
 const { loadCoreRules, loadPlugin, getNativeMessageTemplate } = require("./load-plugin");
@@ -256,6 +256,23 @@ function _fromNativeDiag(d) {
   };
 }
 
+// ESLint's diagnostic for a file that doesn't parse: one fatal error at the
+// parser's position, and no rule runs.
+function _fromParseError(pe) {
+  return {
+    ruleId: null,
+    fatal: true,
+    severity: 2,
+    message: `Parsing error: ${pe.message}`,
+    line: pe.line,
+    column: pe.column,
+  };
+}
+
+function _hasFatal(diagnostics) {
+  return diagnostics.some(d => d.fatal);
+}
+
 // ── Fix application ─────────────────────────────────────────────
 
 function applyFixes(source, fixes) {
@@ -278,13 +295,17 @@ function _lintOne(filePath, resolved) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
+  // Parse with the sourceType ESLint would use, and run rules with the same.
+  const sourceType = sourceTypeForFile(filePath);
+
   // Parse + native lint in one pass
   const { ast, diags: nativeDiags } = nativeConfig
-    ? parseAndLintNative(filePath, { config: nativeConfig })
-    : { ast: require("./index").parse(filePath), diags: [] };
+    ? parseAndLintNative(filePath, { config: nativeConfig, sourceType })
+    : { ast: require("./index").parse(filePath, { sourceType }), diags: [] };
+  if (ast.parseError) return { diagnostics: [_fromParseError(ast.parseError)], ast };
 
   const rawReports = jsPlugins.length > 0
-    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities })
+    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities, sourceType })
     : [];
   // ESLint suppresses violations covered by `eslint-disable*` comments. Apply the
   // same filter to runner reports so directives in the source actually take effect.
@@ -303,8 +324,10 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const ast = parseSource(source, { filename });
-  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig }) : [];
+  const sourceType = sourceTypeForFile(filename);
+  const ast = parseSource(source, { filename, sourceType });
+  if (ast.parseError) return [_fromParseError(ast.parseError)];
+  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig, sourceType }) : [];
 
   const rawReports = jsPlugins.length > 0
     ? runPlugins(ast, jsPlugins, {
@@ -312,6 +335,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
         filename,
         ruleConfig,
         ruleSeverities,
+        sourceType,
         // Pass through optional advanced flags. errorBudget controls the
         // per-rule short-circuit (default 200 in production); benchmarks
         // pass Infinity for honest counts.
@@ -424,7 +448,9 @@ async function fix(targets, config = {}) {
   for (const file of files) {
     try {
       const { diagnostics, ast } = _lintOne(file, resolved);
-      const fixes = diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
+      // Never rewrite a file that doesn't parse.
+      const fixes = _hasFatal(diagnostics) ? []
+        : diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
       if (fixes.length > 0) {
         const source = ast.source;
         const fixed = applyFixes(source, fixes);
@@ -456,7 +482,8 @@ async function fixSource(source, config = {}) {
   const resolved = await _resolveConfig(config);
   const filename = config.filename || "<input>";
   const diagnostics = _lintSourceOne(source, filename, resolved);
-  const fixes = diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
+  const fixes = _hasFatal(diagnostics) ? []
+    : diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
   const fixed = fixes.length > 0 ? applyFixes(source, fixes) : source;
   const remaining = diagnostics.filter(d => !d.fix);
   return { fixed, remaining };

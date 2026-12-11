@@ -18,7 +18,7 @@ pub const FLAG_HAS_BOM: u32 = 1;
 
 /// Written at offset 0 of the shared buffer after parsing.
 /// All offsets are byte offsets from the start of the buffer.
-/// 35 fields × 4 bytes = 140 bytes.
+/// 44 fields × 4 bytes = 176 bytes.
 pub fn semanticDataOffsetFieldOff() u32 {
     return @offsetOf(BufferHeader, "semantic_data_offset");
 }
@@ -109,10 +109,21 @@ pub const BufferHeader = extern struct {
     // calling _resolveUnicodeEscapes() on every identifier at construction time.
     node_name_starts_offset: u32 = 0,
     node_name_ends_offset: u32 = 0,
+    // v16: parse errors. parse_error_count = number of error-severity parser
+    // diagnostics (warnings such as TS1540 leave a valid AST and are not
+    // counted). The other three describe the earliest of them, the one a
+    // linter reports as the file's fatal "Parsing error": its UTF-8 byte
+    // offset into the (BOM-stripped) source, and the byte offset + length of
+    // its UTF-8 message text in this buffer. All 0 when the file parsed.
+    parse_error_count: u32 = 0,
+    parse_error_offset: u32 = 0,
+    parse_error_message_offset: u32 = 0,
+    parse_error_message_len: u32 = 0,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(BufferHeader) == 160);
+    std.debug.assert(@sizeOf(BufferHeader) == 176);
+    std.debug.assert(@offsetOf(BufferHeader, "parse_error_count") == 160);
 }
 
 // ── Semantic Data Header ─────────────────────────────────────────
@@ -1378,7 +1389,37 @@ pub const HeaderInfo = struct {
     parent_kind_offset: u32 = 0,
     node_name_starts_offset: u32 = 0,
     node_name_ends_offset: u32 = 0,
+    parse_errors: ParseErrorInfo = .{},
 };
+
+/// Header fields describing a tree's parse errors. Build with `copyParseErrors`.
+pub const ParseErrorInfo = struct {
+    count: u32 = 0,
+    offset: u32 = 0,
+    message_offset: u32 = 0,
+    message_len: u32 = 0,
+};
+
+/// Count the tree's error-severity diagnostics and copy the earliest one's
+/// message into the bump region so JS can read it from the buffer. Call
+/// before `writeHeader` so the copy is included in `total_used`.
+pub fn copyParseErrors(alloc: std.mem.Allocator, buf: [*]const u8, tree: *const Ast) !ParseErrorInfo {
+    var info: ParseErrorInfo = .{};
+    var first: ?*const es_parser.diagnostic.Diagnostic = null;
+    for (tree.errors) |*err| {
+        if (err.severity != .@"error") continue;
+        info.count += 1;
+        if (first == null or err.span.start < first.?.span.start) first = err;
+    }
+    const err = first orelse return info;
+    info.offset = err.span.start;
+    if (err.message.len > 0) {
+        const msg = try alloc.dupe(u8, err.message);
+        info.message_offset = ptrOffset(buf, msg.ptr);
+        info.message_len = @intCast(msg.len);
+    }
+    return info;
+}
 
 /// Write the buffer header at offset 0 after parsing is complete.
 pub fn writeHeader(buf: [*]u8, tree: *const Ast, info: HeaderInfo) void {
@@ -1428,6 +1469,10 @@ pub fn writeHeader(buf: [*]u8, tree: *const Ast, info: HeaderInfo) void {
         .parent_kind_offset = info.parent_kind_offset,
         .node_name_starts_offset = info.node_name_starts_offset,
         .node_name_ends_offset = info.node_name_ends_offset,
+        .parse_error_count = info.parse_errors.count,
+        .parse_error_offset = info.parse_errors.offset,
+        .parse_error_message_offset = info.parse_errors.message_offset,
+        .parse_error_message_len = info.parse_errors.message_len,
     };
 }
 
@@ -1954,9 +1999,9 @@ test "BufferHeader size is in sync with field count" {
     // BOTH this constant AND the buffer `version` field (see top of file) so
     // JS-side readers know to refresh their offset map.
     try std.testing.expectEqual(@as(usize, @sizeOf(BufferHeader)), @sizeOf(BufferHeader));
-    // 38 u32 fields × 4 bytes = 152. Verify against an explicit count to
+    // 44 u32 fields × 4 bytes = 176. Verify against an explicit count to
     // catch accidental field-type changes (e.g. u32 → u64 alignment).
-    try std.testing.expectEqual(@as(usize, 152), @sizeOf(BufferHeader));
+    try std.testing.expectEqual(@as(usize, 176), @sizeOf(BufferHeader));
 }
 
 test "convertSpansToUtf16 ASCII" {

@@ -216,6 +216,8 @@ pub fn parseToBuffer(
     // for now — rule code that needs UTF-16 positions handles ASCII correctly.
     const source_utf16_len: u32 = @intCast(source.len);
 
+    const parse_errors = try js_buffer.copyParseErrors(alloc, buf_ptr, &tree);
+
     // ── Write header ──
     const flags: u32 = if (bom.has_bom) js_buffer.FLAG_HAS_BOM else 0;
     js_buffer.writeHeader(buf_ptr, &tree, .{
@@ -245,6 +247,7 @@ pub fn parseToBuffer(
         .resolved_parent_offset = if (traversal.resolved_parents.len > 0) js_buffer.ptrOffsetPub(buf_ptr, traversal.resolved_parents.ptr) else 0,
         .type_overrides_offset = if (traversal.type_overrides.len > 0) js_buffer.ptrOffsetPub(buf_ptr, traversal.type_overrides.ptr) else 0,
         .parent_kind_offset = if (traversal.parent_kinds.len > 0) js_buffer.ptrOffsetPub(buf_ptr, traversal.parent_kinds.ptr) else 0,
+        .parse_errors = parse_errors,
     });
 
     return backing.bytesUsed();

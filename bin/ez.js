@@ -237,7 +237,8 @@ function printResults(results, json) {
     console.log(`\n${file}`);
     for (const d of diagnostics) {
       const line = d.line || 0;
-      const col = d.column != null ? d.column + 1 : 0;
+      // Diagnostics from js/api.js already carry ESLint's 1-based columns.
+      const col = d.column || 0;
       const sev = d.severity === 1 ? "warning" : "error";
       const rule = d.ruleId ? `  ${d.ruleId}` : "";
       const fixable = d.fix ? " [fixable]" : "";

@@ -31,7 +31,7 @@ function loadBinding() {
 // ── Buffer management ────────────────────────────────────────────
 
 const DEFAULT_BUFFER_SIZE = 4 * 1024 * 1024; // 4 MB
-const HEADER_SIZE = 136; // 34 fields × 4 bytes
+const HEADER_SIZE = 176; // BufferHeader in src/js_buffer.zig: 44 fields × 4 bytes
 const MAGIC = 0x5A4E4153; // ASCII "SANZ" little-endian — legacy magic, kept for binary stability
 
 let sharedBuffer = null;
@@ -313,6 +313,45 @@ function _offsetToLineCol(lineStarts, offset, bytes) {
   return { line: lo + 1, col };
 }
 
+// BufferHeader parse-error fields (see `parse_error_*` in src/js_buffer.zig).
+const H_PARSE_ERROR_COUNT = 160;
+const H_PARSE_ERROR_OFFSET = 164;
+const H_PARSE_ERROR_MESSAGE_OFFSET = 168;
+const H_PARSE_ERROR_MESSAGE_LEN = 172;
+const H_SOURCE_LEN = 20;
+const H_SOURCE_OFFSET = 52;
+
+/**
+ * Read the parse error the native parser recorded in a freshly written
+ * buffer. Returns null when the source parsed, otherwise the earliest error:
+ * { message, line (1-based), column (1-based, UTF-16 units), offset (UTF-8
+ * byte offset into the source), count (number of parse errors) }.
+ *
+ * Must run before the shared buffer is reused by another parse.
+ */
+function _readParseError(buf) {
+  const dv = new DataView(buf);
+  const count = dv.getUint32(H_PARSE_ERROR_COUNT, true);
+  if (count === 0) return null;
+  const offset = dv.getUint32(H_PARSE_ERROR_OFFSET, true);
+  const msgOff = dv.getUint32(H_PARSE_ERROR_MESSAGE_OFFSET, true);
+  const msgLen = dv.getUint32(H_PARSE_ERROR_MESSAGE_LEN, true);
+  // slice(): TextDecoder rejects views over a SharedArrayBuffer.
+  const message = msgLen > 0
+    ? _decoder.decode(new Uint8Array(buf, msgOff, msgLen).slice())
+    : "Syntax error";
+  const srcBytes = new Uint8Array(buf, dv.getUint32(H_SOURCE_OFFSET, true), dv.getUint32(H_SOURCE_LEN, true));
+  const { line, col } = _offsetToLineCol(_buildLineStarts(srcBytes), offset, srcBytes);
+  return { message, line, column: col + 1, offset, count };
+}
+
+/** Wrap a freshly written buffer in an AstView carrying its parse error. */
+function _newAstView(buf) {
+  const view = new AstView(buf);
+  view.parseError = _readParseError(buf);
+  return view;
+}
+
 function _ensureLintOutBuf(sourceLen) {
   const needed = Math.max(sourceLen * 4 + 4096, 64 * 1024);
   if (_lintOutBuf.byteLength < needed) {
@@ -333,6 +372,22 @@ function getTagNames() {
 }
 
 // ── Public API ───────────────────────────────────────────────────
+
+/**
+ * ESLint's default sourceType for a file (flat config): "commonjs" for .cjs,
+ * "module" for everything else. The lint API parses with it so a file only
+ * gets a parse error where ESLint would report one.
+ */
+function sourceTypeForFile(filename) {
+  return filename && filename.endsWith(".cjs") ? "commonjs" : "module";
+}
+
+/** Source-type bits of the native `lang` argument: bit 7 module, bit 6 globalReturn. */
+function _sourceTypeBits(sourceType) {
+  if (sourceType === "module") return 0x80;
+  if (sourceType === "commonjs") return 0x40;
+  return 0;
+}
 
 function detectIsModule(filename) {
   if (!filename) return false;
@@ -382,7 +437,7 @@ function parseSource(source, options = {}) {
   } else if (options.sourceType === "module") {
     new DataView(buf).setUint32(84, 1, true);
   }
-  const view = new AstView(buf);
+  const view = _newAstView(buf);
   // Stash the exact base language the buffer was parsed with so the type-aware
   // bridge (ts-type-facade) parses identically when it must fall back to a fresh
   // parse — guaranteeing node-index alignment.
@@ -421,20 +476,22 @@ function parse(filePath, options = {}) {
       sharedBuffer = ensureBufferBytes(wanted);
     }
   }
+  // options.sourceType: "module" | "commonjs" | "script" (default script).
+  const langWithFlag = lang | _sourceTypeBits(options.sourceType);
   let buf = sharedBuffer || ensureBufferBytes(DEFAULT_BUFFER_SIZE);
-  let bytesUsed = b.parseFile(buf, filePath, lang);
+  let bytesUsed = b.parseFile(buf, filePath, langWithFlag);
   if (bytesUsed === 0) {
     const needed = new DataView(buf).getUint32(0, true);
     if (needed > 0 && needed + HEADER_SIZE > buf.byteLength) {
       buf = ensureBufferBytes(needed * 32 + HEADER_SIZE);
       sharedBuffer = buf;
-      bytesUsed = b.parseFile(buf, filePath, lang);
+      bytesUsed = b.parseFile(buf, filePath, langWithFlag);
     }
     if (bytesUsed === 0) throw new Error(`ez: parse failed: ${filePath}`);
   }
   sharedBuffer = buf;
   getTagNames();
-  return new AstView(buf);
+  return _newAstView(buf);
 }
 
 function resetBuffer() {
@@ -510,7 +567,7 @@ function parseAndLintSource(source, options = {}) {
 
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
-  return { ast: new AstView(buf), diags };
+  return { ast: _newAstView(buf), diags };
 }
 
 /**
@@ -564,7 +621,7 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
   getTagNames();
   if (options.sourceType === "script") new DataView(targetBuf).setUint32(84, 0, true);
   else if (options.sourceType === "module") new DataView(targetBuf).setUint32(84, 1, true);
-  return { ast: new AstView(targetBuf), sourceStart, sourceLen };
+  return { ast: _newAstView(targetBuf), sourceStart, sourceLen };
 }
 
 /**
@@ -608,7 +665,7 @@ function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
 
   const srcBytes = new Uint8Array(targetBuf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
-  return { ast: new AstView(targetBuf), diags, sourceStart, sourceLen };
+  return { ast: _newAstView(targetBuf), diags, sourceStart, sourceLen };
 }
 
 function parseAndLintNative(filePath, options = {}) {
@@ -631,8 +688,10 @@ function parseAndLintNative(filePath, options = {}) {
       sharedBuffer = ensureBufferBytes(wanted);
     }
   }
+  // options.sourceType: "module" | "commonjs" | "script" (default script).
+  const langWithFlag = lang | _sourceTypeBits(options.sourceType);
   let buf = sharedBuffer || ensureBufferBytes(DEFAULT_BUFFER_SIZE);
-  let bytesUsed = b.parseAndLintFile(buf, filePath, lang, _lintOutBuf, configBuf);
+  let bytesUsed = b.parseAndLintFile(buf, filePath, langWithFlag, _lintOutBuf, configBuf);
   if (bytesUsed === 0) {
     const needed = new DataView(buf).getUint32(0, true);
     if (needed > 0 && needed + HEADER_SIZE > buf.byteLength) {
@@ -641,7 +700,7 @@ function parseAndLintNative(filePath, options = {}) {
       // would overflow on the actual parse.
       buf = ensureBufferBytes(needed * 32 + HEADER_SIZE);
       sharedBuffer = buf;
-      bytesUsed = b.parseAndLintFile(buf, filePath, lang, _lintOutBuf, configBuf);
+      bytesUsed = b.parseAndLintFile(buf, filePath, langWithFlag, _lintOutBuf, configBuf);
     }
     if (bytesUsed === 0) throw new Error(`ez: parseAndLintNative failed: ${filePath}`);
   }
@@ -652,7 +711,7 @@ function parseAndLintNative(filePath, options = {}) {
   const sourceLen = dv0.getUint32(20, true);
   const sourceStart = dv0.getUint32(52, true);
 
-  const ast = new AstView(buf);
+  const ast = _newAstView(buf);
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
   return { ast, diags };
@@ -742,4 +801,4 @@ function parseSourceLean(source, options = {}) {
   return b.parseLean(buf, sourceStart, sourceLen, lang);
 }
 
-module.exports = { parse, parseSource, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };
+module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };
