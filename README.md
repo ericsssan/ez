@@ -93,6 +93,22 @@ Ez serializes its AST into a flat `ArrayBuffer` that is shared directly with Nod
 
 See [DESIGN.md](DESIGN.md) for the full architecture: MultiArrayList AST layout, SIMD lexer, arena allocation, and the JS bridge protocol.
 
+### Memory
+
+The AST buffer takes a multiple of the source size: 25-35x for typical code,
+up to ~250x for the densest code (short statements such as `x;` or `a+b;`
+repeated). The first parse of a file gets 48x; when that is not enough, the
+native side measures what the parse needs and the parse is retried once at that
+size, so a large dense file briefly needs about twice its final buffer. Every
+buffer is capped by the `maxBufferBytes` option of `parse`, `parseSource`,
+`parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB);
+a source that needs more fails with `code: "EZ_SOURCE_TOO_LARGE"`. Lower it
+when parsing untrusted input. The shared buffer is dropped after any parse that
+grew it past 64 MB, so one large file does not keep that memory for the life of
+the process. `parseSourceIntoBuffer` and `parseAndLintSourceIntoBuffer` never
+grow or retry: on a buffer that is too small they throw
+`code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`.
+
 ## Requirements
 
 - Zig `0.16.0-dev` or later
