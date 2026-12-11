@@ -1,7 +1,8 @@
 "use strict";
-// Dense code (short statements, many nodes per byte) needs ~68x its size in
-// output buffer, more than the wrappers allocate up front. A parse that runs
-// out of room must grow the buffer and retry instead of failing (#39).
+// Dense code (short statements, many nodes per byte) needs 70x-250x its size
+// in output buffer, more than the wrappers allocate up front. A parse that
+// runs out of room must retry at the size the native side measured instead of
+// failing (#39).
 //
 // The shared output buffer only grows, so each case runs in a fresh child
 // process: otherwise an earlier, larger parse leaves room for the later ones
@@ -55,5 +56,26 @@ for (const api of ["parse", "parseAndLintNative"]) {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }, 60_000);
+}
+
+// The densest patterns need well over 128x (fixed retry factors were not
+// enough); each must parse through the measured-size retry.
+const DENSE = [["x;", 250_000], ["1;", 250_000], ["[];", 200_000], ["a+b;\n", 250_000]];
+for (const [pat, reps] of DENSE) {
+  test(`parseSource: ${JSON.stringify(pat)} x ${reps}`, () => {
+    const child = `
+      const ez = require(${JSON.stringify(INDEX)});
+      const src = ${JSON.stringify(pat)}.repeat(${reps});
+      const small = ez.parseSource(${JSON.stringify(pat)}.repeat(10));
+      const per = (new DataView(small.buffer).getUint32(8, true) - 1) / 10;
+      const ast = ez.parseSource(src);
+      const nodes = new DataView(ast.buffer).getUint32(8, true);
+      if (nodes !== 1 + per * ${reps}) throw new Error("node count " + nodes);
+      console.log("ok");
+    `;
+    const r = spawnSync(process.execPath, ["-e", child], { encoding: "utf8", timeout: 60_000 });
+    expect({ status: r.status, signal: r.signal, stderr: r.stderr, out: r.stdout.trim() })
+      .toEqual({ status: 0, signal: null, stderr: "", out: "ok" });
   }, 60_000);
 }

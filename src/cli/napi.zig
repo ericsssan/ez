@@ -1145,10 +1145,28 @@ fn parseImpl(
             }
             const main_end = backing.bytesUsed();
             const worker_end = worker_backing.endOffset();
+            tl_last_bump_need = streamedBumpNeed(backing.inner.end_index, worker_backing.inner.end_index);
             return if (worker_end > main_end) worker_end else main_end;
         }
+        // The worker failed or produced nothing, but the main partition is
+        // still only 3/4 of the bump.
+        tl_last_bump_need = streamedBumpNeed(backing.inner.end_index, 0);
+        return backing.bytesUsed();
     }
+    tl_last_bump_need = backing.inner.end_index;
     return backing.bytesUsed();
+}
+
+/// Bump bytes (buffer size minus header and source) the last successful
+/// parseImpl / parseAndLintImpl on this thread needed. Read by measureNeed.
+threadlocal var tl_last_bump_need: usize = 0;
+
+/// Bump size that gives the main partition (3/4) `main_used` bytes and the
+/// sem worker partition (1/4) `worker_used` bytes; see bump_split.
+fn streamedBumpNeed(main_used: usize, worker_used: usize) usize {
+    const for_main = (main_used * 4 + 2) / 3;
+    const for_worker = worker_used * 4;
+    return @max(for_main, for_worker);
 }
 
 // ── parseAndLint C ABI ───────────────────────────────────────────
@@ -1265,12 +1283,17 @@ fn parseAndLintImpl(
     // Serialize diagnostics into out_ptr (same format as ez_lint).
     if (out_len >= 4) {
         const out = out_ptr[0..out_len];
-        std.mem.writeInt(u32, out[0..4], @intCast(diagnostics.len), .little);
+        // The count is of the diagnostics that fit: JS reads exactly that
+        // many and has no end offset to stop at (the return value is the AST
+        // size).
         var pos: u32 = 4;
+        var written: u32 = 0;
         for (diagnostics) |diag| {
             const w = serializeDiag(out, pos, diag) orelse break;
             pos = w;
+            written += 1;
         }
+        std.mem.writeInt(u32, out[0..4], written, .little);
     }
 
     // Write comment positions (before UTF-16 conversion).
@@ -1514,6 +1537,7 @@ fn parseAndLintImpl(
         .parse_errors            = parse_errors,
     });
 
+    tl_last_bump_need = backing.inner.end_index;
     return backing.bytesUsed();
 }
 
@@ -1898,6 +1922,7 @@ const n = struct {
         .{ .name = "napi_get_shared_arraybuffer_info", .linkage = .weak },
     );
     extern fn napi_get_value_uint32(env: Env, value: Value, result: *u32) Status;
+    extern fn napi_get_value_double(env: Env, value: Value, result: *f64) Status;
     extern fn napi_create_uint32(env: Env, value: u32, result: *Value) Status;
     extern fn napi_create_double(env: Env, value: f64, result: *Value) Status;
     extern fn napi_create_string_utf8(env: Env, str: [*]const u8, length: usize, result: *Value) Status;
@@ -2001,6 +2026,7 @@ pub export fn napi_register_module_v1(env: n.Env, exports: n.Value) n.Value {
     registerFn(env, exports, "tagName", napiTagName);
     registerFn(env, exports, "zigMemoryUsed", napiZigMemoryUsed);
     registerFn(env, exports, "bufferLayout", napiBufferLayout);
+    registerFn(env, exports, "setMaxBufferBytes", napiSetMaxBufferBytes);
     return exports;
 }
 
@@ -2108,7 +2134,14 @@ fn napiParse(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     // Optional 5th arg: null-separated globals Uint8Array (Buffer or Uint8Array)
     const globals: []const u8 = if (argc >= 5) (getOptionalConfigBytes(env, argv[4]) orelse &.{}) else &.{};
 
-    const result = parseImpl(buf_ptr, @intCast(buf_len), source_start, source_len, lang_enum, is_module, global_return, globals) catch 0;
+    const run = ParseRun{ .lang = lang_enum, .is_module = is_module, .global_return = global_return, .globals = globals };
+    if (source_start > buf_len or source_len > buf_len - source_start) {
+        writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+        return returnU32(env, 0);
+    }
+    const result = run.call(buf_ptr, @intCast(buf_len), source_start, source_len) catch |e|
+        reportParseError(e, buf_ptr, buf_len, buf_ptr[source_start .. source_start + source_len], run);
+    if (result == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
 
     var js_result: n.Value = undefined;
     if (n.napi_create_uint32(env, result, &js_result) != n.OK) return null;
@@ -2211,10 +2244,8 @@ fn napiParseFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     var lang_val: u32 = 0;
     _ = n.napi_get_value_uint32(env, argv[2], &lang_val);
 
-    const file_info = readFileIntoBuf(buf_ptr, @intCast(buf_len), path_z) catch return returnU32(env, 0);
-
-    const result = parseImpl(buf_ptr, @intCast(buf_len), file_info.source_start, file_info.source_len, langOf(lang_val), isModuleFlag(lang_val), globalReturnFlag(lang_val), &.{}) catch return returnU32(env, 0);
-    return returnU32(env, result);
+    const run = ParseRun{ .lang = langOf(lang_val), .is_module = isModuleFlag(lang_val), .global_return = globalReturnFlag(lang_val), .globals = &.{} };
+    return returnU32(env, runOnFile(buf_ptr, buf_len, path_z, run));
 }
 
 // ── parseAndLintFile(buf, path, lang, outBuf[, configBuf]) → bytesUsed ──
@@ -2256,16 +2287,12 @@ fn napiParseAndLintFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value 
         }
     }
 
-    const file_info = readFileIntoBuf(buf_ptr, @intCast(buf_len), path_z) catch return returnU32(env, 0);
-
-    const bytes_used = parseAndLintImpl(
-        buf_ptr, @intCast(buf_len),
-        file_info.source_start, file_info.source_len, langOf(lang_val),
-        isModuleFlag(lang_val), globalReturnFlag(lang_val), lintOnParseErrorFlag(lang_val), &.{},
-        out_ptr, @intCast(out_len),
-        config_ptr,
-    ) catch return returnU32(env, 0);
-    return returnU32(env, bytes_used);
+    const run = ParseAndLintRun{
+        .lang = langOf(lang_val), .is_module = isModuleFlag(lang_val), .global_return = globalReturnFlag(lang_val),
+        .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = &.{},
+        .out_ptr = out_ptr, .out_len = @intCast(out_len), .config = config_ptr,
+    };
+    return returnU32(env, runOnFile(buf_ptr, buf_len, path_z, run));
 }
 
 // ── parseAndLint(buf, sourceStart, sourceLen, lang, outBuf[, configBuf, globals]) → bytesUsed ──
@@ -2313,14 +2340,175 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
 
     const globals: []const u8 = if (argc >= 7) (getOptionalConfigBytes(env, argv[6]) orelse &.{}) else &.{};
 
-    const bytes_used = parseAndLintImpl(
-        buf_ptr, @intCast(buf_len),
-        source_start, source_len, lang_enum,
-        is_module, global_return, lintOnParseErrorFlag(lang_val), globals,
-        out_ptr, @intCast(out_buf_len),
-        config_ptr,
-    ) catch return returnU32(env, 0);
+    const run = ParseAndLintRun{
+        .lang = lang_enum, .is_module = is_module, .global_return = global_return,
+        .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = globals,
+        .out_ptr = out_ptr, .out_len = @intCast(out_buf_len), .config = config_ptr,
+    };
+    if (source_start > buf_len or source_len > buf_len - source_start) {
+        writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+        return returnU32(env, 0);
+    }
+    const bytes_used = run.call(buf_ptr, @intCast(buf_len), source_start, source_len) catch |e|
+        reportParseError(e, buf_ptr, buf_len, buf_ptr[source_start .. source_start + source_len], run);
+    if (bytes_used == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
     return returnU32(env, bytes_used);
+}
+
+// ── Failure status for parse / parseFile / parseAndLint / parseAndLintFile ──
+//
+// These return 0 on failure and then describe the failure in the first two
+// header words of the buffer (only when the buffer is at least 8 bytes):
+//   buf[0..4] = buffer size in bytes that the parse needs (FAIL_NEED_BYTES)
+//   buf[4..8] = FAIL_* reason code
+// FAIL_NEED_BYTES is the only failure worth retrying: grow the buffer to the
+// reported size (plus a small margin; the threads that share the buffer do not
+// lay it out identically every run) and parse again. The size is measured by
+// parsing once more into a scratch buffer of up to the measure limit.
+pub const FAIL_NEED_BYTES: u32 = 1;
+/// The source does not parse (or reading the file failed); do not retry.
+pub const FAIL_INVALID: u32 = 2;
+/// The parse needs more than the measure limit (setMaxBufferBytes); buf[0..4]
+/// holds the limit.
+pub const FAIL_TOO_LARGE: u32 = 3;
+
+/// Largest scratch buffer measureNeed may reserve. Set from JS through
+/// setMaxBufferBytes (the library's maxBufferBytes). Offsets are u32 and the
+/// JS side never allocates more than 2^31, so neither does this.
+var g_measure_limit: usize = 512 * 1024 * 1024;
+const MEASURE_LIMIT_MAX: usize = 1 << 31;
+
+fn writeFailure(buf_ptr: [*]u8, buf_len: usize, needed: usize, code: u32) void {
+    if (buf_len < 8) return;
+    const words: *align(1) [2]u32 = @ptrCast(buf_ptr);
+    words[0] = @intCast(@min(needed, std.math.maxInt(u32)));
+    words[1] = code;
+    tl_failure_written = true;
+}
+
+/// Measure the buffer size `run` needs for `source`: copy the source to the
+/// tail of a scratch buffer of g_measure_limit bytes (pages are committed only
+/// as the parse touches them, so this costs what the parse really uses) and
+/// run it there. Writes FAIL_NEED_BYTES with the size, FAIL_TOO_LARGE, or
+/// FAIL_INVALID into `buf_ptr`, and returns 0 for the caller to hand back.
+fn measureNeed(buf_ptr: [*]u8, buf_len: usize, source: []const u8, run: anytype) u32 {
+    const limit = g_measure_limit;
+    if (source.len + js_buffer.HEADER_SIZE + 64 > limit) {
+        writeFailure(buf_ptr, buf_len, limit, FAIL_TOO_LARGE);
+        return 0;
+    }
+    const scratch = std.heap.page_allocator.alloc(u8, limit) catch {
+        writeFailure(buf_ptr, buf_len, limit, FAIL_TOO_LARGE);
+        return 0;
+    };
+    defer std.heap.page_allocator.free(scratch);
+    const source_start: u32 = @intCast(limit - source.len);
+    @memcpy(scratch[source_start..], source);
+    tl_last_bump_need = 0;
+    const ok = run.call(scratch.ptr, @as(u32, @intCast(limit)), source_start, @as(u32, @intCast(source.len)));
+    // The measuring parse may have stashed pointers into the scratch buffer.
+    type_ffi.invalidateReuseStash();
+    if (ok) |_| {
+        const needed = js_buffer.HEADER_SIZE + tl_last_bump_need + source.len;
+        writeFailure(buf_ptr, buf_len, needed, FAIL_NEED_BYTES);
+    } else |e| {
+        if (e == error.OutOfMemory)
+            writeFailure(buf_ptr, buf_len, limit, FAIL_TOO_LARGE)
+        else
+            writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+    }
+    return 0;
+}
+
+/// Map a parse error to the failure status: out of buffer → measure the real
+/// need with `run`; anything else is invalid source and must not be retried.
+fn reportParseError(e: anyerror, buf_ptr: [*]u8, buf_len: usize, source: []const u8, run: anytype) u32 {
+    if (e != error.OutOfMemory) {
+        writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+        return 0;
+    }
+    return measureNeed(buf_ptr, buf_len, source, run);
+}
+
+/// True when the parse already wrote a failure status (writeFailure) — the
+/// impls also return 0 without one for bad arguments.
+threadlocal var tl_failure_written: bool = false;
+fn failureWritten(_: [*]u8, _: usize) bool {
+    return tl_failure_written;
+}
+
+const ParseRun = struct {
+    lang: u8,
+    is_module: bool,
+    global_return: bool,
+    globals: []const u8,
+    fn call(self: ParseRun, p: [*]u8, len: u32, start: u32, slen: u32) !u32 {
+        tl_failure_written = false;
+        return parseImpl(p, len, start, slen, self.lang, self.is_module, self.global_return, self.globals);
+    }
+};
+
+const ParseAndLintRun = struct {
+    lang: u8,
+    is_module: bool,
+    global_return: bool,
+    lint_on_parse_error: bool,
+    globals: []const u8,
+    out_ptr: [*]u8,
+    out_len: u32,
+    config: ?*const linter_root.config.Config,
+    fn call(self: ParseAndLintRun, p: [*]u8, len: u32, start: u32, slen: u32) !u32 {
+        tl_failure_written = false;
+        return parseAndLintImpl(p, len, start, slen, self.lang, self.is_module, self.global_return,
+            self.lint_on_parse_error, self.globals, self.out_ptr, self.out_len, self.config);
+    }
+};
+
+/// Read `path_z` into the tail of the buffer and run `run` on it, writing the
+/// failure status on failure. A file that does not fit is read into memory
+/// and measured, so the caller learns the full size the parse needs.
+fn runOnFile(buf_ptr: [*]u8, buf_len: usize, path_z: [:0]const u8, run: anytype) u32 {
+    const file_info = readFileIntoBuf(buf_ptr, @intCast(buf_len), path_z) catch |e| {
+        if (e != error.BufferTooSmall) {
+            writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+            return 0;
+        }
+        const io = getIo();
+        const path = std.mem.span(path_z.ptr);
+        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+            writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+            return 0;
+        };
+        if (st.size + js_buffer.HEADER_SIZE + 64 > g_measure_limit) {
+            writeFailure(buf_ptr, buf_len, g_measure_limit, FAIL_TOO_LARGE);
+            return 0;
+        }
+        const src = std.heap.page_allocator.alloc(u8, @intCast(st.size)) catch {
+            writeFailure(buf_ptr, buf_len, g_measure_limit, FAIL_TOO_LARGE);
+            return 0;
+        };
+        defer std.heap.page_allocator.free(src);
+        const got = std.Io.Dir.cwd().readFile(io, path, src) catch {
+            writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+            return 0;
+        };
+        return measureNeed(buf_ptr, buf_len, got, run);
+    };
+    const used = run.call(buf_ptr, @intCast(buf_len), file_info.source_start, file_info.source_len) catch |e|
+        return reportParseError(e, buf_ptr, buf_len, buf_ptr[file_info.source_start .. file_info.source_start + file_info.source_len], run);
+    if (used == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+    return used;
+}
+
+fn napiSetMaxBufferBytes(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
+    var argc: usize = 1;
+    var argv: [1]n.Value = undefined;
+    if (n.napi_get_cb_info(env, info, &argc, &argv, null, null) != n.OK) return null;
+    var v: f64 = 0;
+    if (argc >= 1 and n.napi_get_value_double(env, argv[0], &v) == n.OK and v >= 1) {
+        g_measure_limit = if (v >= @as(f64, @floatFromInt(MEASURE_LIMIT_MAX))) MEASURE_LIMIT_MAX else @intFromFloat(v);
+    }
+    return returnU32(env, 0);
 }
 
 fn returnU32(env: n.Env, val: u32) ?n.Value {
