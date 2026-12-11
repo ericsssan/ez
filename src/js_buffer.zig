@@ -8,7 +8,8 @@ const code_path_mod = es_parser.code_path;
 
 /// Magic number: ASCII "SANZ" in little-endian — legacy, kept for binary stability.
 pub const MAGIC: u32 = 0x5A4E_4153;
-pub const VERSION: u32 = 1;
+/// Bump with every BufferHeader layout change (2: parse_error_* fields).
+pub const VERSION: u32 = 2;
 pub const HEADER_SIZE: u32 = @sizeOf(BufferHeader);
 
 /// Bit flags for the `flags` field in BufferHeader.

@@ -1136,7 +1136,7 @@ pub export fn ez_parse_and_lint(
     out_ptr: [*]u8,
     out_len: u32,
 ) u32 {
-    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, lang_val, false, false, &.{}, out_ptr, out_len, null) catch 0;
+    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, lang_val, false, false, false, &.{}, out_ptr, out_len, null) catch 0;
 }
 
 fn parseAndLintImpl(
@@ -1147,6 +1147,7 @@ fn parseAndLintImpl(
     lang_val: u8,
     is_module: bool,
     global_return: bool,
+    lint_on_parse_error: bool,
     globals: []const u8,
     out_ptr: [*]u8,
     out_len: u32,
@@ -1216,7 +1217,7 @@ fn parseAndLintImpl(
     // A file that doesn't parse gets no rule diagnostics: rules would only
     // report noise on the recovered AST. JS reports the parse error instead.
     var raw_diagnostics: []const linter_root.LintDiagnostic = &.{};
-    if (parse_errors.count == 0) {
+    if (parse_errors.count == 0 or lint_on_parse_error) {
         raw_diagnostics = linter_mod.lint(lint_arena, &tree, sem_ptr, config, language) catch &.{};
     }
     const diagnostics = filterDiagsByDisables(lint_arena, raw_diagnostics, source) catch raw_diagnostics;
@@ -1676,12 +1677,13 @@ fn lintImpl(
     const raw_source = buf_ptr[source_start .. source_start + source_len];
     const bom = js_buffer.stripBom(raw_source);
     const source = bom.text;
-    // Bit 7 of lang_val encodes sourceType: module — mirrors napi.parse /
-    // parseAndLint.  Without this, top-level await / for-await / await
-    // using fail to parse as await_expr and rules like await-thenable
-    // miss the diagnostics.
-    const is_module: bool = (lang_val & 0x80) != 0;
-    const language: Language = @enumFromInt(lang_val & 0x7F);
+    // lang_val packs the source type like napi.parse / parseAndLint (see
+    // langOf). Without the module bit, top-level await / for-await / await
+    // using fail to parse as await_expr and rules like await-thenable miss
+    // the diagnostics; without globalReturn, CommonJS top-level `return`
+    // doesn't parse.
+    const is_module = isModuleFlag(lang_val);
+    const language: Language = @enumFromInt(langOf(lang_val));
 
     // Bump allocator over the AST buffer for parse data.
     var backing = js_buffer.JsBufferAllocator.init(buf_ptr, source_start);
@@ -1692,6 +1694,7 @@ fn lintImpl(
     var tree = try parser_mod.Parser.parseWithOptions(bump, source, tokens.slice(), .{
         .language = language,
         .is_module = is_module,
+        .global_return = globalReturnFlag(lang_val),
         .emit_events = true,
     });
 
@@ -1957,7 +1960,37 @@ pub export fn napi_register_module_v1(env: n.Env, exports: n.Value) n.Value {
     registerFn(env, exports, "tagCount", napiTagCount);
     registerFn(env, exports, "tagName", napiTagName);
     registerFn(env, exports, "zigMemoryUsed", napiZigMemoryUsed);
+    registerFn(env, exports, "bufferLayout", napiBufferLayout);
     return exports;
+}
+
+// ── bufferLayout() → { version, headerSize, <field>: offset, ... } ──
+//
+// The BufferHeader layout this binding writes. js/index.js checks its own
+// offsets against it at load, so a mismatched index.js / ez.node pair fails
+// with a clear error instead of reading garbage.
+fn napiBufferLayout(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
+    _ = info;
+    var obj: n.Value = undefined;
+    if (n.napi_create_object(env, &obj) != n.OK) return null;
+    const H = js_buffer.BufferHeader;
+    const fields = .{
+        .{ "version", js_buffer.VERSION },
+        .{ "headerSize", js_buffer.HEADER_SIZE },
+        .{ "sourceLen", @offsetOf(H, "source_len") },
+        .{ "sourceOffset", @offsetOf(H, "source_offset") },
+        .{ "sourceType", @offsetOf(H, "source_type") },
+        .{ "parseErrorCount", @offsetOf(H, "parse_error_count") },
+        .{ "parseErrorOffset", @offsetOf(H, "parse_error_offset") },
+        .{ "parseErrorMessageOffset", @offsetOf(H, "parse_error_message_offset") },
+        .{ "parseErrorMessageLen", @offsetOf(H, "parse_error_message_len") },
+    };
+    inline for (fields) |f| {
+        var v: n.Value = undefined;
+        if (n.napi_create_uint32(env, @intCast(f[1]), &v) != n.OK) return null;
+        _ = n.napi_set_named_property(env, obj, f[0], v);
+    }
+    return obj;
 }
 
 fn registerFn(env: n.Env, exports: n.Value, name: [*:0]const u8, cb: n.Callback) void {
@@ -2086,7 +2119,14 @@ fn readFileIntoBuf(buf_ptr: [*]u8, buf_len: u32, path_z: [:0]const u8) !ReadFile
 
 // The `lang` argument of parse/parseFile/parseAndLint/parseAndLintFile packs
 // the source type with the Language enum: bit 7 = module, bit 6 = globalReturn
-// (CommonJS-style top level), bits 0–5 = Language.
+// (CommonJS-style top level), bits 0–5 = Language; bit 8 = lintOnParseError
+// (parseAndLint / parseAndLintFile only).
+comptime {
+    // langOf keeps 6 bits for the Language enum.
+    const info = @typeInfo(Language).@"enum";
+    std.debug.assert(info.field_values.len < 64);
+    for (info.field_values) |v| std.debug.assert(v < 64);
+}
 fn langOf(lang_val: u32) u8 {
     return @intCast(lang_val & 0x3F);
 }
@@ -2095,6 +2135,11 @@ fn isModuleFlag(lang_val: u32) bool {
 }
 fn globalReturnFlag(lang_val: u32) bool {
     return (lang_val & 0x40) != 0;
+}
+/// Bit 8 (parseAndLint / parseAndLintFile): run rules even when the file has
+/// parse errors — for files the user's config parses with a custom parser.
+fn lintOnParseErrorFlag(lang_val: u32) bool {
+    return (lang_val & 0x100) != 0;
 }
 
 // ── parseFile(buf, path, lang) → bytesUsed ──────────────────────
@@ -2176,7 +2221,7 @@ fn napiParseAndLintFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value 
     const bytes_used = parseAndLintImpl(
         buf_ptr, @intCast(buf_len),
         file_info.source_start, file_info.source_len, langOf(lang_val),
-        isModuleFlag(lang_val), globalReturnFlag(lang_val), &.{},
+        isModuleFlag(lang_val), globalReturnFlag(lang_val), lintOnParseErrorFlag(lang_val), &.{},
         out_ptr, @intCast(out_len),
         config_ptr,
     ) catch return returnU32(env, 0);
@@ -2231,7 +2276,7 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     const bytes_used = parseAndLintImpl(
         buf_ptr, @intCast(buf_len),
         source_start, source_len, lang_enum,
-        is_module, global_return, globals,
+        is_module, global_return, lintOnParseErrorFlag(lang_val), globals,
         out_ptr, @intCast(out_buf_len),
         config_ptr,
     ) catch return returnU32(env, 0);

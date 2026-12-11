@@ -1,7 +1,7 @@
 // ezlint Bun.Worker bootstrap.
 //
 // Receives:
-//   { type: "init", rules }       — config; warm rule modules + NAPI binding
+//   { type: "init", rules, languageSettings } — config; warm rule modules + NAPI binding
 //   { type: "lint", file, seq }   — lint one file, post back diagnostics + seq
 //   { type: "shutdown" }          — exit cleanly
 //
@@ -30,7 +30,7 @@ self.onmessage = async (event) => {
       // _resolveConfig is async (it walks for eslint.config.js); we await
       // before signalling ready so the main thread doesn't dispatch lint
       // tasks before the worker can handle them.
-      lintFile = await createFileLinter({ rules: msg.rules, corePlugins: CORE_PLUGINS });
+      lintFile = await createFileLinter({ rules: msg.rules, languageSettings: msg.languageSettings, corePlugins: CORE_PLUGINS });
       self.postMessage({ type: "ready" });
       break;
     }
