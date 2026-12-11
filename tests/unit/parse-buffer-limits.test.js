@@ -115,3 +115,74 @@ test("a shared buffer grown for a large parse is dropped afterwards", () => {
   `);
   expect(out).toEqual([true, 4 << 20, false]);
 }, 60_000);
+
+test("#41: a retry capped at maxBufferBytes that still runs out of room is 'source too large'", () => {
+  // The real repro (max = need + 64) fails on some platforms and fits on
+  // others; either way it is never "invalid source".
+  const real = run(`
+    const src = ${DENSE};
+    let need = 0;
+    try { ez.parseSourceIntoBuffer(src, new ArrayBuffer(8 << 20)); } catch (e) { need = e.neededBytes; }
+    const res = [];
+    for (const f of [ez.parseSource, ez.parseAndLintSource]) {
+      try { f(src, { maxBufferBytes: need + 64 }); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
+    }
+    return [need > 8 << 20, res];
+  `);
+  expect(real[0]).toBe(true);
+  for (const r of real[1]) expect(["ok", "EZ_SOURCE_TOO_LARGE"]).toContain(r);
+
+  // Deterministic: the native side fails the retry with each failure code.
+  const out = run(`
+    const res = [];
+    for (const api of ["parse", "parseAndLint"]) {
+      const real = b[api];
+      for (const retryCode of [1, 3, 2]) {
+        let calls = 0;
+        b[api] = (buf) => {
+          const dv = new DataView(buf);
+          dv.setUint32(0, 1 << 20, true);
+          dv.setUint32(4, calls++ === 0 ? 1 : retryCode, true);
+          return 0;
+        };
+        const f = api === "parse" ? ez.parseSource : ez.parseAndLintSource;
+        try { f("let x = 1;", { maxBufferBytes: 4 << 20 }); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
+        res.push(calls);
+      }
+      b[api] = real;
+    }
+    return res;
+  `);
+  expect(out).toEqual([
+    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parse failed (invalid source)", 2,
+    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parseAndLintSource failed (invalid source)", 2,
+  ]);
+}, 60_000);
+
+test("#41: the parse-into-buffer APIs set the native limit from their own options", () => {
+  const out = run(`
+    const src = ${DENSE};
+    const res = [];
+    for (const api of ["parseSourceIntoBuffer", "parseAndLintSourceIntoBuffer"]) {
+      try { ez.parseSource(src, { maxBufferBytes: 2 << 20 }); } catch (_) {}
+      try { ez[api](src, new ArrayBuffer(8 << 20)); res.push(null); } catch (e) { res.push([e.code, e.neededBytes > 8 << 20]); }
+      try { ez[api](src, new ArrayBuffer(8 << 20), { maxBufferBytes: 2 << 20 }); res.push(null); } catch (e) { res.push([e.code, e.neededBytes]); }
+    }
+    return res;
+  `);
+  expect(out).toEqual([
+    ["EZ_BUFFER_TOO_SMALL", true], ["EZ_SOURCE_TOO_LARGE", 0],
+    ["EZ_BUFFER_TOO_SMALL", true], ["EZ_SOURCE_TOO_LARGE", 0],
+  ]);
+}, 60_000);
+
+test("#41: maxBufferBytes floors first and must be at least HEADER_SIZE", () => {
+  const out = run(`
+    const res = [];
+    for (const v of [0.5, 1, ez.HEADER_SIZE - 0.5, ez.HEADER_SIZE + 0.5, 4 << 20]) {
+      try { ez.parseSource("let x = 1;", { maxBufferBytes: v }); res.push("ok"); } catch (e) { res.push(e.name === "TypeError" ? "TypeError" : e.code); }
+    }
+    return res;
+  `);
+  expect(out).toEqual(["TypeError", "TypeError", "TypeError", "EZ_SOURCE_TOO_LARGE", "ok"]);
+}, 60_000);

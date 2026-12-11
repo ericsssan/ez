@@ -107,10 +107,11 @@ const FAIL_TOO_LARGE = 3;
 function _maxBufferBytes(options) {
   const v = options && options.maxBufferBytes;
   if (v === undefined || v === null) return DEFAULT_MAX_BUFFER_BYTES;
-  if (typeof v !== "number" || !(v > 0)) {
-    throw new TypeError(`ez: maxBufferBytes must be a positive number, got ${v}`);
+  const n = typeof v === "number" ? Math.floor(v) : NaN;
+  if (!(n >= HEADER_SIZE)) {
+    throw new TypeError(`ez: maxBufferBytes must be a number of at least ${HEADER_SIZE} (HEADER_SIZE), got ${v}`);
   }
-  return Math.min(Math.floor(v), MAX_BUFFER_BYTES_LIMIT);
+  return Math.min(n, MAX_BUFFER_BYTES_LIMIT);
 }
 
 // Tell the native side how far it may measure (see _neededSize). Set before
@@ -140,6 +141,18 @@ function _neededSize(buf, max, what) {
   if (code !== FAIL_NEED_BYTES || needed === 0) return 0;
   if (needed > max) throw _tooLarge(what, max, needed);
   return Math.min(needed + Math.ceil(needed / 8) + 64 * 1024, max);
+}
+
+// After the retry also returned 0: throw "source too large" when it still ran
+// out of room (a retry capped at `max` loses its margin) or hit the limit.
+// Invalid source returns, for the caller's "invalid source" error.
+function _checkRetryFailure(buf, max, what) {
+  if (buf.byteLength < 8) return;
+  const dv = new DataView(buf);
+  const needed = dv.getUint32(0, true);
+  const code = dv.getUint32(4, true);
+  if (code === FAIL_NEED_BYTES) throw _tooLarge(what, max, needed);
+  if (code === FAIL_TOO_LARGE) throw _tooLarge(what, max, 0);
 }
 
 // The shared buffer, at least `totalBytes` (at most `max` unless it is
@@ -215,6 +228,9 @@ function _parseSourceGrowing(source, run, max) {
     if (size > 0) {
       enc = _encodeSource(source, max, size);
       bytesUsed = run(enc.buf, enc.sourceStart, enc.sourceLen);
+      if (bytesUsed === 0) {
+        try { _checkRetryFailure(enc.buf, max, "the source"); } catch (e) { _releaseIfLarge(enc.buf); throw e; }
+      }
     }
   }
   _releaseIfLarge(enc.buf);
@@ -241,6 +257,9 @@ function _parseFileGrowing(filePath, run, max) {
     if (size > 0) {
       buf = ensureBufferBytes(size, max);
       bytesUsed = run(buf);
+      if (bytesUsed === 0) {
+        try { _checkRetryFailure(buf, max, filePath); } catch (e) { _releaseIfLarge(buf); throw e; }
+      }
     }
   }
   _releaseIfLarge(buf);
@@ -735,13 +754,14 @@ function _intoBufferError(name, buf) {
  * code needs 25-35x its UTF-8 size plus HEADER_SIZE, dense code (short
  * statements) 100x or more. When the buffer is too small this throws an error
  * with `code: "EZ_BUFFER_TOO_SMALL"` and `neededBytes`, the size the parse
- * needs (measured natively, up to maxBufferBytes of the last parse call, 512 MB
- * by default); allocate that plus ~1/8 and call again. Invalid source throws
- * with `neededBytes: 0`.
+ * needs (measured natively, up to options.maxBufferBytes, 512 MB by default);
+ * allocate that plus ~1/8 and call again. Invalid source throws with
+ * `neededBytes: 0`.
  * Returns { ast: AstView, sourceStart, sourceLen }.
  */
 function parseSourceIntoBuffer(source, targetBuf, options = {}) {
   const b = loadBinding();
+  _setNativeMax(b, _maxBufferBytes(options));
   const lang = options.lang
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
@@ -780,6 +800,7 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
  */
 function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
   const b = loadBinding();
+  _setNativeMax(b, _maxBufferBytes(options));
   const lang = options.lang
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
