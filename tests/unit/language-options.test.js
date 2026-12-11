@@ -8,7 +8,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const { lint, lintSource } = require("../../js/api");
+const { lint, lintSource, fix, _resetCustomParserWarning } = require("../../js/api");
 
 const RULES = { "no-debugger": "error" };
 
@@ -116,10 +116,50 @@ test("legacy-shaped top-level parserOptions.ecmaFeatures.jsx is honoured", async
 test("a files-scoped entry applies only to the files it matches, relative to the config folder", async () => {
   const d = project("files", cfg([{ files: ["lib/**/*.js"], languageOptions: { sourceType: "commonjs" } }]),
     { "lib/a.js": CJS_SRC, "src/a.js": CJS_SRC });
-  // cwd is the parent folder: `files` must still match relative to the config file.
-  const opts = { cwd: dir, configFile: path.join(d, "eslint.config.mjs") };
-  onlyDebugger(await diagsOf(d, "lib/a.js", opts));
-  expect(fatalMessage(await diagsOf(d, "src/a.js", opts))).toContain("Octal");
+  onlyDebugger(await diagsOf(d, "lib/a.js"));
+  expect(fatalMessage(await diagsOf(d, "src/a.js"))).toContain("Octal");
+});
+
+test("with an explicit config file (-c), `files` match relative to cwd, as in ESLint", async () => {
+  const d = project("files-c", cfg([{ files: ["lib/**/*.js"], languageOptions: { sourceType: "commonjs" } }]),
+    { "lib/a.js": CJS_SRC, "sub/lib/a.js": CJS_SRC });
+  const configFile = path.join(d, "eslint.config.mjs");
+  // cwd = the config folder: lib/a.js matches.
+  onlyDebugger(await diagsOf(d, "lib/a.js", { cwd: d, configFile }));
+  // cwd = sub/: sub/lib/a.js matches, the config folder's lib/a.js doesn't.
+  const sub = path.join(d, "sub");
+  onlyDebugger(await diagsOf(d, "sub/lib/a.js", { cwd: sub, configFile }));
+  expect(fatalMessage(await diagsOf(d, "lib/a.js", { cwd: sub, configFile }))).toContain("Octal");
+});
+
+test("files patterns: nested arrays (all must match) and functions", async () => {
+  const d = project("files-kinds", `export default [
+  { files: [["**/*.js", "!w.js"]], languageOptions: { sourceType: "commonjs" } },
+  { files: [(f) => f.endsWith("fn.mjs")], languageOptions: { sourceType: "commonjs" } },
+];\n`, { "a.js": CJS_SRC, "w.js": CJS_SRC, "fn.mjs": CJS_SRC, "x.mjs": CJS_SRC });
+  // Nested array: a.js matches both patterns; w.js fails "!w.js".
+  onlyDebugger(await diagsOf(d, "a.js"));
+  expect(fatalMessage(await diagsOf(d, "w.js"))).toContain("Octal");
+  // A function pattern is called with the absolute path.
+  onlyDebugger(await diagsOf(d, "fn.mjs"));
+  expect(fatalMessage(await diagsOf(d, "x.mjs"))).toContain("Octal");
+});
+
+test("a files pattern ez can't evaluate makes its entry apply", async () => {
+  const d = project("files-unevaluable", `export default [
+  { files: [{ not: "a pattern" }], languageOptions: { sourceType: "script" } },
+  { files: [() => { throw new Error("boom"); }], languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } },
+];\n`, { "a.js": OCTAL_SRC, "App.js": "const App = () => <div/>;\ndebugger;\n" });
+  onlyDebugger(await diagsOf(d, "a.js"));
+  onlyDebugger(await diagsOf(d, "App.js"));
+});
+
+test('files ["**/*.js", "!w.js"] matches w.js too, as in ESLint (any pattern may match)', async () => {
+  const d = project("files-neg", cfg([{ files: ["**/*.js", "!w.js"], languageOptions: { sourceType: "commonjs" } }]),
+    { "w.js": CJS_SRC, "x.mjs": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "w.js"));
+  // "!w.js" matches every other file: x.mjs is commonjs too.
+  onlyDebugger(await diagsOf(d, "x.mjs"));
 });
 
 test("an entry's ignores exclude files from its languageOptions", async () => {
@@ -140,6 +180,7 @@ test("lintSource() honours languageOptions passed by the caller", async () => {
 });
 
 test("a custom parser: ez's parse errors are not fatal, rules still run, one warning", async () => {
+  _resetCustomParserWarning();
   const d = project("custom-parser", `export default [{
   languageOptions: { parser: { meta: { name: "@babel/eslint-parser" }, parse() {} } },
 }];\n`, { "a.js": "var c = ;\ndebugger;\n", "b.js": "debugger;\n" });
@@ -158,6 +199,60 @@ test("a custom parser: ez's parse errors are not fatal, rules still run, one war
   expect(warnings[0]).toContain("@babel/eslint-parser");
 });
 
+const EZ_CLI = path.resolve(__dirname, "../../bin/ez.js");
+const RUNTIME = (typeof Bun !== "undefined" && Bun.which("node")) || process.execPath;
+const TS_PARSER = require.resolve("@typescript-eslint/parser", { paths: [path.resolve(__dirname, "../../js")] });
+
+test("typescript-eslint's parser is not a custom parser: a broken .ts file is fatal and never fixed", async () => {
+  // The shape of typescript-eslint's base config: the parser, no `files`.
+  const d = project("ts-base", `import * as parser from ${JSON.stringify(TS_PARSER)};
+export default [
+  { name: "typescript-eslint/base", languageOptions: { parser, sourceType: "module" } },
+  { rules: { "no-extra-semi": "error" } },
+];\n`, { "broken.ts": "let a = 1;;\nlet c = ;\n", "good.js": "var b = 1;;\n" });
+  const writes = [];
+  const orig = process.stderr.write;
+  _resetCustomParserWarning();
+  process.stderr.write = function (chunk) { writes.push(String(chunk)); return true; };
+  let results;
+  try {
+    results = await lint([path.join(d, "broken.ts"), path.join(d, "good.js")], { cwd: d, includeClean: true });
+  } finally {
+    process.stderr.write = orig;
+  }
+  expect(writes.filter(w => w.includes("custom parsers"))).toEqual([]);
+  const byFile = Object.fromEntries(results.map(r => [path.basename(r.file), r.diagnostics]));
+  expect(fatalMessage(byFile["broken.ts"])).toBe("Parsing error: Expected expression");
+  expect(byFile["good.js"].map(x => x.ruleId)).toEqual(["no-extra-semi"]);
+
+  const r = spawnSync(RUNTIME, [EZ_CLI, "lint", "--fix", "broken.ts", "good.js"], { cwd: d, encoding: "utf8" });
+  expect(r.status).toBe(1);
+  expect(r.stdout).toContain("Parsing error");
+  expect(fs.readFileSync(path.join(d, "broken.ts"), "utf8")).toBe("let a = 1;;\nlet c = ;\n");
+  expect(fs.readFileSync(path.join(d, "good.js"), "utf8")).toBe("var b = 1;\n");
+});
+
+test("a custom parser: a file ez can't parse is linted but not fixed; a good file is fixed", async () => {
+  const d = project("custom-fix", `export default [{
+  languageOptions: { parser: { meta: { name: "@babel/eslint-parser" }, parseForESLint() {} } },
+  rules: { "no-extra-semi": "error" },
+}];\n`, { "broken.js": "var a = 1;;\nvar c = ;\n", "good.js": "var b = 1;;\n" });
+  const orig = process.stderr.write;
+  process.stderr.write = function () { return true; };
+  let out;
+  try {
+    out = await fix([path.join(d, "broken.js"), path.join(d, "good.js")], { cwd: d });
+  } finally {
+    process.stderr.write = orig;
+  }
+  expect(out.fixedFiles).toEqual([path.join(d, "good.js")]);
+  expect(fs.readFileSync(path.join(d, "broken.js"), "utf8")).toBe("var a = 1;;\nvar c = ;\n");
+  expect(fs.readFileSync(path.join(d, "good.js"), "utf8")).toBe("var b = 1;\n");
+  // The broken file is still linted: its no-extra-semi report is kept, unfixed.
+  const broken = out.results.find(r => r.file.endsWith("broken.js"));
+  expect(broken.diagnostics.map(x => [x.ruleId, x.fatal, !!x.fix])).toEqual([["no-extra-semi", undefined, false]]);
+});
+
 test("the bun ezlint CLI reads languageOptions from its config", () => {
   // ezlint bundles ESLint's core rules from the eslint submodule, which CI
   // doesn't check out.
@@ -173,4 +268,24 @@ test("the bun ezlint CLI reads languageOptions from its config", () => {
     expect(r.stdout).not.toContain("Parsing error");
     expect(r.stdout).toContain("no-debugger");
   }
+});
+
+test("the bun ezlint CLI: -c matches files relative to cwd; workers warn about custom parsers once", () => {
+  const rulesDir = path.resolve(__dirname, "../conformance/eslint/lib/rules");
+  if (typeof Bun === "undefined" || !fs.existsSync(rulesDir)) return;
+  const d = project("ezlint-c", `export default [
+  { rules: ${JSON.stringify(RULES)} },
+  { files: ["lib/**/*.js"], languageOptions: { sourceType: "commonjs" } },
+  { files: [(f) => /p[0-9]\.js$/.test(f)], languageOptions: { parser: { meta: { name: "@babel/eslint-parser" } } } },
+];\n`, { "sub/lib/a.js": CJS_SRC, "lib/a.js": CJS_SRC, "p1.js": "var c = ;\ndebugger;\n", "p2.js": "debugger;\n" });
+  const cli = path.resolve(__dirname, "../../src/bun/lint.js");
+  const run = (cwd, files, workers) => spawnSync(process.execPath,
+    [cli, `--workers=${workers}`, "--config", path.join(d, "eslint.config.mjs"), ...files.map(f => path.join(d, f))],
+    { cwd, encoding: "utf8", timeout: 60000 });
+  const sub = path.join(d, "sub");
+  expect(run(sub, ["sub/lib/a.js"], 0).stdout).not.toContain("Parsing error");
+  expect(run(sub, ["lib/a.js"], 0).stdout).toContain("Parsing error");
+  const r = run(d, ["p1.js", "p2.js"], 2);
+  expect(r.stdout).not.toContain("Parsing error");
+  expect(r.stderr.split("custom parsers are not supported").length - 1).toBe(1);
 });

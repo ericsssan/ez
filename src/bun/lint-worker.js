@@ -1,7 +1,7 @@
 // ezlint Bun.Worker bootstrap.
 //
 // Receives:
-//   { type: "init", rules, languageSettings } — config; warm rule modules + NAPI binding
+//   { type: "init", rules, languageConfig } — config; warm rule modules + NAPI binding
 //   { type: "lint", file, seq }   — lint one file, post back diagnostics + seq
 //   { type: "shutdown" }          — exit cleanly
 //
@@ -18,7 +18,7 @@
 
 // Static relative require (see lint.js for rationale) so `bun build --compile`
 // inlines api.js and its transitive closure into this worker's bundle too.
-const { createFileLinter } = require("../../js/api.js");
+const { createFileLinter, loadLanguageSettings } = require("../../js/api.js");
 const { DESCRIPTORS: CORE_PLUGINS } = require("./recommended-rules.js");
 
 let lintFile = null;
@@ -30,7 +30,13 @@ self.onmessage = async (event) => {
       // _resolveConfig is async (it walks for eslint.config.js); we await
       // before signalling ready so the main thread doesn't dispatch lint
       // tasks before the worker can handle them.
-      lintFile = await createFileLinter({ rules: msg.rules, languageSettings: msg.languageSettings, corePlugins: CORE_PLUGINS });
+      // The main thread already warned about custom parsers.
+      const languageSettings = msg.languageConfig
+        ? await loadLanguageSettings(msg.languageConfig.path, msg.languageConfig.baseDir)
+        : undefined;
+      lintFile = await createFileLinter({
+        rules: msg.rules, languageSettings, warnCustomParser: false, corePlugins: CORE_PLUGINS,
+      });
       self.postMessage({ type: "ready" });
       break;
     }
