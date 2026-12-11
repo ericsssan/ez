@@ -12,7 +12,7 @@ const path = require("path");
 
 const CHILD = `
 const b = require(${JSON.stringify(path.resolve(__dirname, "../../zig-out/lib/ez.node"))});
-const HEADER = 136;
+const HEADER = 176;
 // ~107 KB: over the 100 KB streaming threshold, dense enough that the AST
 // needs far more than the 32x buffer the JS wrappers allocate.
 const src = Buffer.from("function f(a, b) { return a + b * 2 - 1; }\\n".repeat(2500));
