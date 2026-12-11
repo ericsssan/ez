@@ -22,7 +22,7 @@ const OCTAL_SRC = 'fs.chmodSync("x", 0777);\ndebugger;\n';
 const JSX_SRC = "export const App = () => <div>hi</div>;\ndebugger;\n";
 
 let dir;
-beforeAll(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "ez-language-options-")); });
+beforeAll(() => { dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ez-language-options-")); });
 afterAll(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
 // Writes `files` (relative path → source) and, unless `configSrc` is null,

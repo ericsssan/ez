@@ -35,7 +35,7 @@ self.onmessage = async (event) => {
         ? await loadLanguageSettings(msg.languageConfig.path, msg.languageConfig.baseDir)
         : undefined;
       lintFile = await createFileLinter({
-        rules: msg.rules, languageSettings, warnCustomParser: false, corePlugins: CORE_PLUGINS,
+        rules: msg.rules, languageSettings, warnCustomParser: false, noConfigLookup: true, corePlugins: CORE_PLUGINS,
       });
       self.postMessage({ type: "ready" });
       break;
