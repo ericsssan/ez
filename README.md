@@ -99,15 +99,20 @@ The AST buffer takes a multiple of the source size: 25-35x for typical code,
 up to ~250x for the densest code (short statements such as `x;` or `a+b;`
 repeated). The first parse of a file gets 48x; when that is not enough, the
 native side measures what the parse needs and the parse is retried once at that
-size, so a large dense file briefly needs about twice its final buffer. Every
+size. Until the failed buffer is collected, one call can hold up to about 3x
+`maxBufferBytes` (the failed buffer, the native scratch block it measures in,
+and the retry buffer). Every
 buffer is capped by the `maxBufferBytes` option of `parse`, `parseSource`,
 `parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB);
 a source that needs more fails with `code: "EZ_SOURCE_TOO_LARGE"`. Lower it
-when parsing untrusted input. The shared buffer is dropped after any parse that
+when parsing untrusted input. Reserving the scratch block can fail under strict
+overcommit (`vm.overcommit_memory=2`) or an `RLIMIT_AS` limit; that is also
+reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer is dropped after any parse that
 grew it past 64 MB, so one large file does not keep that memory for the life of
 the process. `parseSourceIntoBuffer` and `parseAndLintSourceIntoBuffer` never
 grow or retry: on a buffer that is too small they throw
-`code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`.
+`code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`, measured up to their own
+`maxBufferBytes` option.
 
 ## Requirements
 
