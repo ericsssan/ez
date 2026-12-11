@@ -521,6 +521,10 @@ pub fn buildTraversalParallel(
         .parents = parents,
     };
     const aux_thread = std.Thread.spawn(.{}, AuxJob.run, .{&aux_job}) catch null;
+    // aux_job lives in this frame: join before any error return below, or the
+    // aux thread keeps writing into a dead stack frame.
+    var aux_live: ?std.Thread = aux_thread;
+    errdefer if (aux_live) |t| t.join();
 
     // Core path: postorder + mintok + preorder + dfs (parents already done).
     const pre_order = try alloc.alloc(u32, n);
@@ -602,6 +606,7 @@ pub fn buildTraversalParallel(
 
     if (aux_thread) |t| {
         t.join();
+        aux_live = null;
         if (aux_job.err) |e| return e;
     } else {
         // Fallback: aux runs synchronously here.
