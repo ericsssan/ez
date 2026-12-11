@@ -682,6 +682,10 @@ pub fn writeSemanticData(
         // Spawn failed: run synchronously here.
         ScopeRefAuxJob.run(&scope_ref_aux);
     }
+    // scope_ref_aux and total_through live in this frame: join before any
+    // error return below, or the sub-thread writes into a dead stack frame.
+    var scope_ref_aux_live: ?std.Thread = scope_ref_aux_thread;
+    errdefer if (scope_ref_aux_live) |t| t.join();
 
     // ── Scope → symbols CSR (counting sort of symbols by scope) ───────
     // Provides a correct indirection array so that scope_bindings_start[s]
@@ -875,6 +879,7 @@ pub fn writeSemanticData(
     // Join the scope_ref/through CSR sub-thread before reading its outputs.
     if (scope_ref_aux_thread) |t| {
         t.join();
+        scope_ref_aux_live = null;
         if (scope_ref_aux.err) |e| return e;
     }
 
@@ -1325,8 +1330,12 @@ pub const JsBufferAllocator = struct {
         return @intCast(buf_start + self.inner.end_index);
     }
 
+    /// Lock-free (CAS on the bump index). One partition is shared by several
+    /// threads in the NAPI streaming path (main, the traversal thread and its
+    /// aux sub-thread, and tag CSR), so the plain FixedBufferAllocator
+    /// interface would race on `end_index` and hand out overlapping slices.
     pub fn allocator(self: *JsBufferAllocator) std.mem.Allocator {
-        return self.inner.allocator();
+        return self.inner.threadSafeAllocator();
     }
 
     /// Total bytes consumed in the buffer (header + bump region).
