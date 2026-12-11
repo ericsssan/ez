@@ -95,7 +95,7 @@ pub const LintDiagnostic = struct {
             file_path,
             loc.line + 1,
             loc.column + 1,
-            self.severity.symbol(),
+            @tagName(self.severity),
             name,
         });
     }

@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Check if input is a directory by trying to open it
-    if (Io.Dir.cwd().openDir(io, input_path, .{}) catch null) |base_dir| {
+    if (Io.Dir.cwd().openDir(io, input_path, .{ .iterate = true }) catch null) |base_dir| {
         // Walk directory recursively collecting .js files
         try walkDir(io, allocator, base_dir, input_path, &file_list);
     } else {
@@ -299,7 +299,7 @@ fn walkDir(io: std.Io, allocator: std.mem.Allocator, base_dir: std.Io.Dir, base_
             const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ item.path, entry.name }) catch continue;
 
             if (entry.kind == .directory) {
-                const sub_dir = item.dir.openDir(io, entry.name, .{}) catch continue;
+                const sub_dir = item.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
                 try stack.append(allocator, .{ .dir = sub_dir, .path = try allocator.dupe(u8, full_path) });
             } else if (std.mem.endsWith(u8, entry.name, ".js")) {
                 try list.append(allocator, try allocator.dupe(u8, full_path));

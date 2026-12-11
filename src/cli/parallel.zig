@@ -1,4 +1,5 @@
 const std = @import("std");
+const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 const parser = @import("es_parser");
 const Lexer = parser.Lexer;
@@ -20,11 +21,11 @@ const InlineDisables = linter.inline_disable.InlineDisables;
 
 /// Simple spin-lock mutex using std.atomic.Mutex.
 /// Provides a blocking `lock()` via busy-wait on `tryLock()`.
-/// Wall-clock nanoseconds (monotonic). Used by stage instrumentation.
-extern "c" fn clock_gettime_nsec_np(clk: c_int) u64;
-const CLOCK_UPTIME_RAW: c_int = 8;
+/// Monotonic nanoseconds. Used by stage instrumentation.
 fn nowNs() u64 {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 const SpinLock = struct {
@@ -85,9 +86,6 @@ pub const ParallelRunner = struct {
     /// When true, lintOneFile3Stage prints per-stage start/end timestamps
     /// for each file so we can decompose the 3-stage pipeline wallclock.
     bench_stage_log: bool = false,
-    /// 0 = use default (PUBLISH_BATCH-1). Set to batch_size-1 to override.
-    bench_lex_batch_mask: usize = 0,
-    bench_sem_batch_mask: usize = 0,
     /// 0 = use default (cpu_count/3). Override pool2 reserved lex worker count.
     bench_n_lex: usize = 0,
 
@@ -322,7 +320,7 @@ pub const ParallelRunner = struct {
     /// Maximum file size we'll process (matches readFileAlloc limit elsewhere).
     const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
-    const AT_FDCWD: std.posix.fd_t = -2;
+    const AT_FDCWD = std.posix.AT.FDCWD;
 
     /// macOS fcntl command: queue an async kernel-side read into the page cache.
     /// Returns immediately. Subsequent read()/mmap-fault hits the now-cached pages.
@@ -346,9 +344,7 @@ pub const ParallelRunner = struct {
     }
 
     fn fdSize(fd: c_int) u64 {
-        var stat: std.posix.Stat = undefined;
-        if (std.c.fstat(fd, &stat) != 0) return 0;
-        return @intCast(stat.size);
+        return stat_size.fdSize(fd) orelse 0;
     }
 
     /// Read-or-mmap helper. Returns the source bytes plus an "is_mmap" flag for
@@ -1233,7 +1229,7 @@ pub const ParallelRunner = struct {
                 .parse_error => {
                     const err = &tree.errors[ref.idx];
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        file_path, loc.line + 1, column + 1, err.severity.symbol(), err.message,
+                        file_path, loc.line + 1, column + 1, @tagName(err.severity), err.message,
                     }) catch continue;
                     output_buf.appendSlice(arena, out) catch {};
                     error_count += 1;
@@ -1247,7 +1243,7 @@ pub const ParallelRunner = struct {
                     }
                     const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
-                        file_path, loc.line + 1, column + 1, diag.severity.symbol(), rn,
+                        file_path, loc.line + 1, column + 1, @tagName(diag.severity), rn,
                     }) catch continue;
                     output_buf.appendSlice(arena, out) catch {};
                 },
@@ -1334,7 +1330,7 @@ pub const ParallelRunner = struct {
                 .parse_error => {
                     const err = &tree.errors[ref.idx];
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        file_path, loc.line + 1, loc.column + 1, err.severity.symbol(), err.message,
+                        file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
                     }) catch continue;
                     output_buf.appendSlice(arena, out) catch {};
                     error_count += 1;
@@ -1348,7 +1344,7 @@ pub const ParallelRunner = struct {
                     }
                     const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
-                        file_path, loc.line + 1, loc.column + 1, diag.severity.symbol(), rn,
+                        file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), rn,
                     }) catch continue;
                     output_buf.appendSlice(arena, out) catch {};
                 },
@@ -1400,9 +1396,7 @@ pub const ParallelRunner = struct {
         @memcpy(path_buf[0..path.len], path);
         path_buf[path.len] = 0;
         const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-        var st: std.posix.Stat = undefined;
-        if (std.c.fstatat(AT_FDCWD, path_z, &st, 0) != 0) return 0;
-        return @intCast(st.size);
+        return stat_size.pathSize(path_z) orelse 0;
     }
 
     /// Synchronous wrapper around POSIX AIO: open file, submit one aio_read,
@@ -1870,8 +1864,6 @@ pub const ParallelRunner = struct {
         defer arena_parse.deinit();
         var arena_sem = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_sem.deinit();
-        var arena_cfg = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena_cfg.deinit();
 
         const source: []const u8 = presource orelse aioReadFull(arena_parse.allocator(), file_path) orelse {
             const msg = std.fmt.allocPrint(self.allocator, "{s}: error: read failed\n", .{file_path}) catch "";
@@ -1882,20 +1874,12 @@ pub const ParallelRunner = struct {
         const lang = Language.fromExtension(file_path) orelse .js;
         const is_module = std.mem.endsWith(u8, file_path, ".mjs") or std.mem.endsWith(u8, file_path, ".mts");
 
-        // Pre-allocate the token buffer to max_toks.  Both the lex thread
-        // (writer) and parse thread (reader) reference the same backing memory
-        // through it — the streaming hooks below gate visibility via atomics.
-        const max_toks: u32 = @max(@as(u32, @intCast(source.len)) / 5 + 64, 64);
+        // The lex thread replaces this with its full token list before it
+        // sets `lex_done`; the parse thread reads it only after that.
         var tokens_buf = TokenList{};
-        tokens_buf.ensureTotalCapacity(arena_parse.allocator(), max_toks) catch {
-            self.appendResult(.{ .file_path = file_path, .output = "", .error_count = 1, .warning_count = 0, .had_error = true });
-            return;
-        };
-        tokens_buf.len = max_toks;
 
         var published    = std.atomic.Value(usize).init(0);
         var lex_done     = std.atomic.Value(bool).init(false);
-        var events_pub   = std.atomic.Value(usize).init(0);
         var parse_done   = std.atomic.Value(bool).init(false);
         var ast_view: Ast = undefined;
         var ast_ready    = std.atomic.Value(bool).init(false);
@@ -1908,36 +1892,26 @@ pub const ParallelRunner = struct {
             publish: *std.atomic.Value(usize),
             lex_done: *std.atomic.Value(bool),
             t_start: *u64, t_end: *u64,
-            lex_batch_mask: usize,
         };
         const ParseCtx = struct {
             alloc: std.mem.Allocator,
             source: []const u8,
-            tokens: TokenList.Slice,
+            tokens_buf: *TokenList,
             lang: Language,
             is_module: bool,
-            cap_hint: usize,
             published_len: *std.atomic.Value(usize),
             lex_done: *std.atomic.Value(bool),
-            events_pub: *std.atomic.Value(usize),
             parse_done: *std.atomic.Value(bool),
             ast_view: *Ast,
             ast_ready: *std.atomic.Value(bool),
             t_spawn: *u64, t_first_token_seen: *u64, t_end: *u64,
-            lex_stall_count: u64 = 0,
-            lex_stall_ns: u64 = 0,
-            sem_batch_mask: usize,
         };
         const SemCtx = struct {
             alloc: std.mem.Allocator,
-            alloc_cfg: std.mem.Allocator,
             ast: *const Ast,
-            cap_hint: usize,
-            events_pub: *std.atomic.Value(usize),
             parse_done: *std.atomic.Value(bool),
             ast_ready: *std.atomic.Value(bool),
             t_spawn: *u64, t_ast_ready_seen: *u64, t_end: *u64,
-            sem_stats: event_resolver.Stats = .{},
         };
 
         const lex_runner = struct {
@@ -1960,34 +1934,32 @@ pub const ParallelRunner = struct {
                 _ = &result;
             }
         }.go;
+        // es-parser removed its streaming parse/resolve hooks (es-parser #20),
+        // so each stage now waits for its predecessor to finish rather than
+        // consuming partial output.  The three threads are kept so the
+        // per-stage timing in `bench_stage_log` still lines up.
         const parse_runner = struct {
             fn go(c: *ParseCtx) void {
                 c.t_spawn.* = nowNs();
-                while (c.published_len.load(.acquire) == 0 and !c.lex_done.load(.acquire)) std.atomic.spinLoopHint();
+                while (!c.lex_done.load(.acquire)) std.atomic.spinLoopHint();
                 c.t_first_token_seen.* = nowNs();
-                var tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens, .{
+                if (c.published_len.load(.acquire) == 0) {
+                    // Lex failed; the sem stage sees parse_done without ast_ready.
+                    c.parse_done.store(true, .release);
+                    c.t_end.* = nowNs();
+                    return;
+                }
+                const tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens_buf.slice(), .{
                     .language = c.lang,
                     .is_module = c.is_module,
                     .emit_events = true,
-                    .streaming = .{
-                        .published_len = c.published_len,
-                        .lex_done = c.lex_done,
-                        .capacity_hint = c.cap_hint,
-                        .events_publish_to = c.events_pub,
-                        .ast_view_out = c.ast_view,
-                        .ast_ready = c.ast_ready,
-                        .lex_stall_count_out = &c.lex_stall_count,
-                        .lex_stall_ns_out    = &c.lex_stall_ns,
-                        .sem_batch_mask      = c.sem_batch_mask,
-                    },
                 }) catch {
-                    c.events_pub.store(c.events_pub.load(.monotonic), .release);
                     c.parse_done.store(true, .release);
                     c.t_end.* = nowNs();
                     return;
                 };
-                _ = &tree;
-                c.events_pub.store(tree.scope_events.len, .release);
+                c.ast_view.* = tree;
+                c.ast_ready.store(true, .release);
                 c.parse_done.store(true, .release);
                 c.t_end.* = nowNs();
             }
@@ -1995,45 +1967,20 @@ pub const ParallelRunner = struct {
         const sem_runner = struct {
             fn go(c: *SemCtx) void {
                 c.t_spawn.* = nowNs();
-                while (!c.ast_ready.load(.acquire)) std.atomic.spinLoopHint();
+                while (!c.ast_ready.load(.acquire)) {
+                    if (c.parse_done.load(.acquire) and !c.ast_ready.load(.acquire)) {
+                        c.t_ast_ready_seen.* = nowNs();
+                        c.t_end.* = c.t_ast_ready_seen.*;
+                        return;
+                    }
+                    std.atomic.spinLoopHint();
+                }
                 c.t_ast_ready_seen.* = nowNs();
-                // Streaming path with parallel sem split.
                 const opts = event_resolver.Options{
                     .skip_resolve = false,
                     .skip_ref_ranges = true,
-                    .streaming = .{
-                        .events_published = c.events_pub,
-                        .parse_done       = c.parse_done,
-                        .node_count_hint  = c.cap_hint * 2,
-                        .stats            = &c.sem_stats,
-                    },
                 };
-                const events_slice = c.ast.scope_events;
-                const cfg_alloc = c.alloc_cfg;
-                const cfg_worker = event_resolver.ScopeCfgParallel.start(
-                    cfg_alloc, c.ast, events_slice, opts,
-                ) catch {
-                    c.t_end.* = nowNs();
-                    return;
-                };
-                const scope = event_resolver.resolveFullScope(
-                    c.alloc, c.ast, events_slice, opts,
-                ) catch {
-                    var dropped = cfg_worker.join(cfg_alloc) catch {
-                        c.t_end.* = nowNs();
-                        return;
-                    };
-                    dropped.deinit(cfg_alloc);
-                    c.t_end.* = nowNs();
-                    return;
-                };
-                const cfg = cfg_worker.join(cfg_alloc) catch {
-                    var s = scope;
-                    s.deinit(c.alloc);
-                    c.t_end.* = nowNs();
-                    return;
-                };
-                var sem = event_resolver.combineParts(c.alloc, scope, cfg) catch {
+                var sem = event_resolver.resolveFull(c.alloc, c.ast, c.ast.scope_events, opts) catch {
                     c.t_end.* = nowNs();
                     return;
                 };
@@ -2050,21 +1997,18 @@ pub const ParallelRunner = struct {
             .alloc = arena_lex.allocator(), .source = source, .tokens_buf = &tokens_buf,
             .lang = lang, .publish = &published, .lex_done = &lex_done,
             .t_start = &t_lex_start, .t_end = &t_lex_end,
-            .lex_batch_mask = if (self.bench_lex_batch_mask != 0) self.bench_lex_batch_mask else Lexer.PUBLISH_BATCH - 1,
         };
         var parse_ctx = ParseCtx{
-            .alloc = arena_parse.allocator(), .source = source, .tokens = tokens_buf.slice(),
-            .lang = lang, .is_module = is_module, .cap_hint = max_toks,
+            .alloc = arena_parse.allocator(), .source = source, .tokens_buf = &tokens_buf,
+            .lang = lang, .is_module = is_module,
             .published_len = &published, .lex_done = &lex_done,
-            .events_pub = &events_pub, .parse_done = &parse_done,
+            .parse_done = &parse_done,
             .ast_view = &ast_view, .ast_ready = &ast_ready,
             .t_spawn = &t_parse_spawn, .t_first_token_seen = &t_parse_first, .t_end = &t_parse_end,
-            .sem_batch_mask = if (self.bench_sem_batch_mask != 0) self.bench_sem_batch_mask else parser.scope_events.EventStream.PUBLISH_BATCH - 1,
         };
         var sem_ctx = SemCtx{
-            .alloc = arena_sem.allocator(), .alloc_cfg = arena_cfg.allocator(),
-            .ast = &ast_view, .cap_hint = max_toks,
-            .events_pub = &events_pub,
+            .alloc = arena_sem.allocator(),
+            .ast = &ast_view,
             .parse_done = &parse_done, .ast_ready = &ast_ready,
             .t_spawn = &t_sem_spawn, .t_ast_ready_seen = &t_sem_ready, .t_end = &t_sem_end,
         };
@@ -2090,21 +2034,17 @@ pub const ParallelRunner = struct {
                 (t_lex_end - t_pipeline_start) / 1000,
                 (t_lex_end - t_lex_start) / 1000,
             });
-            std.debug.print("  parse : spawn={d}us first_tok={d}us end={d}us  active={d}us  lex_stalls={d} stall_ns={d}us\n", .{
+            std.debug.print("  parse : spawn={d}us lex_done={d}us end={d}us  active={d}us\n", .{
                 (t_parse_spawn - t_pipeline_start) / 1000,
                 (t_parse_first - t_pipeline_start) / 1000,
                 (t_parse_end - t_pipeline_start) / 1000,
                 (t_parse_end - t_parse_first) / 1000,
-                parse_ctx.lex_stall_count,
-                parse_ctx.lex_stall_ns / 1000,
             });
-            std.debug.print("  sem   : spawn={d}us ready={d}us end={d}us  active={d}us  parse_stalls={d} stall_ns={d}us\n", .{
+            std.debug.print("  sem   : spawn={d}us ready={d}us end={d}us  active={d}us\n", .{
                 (t_sem_spawn - t_pipeline_start) / 1000,
                 (t_sem_ready - t_pipeline_start) / 1000,
                 (t_sem_end - t_pipeline_start) / 1000,
                 (t_sem_end - t_sem_ready) / 1000,
-                sem_ctx.sem_stats.spin_count,
-                sem_ctx.sem_stats.spin_ns / 1000,
             });
             std.debug.print("  wallclock={d}us\n", .{(t_pipeline_end - t_pipeline_start) / 1000});
         }

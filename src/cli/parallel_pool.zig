@@ -12,14 +12,15 @@
 //! Workers spawned ONCE, period — no per-file thread spawning.
 //! Each large file emits two work items into the shared queue:
 //!
-//!   big_lex:       reads source, pre-allocates token buffer, runs streaming lex
-//!   big_parse_sem: spins for first tokens, runs parse (streaming with lex),
-//!                  then runs sem sequentially in the same worker
+//!   big_lex:   reads source and lexes it
+//!   big_parse: waits for lex, parses, publishes the AST
+//!   big_sem:   waits for the AST, resolves scopes/symbols/references/CFG
 //!
-//! Two persistent pool workers run concurrently per big file, preserving the
-//! lex/parse pipeline overlap without any new thread spawns.
+//! es-parser no longer exposes streaming hooks (es-parser #20), so the stages
+//! of one file run one after another; different big files still overlap.
 
 const std = @import("std");
+const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 
 const ParallelRunner = @import("parallel.zig").ParallelRunner;
@@ -32,7 +33,7 @@ const AstType      = parser_root.ast.Ast;
 const TokenList    = AstType.TokenList;
 const event_resolver = parser_root.event_resolver;
 
-/// Files >this byte count get the streaming lex/parse/sem pipeline.
+/// Files >this byte count get the staged lex/parse/sem pipeline.
 const BIG_FILE_THRESHOLD: u64 = 500 * 1024;
 
 // ── POSIX AIO (big-file prefetch) ────────────────────────────────────────────
@@ -80,11 +81,11 @@ fn submitPrefetch(ph: *PrefetchHandle, alloc: std.mem.Allocator, path: []const u
     path_buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&path_buf);
     ph.fd = std.posix.openatZ(AT_FDCWD, path_z, .{ .ACCMODE = .RDONLY }, 0) catch return;
-    var stat: std.posix.Stat = undefined;
-    if (std.c.fstat(ph.fd, &stat) != 0 or stat.size <= 0 or @as(u64, @intCast(stat.size)) > MAX_FILE_SIZE) {
+    const size = stat_size.fdSize(ph.fd) orelse 0;
+    if (size == 0 or size > MAX_FILE_SIZE) {
         _ = std.c.close(ph.fd); ph.fd = -1; return;
     }
-    ph.buf = alloc.alloc(u8, @intCast(stat.size)) catch {
+    ph.buf = alloc.alloc(u8, @intCast(size)) catch {
         _ = std.c.close(ph.fd); ph.fd = -1; return;
     };
     ph.cb = std.mem.zeroes(aiocb);
@@ -344,7 +345,7 @@ pub fn lintFilesPooled(self: *ParallelRunner, io: Io, files: []const []const u8)
 
 
 
-// ── Phase 2: persistent workers + streaming lex/parse/sem ────────────────────
+// ── Phase 2: persistent workers + staged lex/parse/sem ───────────────────────
 
 /// Per-big-file pipeline state, heap-allocated and shared by the three
 /// stage workers (big_lex → big_parse → big_sem).  Owned end-to-end by the
@@ -353,7 +354,6 @@ const BigFileState = struct {
     file_path:   []const u8,
     arena_parse: std.heap.ArenaAllocator,
     arena_sem:   std.heap.ArenaAllocator,
-    arena_cfg:   std.heap.ArenaAllocator,
 
     /// Submitted by lintFilesPooledV2 before workers spawn; consumed by
     /// handleBigLex.  Backing buffer (prefetch.buf) lives in self.allocator
@@ -371,7 +371,6 @@ const BigFileState = struct {
     /// parse → sem handshake (mirrors lintOneFile3Stage in parallel.zig).
     ast_view:   AstType                 = undefined,
     ast_ready:  std.atomic.Value(bool)  = .init(false),
-    events_pub: std.atomic.Value(usize) = .init(0),
     parse_done: std.atomic.Value(bool)  = .init(false),
 };
 
@@ -427,7 +426,7 @@ fn generalWorkerLoop(ctx: *PoolCtxV2) void {
 
 /// Completes the prefetched source read, allocates the token buffer, pushes
 /// big_parse + big_sem (so they can start spinning immediately), then runs
-/// streaming lex.  Sets lex_failed on any error so downstream stages emit a
+/// the lexer.  Sets lex_failed on any error so downstream stages emit a
 /// proper result and the pool's completed-counter still advances.
 fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     const state = ctx.big_states[idx];
@@ -477,13 +476,14 @@ fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     _ = &result;
 }
 
-/// Spins for first published tokens, then runs streaming parse — events_pub
-/// and ast_view are published incrementally so the concurrent sem worker
-/// can begin before parse finishes.  No cleanup here; sem owns deinit.
+/// Spins until lex finishes, then parses the whole file and publishes the
+/// AST to the sem worker.  es-parser removed its streaming parse hooks
+/// (es-parser #20), so parse no longer overlaps lex or sem.  No cleanup
+/// here; sem owns deinit.
 fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
     const state = ctx.big_states[idx];
 
-    while (state.published.load(.acquire) == 0 and !state.lex_done.load(.acquire))
+    while (!state.lex_done.load(.acquire))
         std.atomic.spinLoopHint();
 
     if (state.lex_failed.load(.acquire)) {
@@ -496,40 +496,30 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
     const is_module = std.mem.endsWith(u8, state.file_path, ".mjs") or
                       std.mem.endsWith(u8, state.file_path, ".mts");
 
-    var tree = Parser.parseWithOptions(
+    const tree = Parser.parseWithOptions(
         state.arena_parse.allocator(), state.source, state.tokens_buf.slice(), .{
             .language    = lang,
             .is_module   = is_module,
             .emit_events = true,
-            .streaming   = .{
-                .published_len     = &state.published,
-                .lex_done          = &state.lex_done,
-                .capacity_hint     = state.max_toks,
-                .events_publish_to = &state.events_pub,
-                .ast_view_out      = &state.ast_view,
-                .ast_ready         = &state.ast_ready,
-            },
         },
     ) catch {
-        // Parser may or may not have set ast_ready before failing; sem checks
-        // both atoms and emits the appropriate error.
+        // sem sees parse_done without ast_ready and emits the error.
         state.parse_done.store(true, .release);
         return;
     };
-    _ = &tree;
-    state.events_pub.store(tree.scope_events.len, .release);
+    state.ast_view = tree;
+    state.ast_ready.store(true, .release);
     state.parse_done.store(true, .release);
 }
 
-/// Last stage — owns cleanup.  Spins for ast_ready, then runs streaming sem
-/// (resolveFullScope concurrent with ScopeCfgParallel.start), combines
-/// parts, emits the result, and deinits state + arenas + prefetch buffer.
+/// Last stage — owns cleanup.  Spins for ast_ready, then resolves scopes,
+/// symbols, references and the CFG in one pass, emits the result, and
+/// deinits state + arenas + prefetch buffer.
 fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     const state = ctx.big_states[idx];
     defer {
         state.arena_parse.deinit();
         state.arena_sem.deinit();
-        state.arena_cfg.deinit();
         if (state.prefetch.buf.len > 0) ctx.runner.allocator.free(state.prefetch.buf);
         ctx.runner.allocator.destroy(state);
     }
@@ -544,7 +534,7 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     }
 
     while (!state.ast_ready.load(.acquire)) {
-        if (state.parse_done.load(.acquire)) {
+        if (state.parse_done.load(.acquire) and !state.ast_ready.load(.acquire)) {
             // Parse failed before publishing ast_view.
             const msg = std.fmt.allocPrint(
                 ctx.runner.allocator, "{s}: error: parsing failed\n", .{state.file_path},
@@ -559,43 +549,11 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     const opts = event_resolver.Options{
         .skip_resolve    = false,
         .skip_ref_ranges = true,
-        .streaming = .{
-            .events_published = &state.events_pub,
-            .parse_done       = &state.parse_done,
-            .node_count_hint  = state.max_toks * 2,
-        },
     };
-    const events_slice = state.ast_view.scope_events;
-    const cfg_alloc    = state.arena_cfg.allocator();
-    const sem_alloc    = state.arena_sem.allocator();
-
-    const cfg_worker = event_resolver.ScopeCfgParallel.start(
-        cfg_alloc, &state.ast_view, events_slice, opts,
+    const sem_alloc = state.arena_sem.allocator();
+    var sem = event_resolver.resolveFull(
+        sem_alloc, &state.ast_view, state.ast_view.scope_events, opts,
     ) catch {
-        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = "",
-            .error_count = 1, .warning_count = 0, .had_error = true });
-        return;
-    };
-    const scope = event_resolver.resolveFullScope(
-        sem_alloc, &state.ast_view, events_slice, opts,
-    ) catch {
-        var dropped = cfg_worker.join(cfg_alloc) catch {
-            ctx.runner.appendResult(.{ .file_path = state.file_path, .output = "",
-                .error_count = 1, .warning_count = 0, .had_error = true });
-            return;
-        };
-        dropped.deinit(cfg_alloc);
-        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = "",
-            .error_count = 1, .warning_count = 0, .had_error = true });
-        return;
-    };
-    const cfg = cfg_worker.join(cfg_alloc) catch {
-        var s = scope; s.deinit(sem_alloc);
-        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = "",
-            .error_count = 1, .warning_count = 0, .had_error = true });
-        return;
-    };
-    var sem = event_resolver.combineParts(sem_alloc, scope, cfg) catch {
         ctx.runner.appendResult(.{ .file_path = state.file_path, .output = "",
             .error_count = 1, .warning_count = 0, .had_error = true });
         return;
@@ -629,7 +587,6 @@ pub fn lintFilesPooledV2(self: *ParallelRunner, io: Io, files: []const []const u
             .file_path   = path,
             .arena_parse = std.heap.ArenaAllocator.init(std.heap.page_allocator),
             .arena_sem   = std.heap.ArenaAllocator.init(std.heap.page_allocator),
-            .arena_cfg   = std.heap.ArenaAllocator.init(std.heap.page_allocator),
         };
         big_states[i] = s;
     }
@@ -700,7 +657,7 @@ pub fn lintFilesPooledV2(self: *ParallelRunner, io: Io, files: []const []const u
     for (gen_threads_buf[0..gen_spawned]) |th| th.join();
 }
 
-const AT_FDCWD: std.posix.fd_t = -2;
+const AT_FDCWD = std.posix.AT.FDCWD;
 
 /// Single-syscall stat helper. Mirrors the one in parallel.zig.
 fn statSizeFast(path: []const u8) u64 {
@@ -709,7 +666,5 @@ fn statSizeFast(path: []const u8) u64 {
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-    var st: std.posix.Stat = undefined;
-    if (std.c.fstatat(AT_FDCWD, path_z, &st, 0) != 0) return 0;
-    return @intCast(st.size);
+    return stat_size.pathSize(path_z) orelse 0;
 }

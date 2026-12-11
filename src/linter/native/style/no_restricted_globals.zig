@@ -39,7 +39,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         if (ref_kind == .write_init) continue;
         // Skip TS type-context refs (let x: NS) — rule's
         // isInTypeContext filter.
-        if (ref_kind.isTypeRef()) continue;
+        if (ref_kind == .type_read) continue;
         const id_node = refs.getNode(ref_id);
         if (id_node == .none) continue;
         const name = ctx.tokenText(ctx.nodeMainToken(id_node));

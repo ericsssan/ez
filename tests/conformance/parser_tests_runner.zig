@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
         const dir_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base_dir, cat.dir }) catch continue;
 
         // Open directory and iterate
-        var dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch continue;
+        var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
 
         var iter = dir.iterate();
         while (iter.next(io) catch null) |entry| {

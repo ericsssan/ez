@@ -1835,7 +1835,13 @@ const n = struct {
     // NAPI functions — symbols resolved at load time by the JS runtime.
     extern fn napi_get_cb_info(env: Env, info: CallbackInfo, argc: *usize, argv: [*]Value, this_arg: ?*anyopaque, data: ?*anyopaque) Status;
     extern fn napi_get_arraybuffer_info(env: Env, value: Value, data: *?*anyopaque, length: *usize) Status;
-    extern fn napi_get_shared_arraybuffer_info(env: Env, value: Value, data: *?*anyopaque, length: *usize) Status;
+    // Weak: Bun (1.3.14) doesn't export it. macOS binds lazily, so a strong
+    // import only failed if it was called, but Linux resolves every import at
+    // dlopen and refused to load ez.node at all. Null when absent.
+    const napi_get_shared_arraybuffer_info = @extern(
+        ?*const fn (env: Env, value: Value, data: *?*anyopaque, length: *usize) callconv(.c) Status,
+        .{ .name = "napi_get_shared_arraybuffer_info", .linkage = .weak },
+    );
     extern fn napi_get_value_uint32(env: Env, value: Value, result: *u32) Status;
     extern fn napi_create_uint32(env: Env, value: u32, result: *Value) Status;
     extern fn napi_create_double(env: Env, value: f64, result: *Value) Status;
@@ -1864,8 +1870,10 @@ fn getAnyBufferPtr(env: n.Env, val: n.Value, out_len: *usize) ?[*]u8 {
     if (n.napi_get_arraybuffer_info(env, val, &data, out_len) == n.OK) {
         return @ptrCast(data orelse return null);
     }
-    if (n.napi_get_shared_arraybuffer_info(env, val, &data, out_len) == n.OK) {
-        return @ptrCast(data orelse return null);
+    if (n.napi_get_shared_arraybuffer_info) |get_shared_info| {
+        if (get_shared_info(env, val, &data, out_len) == n.OK) {
+            return @ptrCast(data orelse return null);
+        }
     }
     return null;
 }
