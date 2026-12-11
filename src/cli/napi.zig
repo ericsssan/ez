@@ -111,7 +111,15 @@ fn streamSemEntry(ctx: *StreamSemCtx) void {
     // Spin for parser to publish ast_view (pointers + capacity).
     while (!ctx.ast_ready.load(.acquire)) {
         // If parse failed before publishing ast_view, parse_done fires first.
-        if (ctx.parse_done.load(.acquire)) return;
+        // A successful parse sets ast_ready and then parse_done, so both may
+        // have landed since the loop condition read ast_ready: re-check it,
+        // or the worker exits on a good parse and main waits on
+        // analyzer_done forever.
+        if (ctx.parse_done.load(.acquire)) {
+            if (ctx.ast_ready.load(.acquire)) break;
+            if (ctx.analyzer_done) |a| a.store(true, .release);
+            return;
+        }
         std.atomic.spinLoopHint();
     }
     _ = std.c.clock_gettime(.MONOTONIC, &ts1);
