@@ -95,6 +95,10 @@ const StreamSemCtx = struct {
     /// `main_cfg_graph_offset`; worker spin-waits on this inside writeSem
     /// just before its own writeCfgGraph call and adopts the offset.
     cfg_done: ?*std.atomic.Value(bool) = null,
+    /// Set by main (before it releases every flag above and joins) when
+    /// parseImpl is leaving through an error. The worker must not start new
+    /// work after seeing it.
+    abort: *std.atomic.Value(bool),
 };
 
 fn streamSemEntry(ctx: *StreamSemCtx) void {
@@ -123,6 +127,9 @@ fn streamSemEntry(ctx: *StreamSemCtx) void {
         },
     ) catch |e| {
         ctx.err = e;
+        // Main spin-waits on analyzer_done; release it (sem_result_ptr stays
+        // null, so main skips its writeCfgGraph).
+        if (ctx.analyzer_done) |a| a.store(true, .release);
         return;
     };
     _ = std.c.clock_gettime(.MONOTONIC, &ts2);
@@ -132,8 +139,16 @@ fn streamSemEntry(ctx: *StreamSemCtx) void {
         ctx.sem_result_ptr = &sem_result;
         a.store(true, .release);
     }
+    // `sem_result` lives in this frame and main reads it through
+    // sem_result_ptr until it signals cfg_done, so never return before then.
+    defer if (ctx.analyzer_done != null) {
+        if (ctx.cfg_done) |c| {
+            while (!c.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
     // Wait for parent_builder on main; writeSemanticData needs parent_indices.
     while (!ctx.parent_indices_ready.load(.acquire)) std.atomic.spinLoopHint();
+    if (ctx.abort.load(.acquire)) return;
     const parents = ctx.parent_indices orelse {
         ctx.err = error.NoParents;
         return;
@@ -398,6 +413,7 @@ fn parseImpl(
     var s_analyzer_done: std.atomic.Value(bool) = .init(false);
     var s_cfg_done: std.atomic.Value(bool) = .init(false);
     var s_utf16_done: std.atomic.Value(bool) = .init(false);
+    var s_abort: std.atomic.Value(bool) = .init(false);
     var s_ast_view: @import("es_parser").ast.Ast = undefined;
     // Lex already complete — use actual token count as exact upper bound,
     // not the source.len/5 over-estimate.
@@ -423,11 +439,34 @@ fn parseImpl(
         .tag_csr_ready = &s_tag_csr_ready,
         .analyzer_done = &s_analyzer_done,
         .cfg_done = &s_cfg_done,
+        .abort = &s_abort,
     } else undefined;
     const stream_sem_thread: ?std.Thread = if (use_stream_sem) blk: {
         const t = std.Thread.spawn(.{}, streamSemEntry, .{&stream_sem_ctx}) catch break :blk null;
         break :blk t;
     } else null;
+
+    // The sem worker and the traversal thread hold pointers into this stack
+    // frame (contexts, atomics, `tree`, both bump allocators). Every error
+    // return below must stop and join them first; otherwise they keep running
+    // on a dead frame and read and write whatever the caller puts there next.
+    // Main sets each `live_*` to null once it has joined that thread itself.
+    var live_sem_thread: ?std.Thread = stream_sem_thread;
+    var live_trav_thread: ?std.Thread = null;
+    errdefer {
+        s_abort.store(true, .release);
+        // The traversal thread may be parked on utf16_done; it checks abort
+        // after the wait. Join it before releasing tag_csr_ready so the
+        // worker never reads a tag CSR that is still being written.
+        s_utf16_done.store(true, .release);
+        if (live_trav_thread) |t| t.join();
+        // Release every wait the sem worker can be parked on, then join it.
+        s_parse_done.store(true, .release);
+        s_parents_ready.store(true, .release);
+        s_tag_csr_ready.store(true, .release);
+        s_cfg_done.store(true, .release);
+        if (live_sem_thread) |t| t.join();
+    }
 
     // Parse — with streaming hooks when the worker is up so events are
     // published incrementally to the sem worker; otherwise sequential.
@@ -438,12 +477,7 @@ fn parseImpl(
                 .is_module = is_module,
                 .global_return = global_return,
                 .emit_events = true,
-            }) catch |e| {
-                s_parse_done.store(true, .release);
-                s_parents_ready.store(true, .release);
-                if (stream_sem_thread) |th| th.join();
-                return e;
-            };
+            }) catch |e| return e;
             // Signal worker: full AST and all events are now available.
             s_ast_view = t;
             s_ast_ready.store(true, .release);
@@ -485,6 +519,7 @@ fn parseImpl(
         backing: ?*js_buffer.JsBufferAllocator = null,
         tag_csr_out: ?*?js_buffer.TagNodeCsrResult = null,
         tag_csr_ready: ?*std.atomic.Value(bool) = null,
+        abort: ?*std.atomic.Value(bool) = null,
         result: traversal_builder.TraversalResult = undefined,
         node_pos: ?js_buffer.NodeSpansResult = null,
         err: ?anyerror = null,
@@ -511,6 +546,9 @@ fn parseImpl(
             self.result = r;
             if (self.utf16_done) |a| {
                 while (!a.load(.acquire)) std.atomic.spinLoopHint();
+                // Main released utf16_done only to let this thread exit: the
+                // token arrays buildNodeSpans reads were never published.
+                if (self.abort) |ab| if (ab.load(.acquire)) return;
                 const np = js_buffer.buildNodeSpans(
                     self.alloc,
                     self.tree.nodes.items(.tag),
@@ -544,11 +582,13 @@ fn parseImpl(
         .backing = if (use_stream_sem and stream_sem_thread != null) &backing else null,
         .tag_csr_out = if (use_stream_sem and stream_sem_thread != null) &stream_sem_ctx.tag_csr else null,
         .tag_csr_ready = if (use_stream_sem and stream_sem_thread != null) &s_tag_csr_ready else null,
+        .abort = if (use_stream_sem and stream_sem_thread != null) &s_abort else null,
     };
     const trav_thread: ?std.Thread = if (use_stream_sem and stream_sem_thread != null)
         std.Thread.spawn(.{}, TraversalJob.run, .{&trav_job}) catch null
     else
         null;
+    live_trav_thread = trav_thread;
 
     // Streaming-sem fast path: produce JUST the parents array first (~0.3ms),
     // unblock the worker so it can run writeSemanticData, then build the
@@ -558,11 +598,7 @@ fn parseImpl(
     var t_depths_end: std.c.timespec = undefined;
     var t_tag_csr_end: std.c.timespec = undefined;
     if (use_stream_sem and stream_sem_thread != null) {
-        stream_parents_for_worker = parent_builder.buildParentsOnly(&tree, alloc) catch |e| {
-            s_parents_ready.store(true, .release);
-            if (stream_sem_thread) |th| th.join();
-            return e;
-        };
+        stream_parents_for_worker = try parent_builder.buildParentsOnly(&tree, alloc);
         if (trace_main) t_parents_only_end = TraceTs.now();
         s_ast_view = tree;
         stream_sem_ctx.actual_node_count = @intCast(tree.nodes.len);
@@ -584,13 +620,7 @@ fn parseImpl(
     const t_parents_ready = if (trace_main) TraceTs.now() else undefined;
     var traversal: traversal_builder.TraversalResult = undefined;
     if (trav_thread == null) {
-        traversal = traversal_builder.buildTraversal(&tree, alloc) catch |e| {
-            if (use_stream_sem) {
-                s_parents_ready.store(true, .release);
-                if (stream_sem_thread) |th| th.join();
-            }
-            return e;
-        };
+        traversal = try traversal_builder.buildTraversal(&tree, alloc);
     }
     // Offsets that depend on traversal are computed AFTER the join below
     // (right before buildNodeSpans). Use undefined sentinel for now.
@@ -940,12 +970,8 @@ fn parseImpl(
     // Join the traversal thread now — buildNodeSpans below needs it.
     if (trav_thread) |t| {
         t.join();
-        if (trav_job.err) |e| {
-            if (use_stream_sem) {
-                if (stream_sem_thread) |th| th.join();
-            }
-            return e;
-        }
+        live_trav_thread = null;
+        if (trav_job.err) |e| return e;
         traversal = trav_job.result;
     }
     const t_post_trav_join = if (trace_main) TraceTs.now() else undefined;
@@ -1069,6 +1095,7 @@ fn parseImpl(
     // patch the cfg_graph_offset and semantic_data_offset header fields.
     if (use_stream_sem and stream_sem_thread != null and stream_sem_handled) {
         if (stream_sem_thread) |th| th.join();
+        live_sem_thread = null;
         const t_sem_join_end = if (trace_main) TraceTs.now() else undefined;
         if (trace_main) {
             std.debug.print(
