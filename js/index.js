@@ -82,13 +82,37 @@ let sharedBuffer = null;
 // Ensure sharedBuffer can hold a source of `sourceLen` bytes after parse
 // (headers + node/token/extra arrays).  The 30x multiplier is a heuristic
 // worst-case inflation factor for AST output relative to source bytes.
-function ensureBuffer(sourceLen) {
+function ensureBuffer(sourceLen, factor = DEFAULT_FACTOR) {
   // 40× source size — needed because the streaming-sem path (NAPI parseImpl)
   // pre-allocates the parser's MultiArrayList capacities aggressively (cap_hint
   // = tokens.len + 64). Sequential workloads typically use ~25× source bytes;
   // streaming uses ~30–35× because the parser pre-sizes events/extra_data
   // arrays and the bump is partitioned between main thread and sem worker.
-  return ensureBufferBytes(HEADER_SIZE + sourceLen * 40);
+  return ensureBufferBytes(Math.min(HEADER_SIZE + sourceLen * factor, MAX_BUFFER_BYTES));
+}
+
+// Output-buffer sizing, as a multiple of the source size. Typical code needs
+// 25-35x, but dense code (short statements, many nodes per byte) needs ~68x,
+// and whether 66x-88x fits varies from run to run (the main thread and the
+// semantic worker allocate from the buffer concurrently). A parse that runs
+// out of room returns 0, so the wrappers retry at each RETRY_FACTORS size,
+// the first well above 88x. Offsets in the buffer are u32 and every retry is
+// a real allocation, so no buffer grows past MAX_BUFFER_BYTES.
+const DEFAULT_FACTOR = 48;
+const RETRY_FACTORS = [64, 128];
+const MAX_BUFFER_BYTES = 2 ** 31;
+
+// Buffer sizes to retry a source of `sourceLen` bytes at, after a parse into
+// a buffer of `currentBytes` returned 0: each retry factor's size, capped,
+// keeping only sizes larger than the buffer that already failed.
+function _retrySizes(sourceLen, currentBytes) {
+  const sizes = [];
+  let last = currentBytes;
+  for (const f of RETRY_FACTORS) {
+    const size = Math.min(HEADER_SIZE + sourceLen * f, MAX_BUFFER_BYTES);
+    if (size > last) { sizes.push(size); last = size; }
+  }
+  return sizes;
 }
 
 // Ensure sharedBuffer has at least `totalBytes` capacity.  Used when the
@@ -135,19 +159,34 @@ let _lintOutBuf = new ArrayBuffer(64 * 1024);
  * Encode a source string into the shared parse buffer.
  * Returns { buf, sourceStart, sourceLen }.
  */
-function _encodeSource(source) {
+function _encodeSource(source, factor) {
   const reservedLen = source.length + 128;
-  let buf = ensureBuffer(reservedLen);
+  let buf = ensureBuffer(reservedLen, factor);
   let sourceStart = buf.byteLength - reservedLen;
   const { read, written } = _encoder.encodeInto(source, new Uint8Array(buf, sourceStart, reservedLen));
   if (read === source.length) {
     return { buf, sourceStart, sourceLen: written };
   }
   const encoded = _encoder.encode(source);
-  buf = ensureBuffer(encoded.byteLength);
+  buf = ensureBuffer(encoded.byteLength, factor);
   sourceStart = buf.byteLength - encoded.byteLength;
   new Uint8Array(buf).set(encoded, sourceStart);
   return { buf, sourceStart, sourceLen: encoded.byteLength };
+}
+
+// Encode `source` into the shared buffer and run `run(buf, sourceStart,
+// sourceLen)`; when it returns 0 (out of room), re-encode into a larger
+// buffer and run again at each retry size.
+function _parseSourceGrowing(source, run) {
+  let enc = _encodeSource(source);
+  let bytesUsed = run(enc.buf, enc.sourceStart, enc.sourceLen);
+  for (const size of _retrySizes(enc.sourceLen, enc.buf.byteLength)) {
+    if (bytesUsed !== 0) break;
+    ensureBufferBytes(size);
+    enc = _encodeSource(source, (size - HEADER_SIZE) / enc.sourceLen);
+    bytesUsed = run(enc.buf, enc.sourceStart, enc.sourceLen);
+  }
+  return { ...enc, bytesUsed };
 }
 
 /**
@@ -451,17 +490,13 @@ function parseSource(source, options = {}) {
        options.parserOptions.ecmaFeatures.globalReturn);
   const langWithFlag = lang | (isModule ? 0x80 : 0) | (globalReturn ? 0x40 : 0);
 
-  const { buf, sourceStart, sourceLen } = _encodeSource(source);
   // Pass globals as null-separated UTF-8 bytes so Zig pre-declares them in scope 0,
   // making scope.through exact without JS post-processing.
-  let bytesUsed;
   const globals = options.globals;
-  if (globals && globals.length > 0) {
-    const globalsU8 = Buffer.from(globals.join('\0'), 'utf8');
-    bytesUsed = b.parse(buf, sourceStart, sourceLen, langWithFlag, globalsU8);
-  } else {
-    bytesUsed = b.parse(buf, sourceStart, sourceLen, langWithFlag);
-  }
+  const globalsU8 = globals && globals.length > 0 ? Buffer.from(globals.join('\0'), 'utf8') : null;
+  const { buf, bytesUsed } = _parseSourceGrowing(source, (buf, sourceStart, sourceLen) => globalsU8
+    ? b.parse(buf, sourceStart, sourceLen, langWithFlag, globalsU8)
+    : b.parse(buf, sourceStart, sourceLen, langWithFlag));
   if (bytesUsed === 0) throw new Error("ez: parse failed (buffer too small or invalid source)");
 
   getTagNames();
@@ -506,7 +541,7 @@ function parse(filePath, options = {}) {
   let stat;
   try { stat = fs.statSync(filePath); } catch (_) { stat = null; }
   if (stat && stat.size > 0) {
-    const wanted = Math.max(DEFAULT_BUFFER_SIZE, stat.size * 32 + HEADER_SIZE);
+    const wanted = Math.max(DEFAULT_BUFFER_SIZE, stat.size * DEFAULT_FACTOR + HEADER_SIZE);
     if (!sharedBuffer || sharedBuffer.byteLength < wanted) {
       sharedBuffer = ensureBufferBytes(wanted);
     }
@@ -518,8 +553,14 @@ function parse(filePath, options = {}) {
   if (bytesUsed === 0) {
     const needed = new DataView(buf).getUint32(0, true);
     if (needed > 0 && needed + HEADER_SIZE > buf.byteLength) {
-      buf = ensureBufferBytes(needed * 32 + HEADER_SIZE);
+      buf = ensureBufferBytes(needed * DEFAULT_FACTOR + HEADER_SIZE);
       sharedBuffer = buf;
+      bytesUsed = b.parseFile(buf, filePath, langWithFlag);
+    }
+    // Out of room for the AST: grow and retry (see RETRY_FACTORS).
+    for (const size of _retrySizes(stat ? stat.size : 0, buf.byteLength)) {
+      if (bytesUsed !== 0) break;
+      buf = sharedBuffer = ensureBufferBytes(size);
       bytesUsed = b.parseFile(buf, filePath, langWithFlag);
     }
     if (bytesUsed === 0) throw new Error(`ez: parse failed: ${filePath}`);
@@ -577,9 +618,6 @@ function parseAndLintSource(source, options = {}) {
     (options.sourceType !== "script" && detectIsModule(options.filename));
   const langWithFlag = lang | (isModule ? 0x80 : 0);
 
-  const { buf, sourceStart, sourceLen } = _encodeSource(source);
-  _ensureLintOutBuf(sourceLen);
-
   let configBuf;
   if (options.config instanceof Uint8Array) {
     configBuf = options.config;
@@ -588,13 +626,13 @@ function parseAndLintSource(source, options = {}) {
   }
 
   const globals = options.globals;
-  let bytesUsed;
-  if (globals && globals.length > 0) {
-    const globalsU8 = Buffer.from(globals.join('\0'), 'utf8');
-    bytesUsed = b.parseAndLint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, globalsU8);
-  } else {
-    bytesUsed = b.parseAndLint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
-  }
+  const globalsU8 = globals && globals.length > 0 ? Buffer.from(globals.join('\0'), 'utf8') : null;
+  const { buf, sourceStart, sourceLen, bytesUsed } = _parseSourceGrowing(source, (buf, sourceStart, sourceLen) => {
+    _ensureLintOutBuf(sourceLen);
+    return globalsU8
+      ? b.parseAndLint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, globalsU8)
+      : b.parseAndLint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
+  });
   if (bytesUsed === 0) throw new Error("ez: parseAndLintSource failed (buffer too small or invalid source)");
 
   getTagNames();
@@ -719,7 +757,7 @@ function parseAndLintNative(filePath, options = {}) {
   let stat;
   try { stat = fs.statSync(filePath); } catch (_) { stat = null; }
   if (stat && stat.size > 0) {
-    const wanted = Math.max(DEFAULT_BUFFER_SIZE, stat.size * 32 + HEADER_SIZE);
+    const wanted = Math.max(DEFAULT_BUFFER_SIZE, stat.size * DEFAULT_FACTOR + HEADER_SIZE);
     if (!sharedBuffer || sharedBuffer.byteLength < wanted) {
       sharedBuffer = ensureBufferBytes(wanted);
     }
@@ -736,8 +774,14 @@ function parseAndLintNative(filePath, options = {}) {
       // Use the same 32× heuristic on the retry too — `needed` here is the
       // source file size, not the AST size; growing to source+HEADER alone
       // would overflow on the actual parse.
-      buf = ensureBufferBytes(needed * 32 + HEADER_SIZE);
+      buf = ensureBufferBytes(needed * DEFAULT_FACTOR + HEADER_SIZE);
       sharedBuffer = buf;
+      bytesUsed = b.parseAndLintFile(buf, filePath, langWithFlag, _lintOutBuf, configBuf);
+    }
+    // Out of room for the AST: grow and retry (see RETRY_FACTORS).
+    for (const size of _retrySizes(stat ? stat.size : 0, buf.byteLength)) {
+      if (bytesUsed !== 0) break;
+      buf = sharedBuffer = ensureBufferBytes(size);
       bytesUsed = b.parseAndLintFile(buf, filePath, langWithFlag, _lintOutBuf, configBuf);
     }
     if (bytesUsed === 0) throw new Error(`ez: parseAndLintNative failed: ${filePath}`);

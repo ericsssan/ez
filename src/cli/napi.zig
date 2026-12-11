@@ -597,6 +597,11 @@ fn parseImpl(
     else
         null;
     live_trav_thread = trav_thread;
+    // If the traversal thread failed to spawn, the synchronous fallback below
+    // never publishes tag_csr, and the semantic worker waits on this flag
+    // forever. Release it here: the worker then builds without it.
+    if (trav_thread == null and use_stream_sem and stream_sem_thread != null)
+        s_tag_csr_ready.store(true, .release);
 
     // Streaming-sem fast path: produce JUST the parents array first (~0.3ms),
     // unblock the worker so it can run writeSemanticData, then build the
