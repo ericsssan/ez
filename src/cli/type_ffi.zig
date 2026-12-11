@@ -738,9 +738,9 @@ test "type_ffi: object property by name" {
 }
 
 test "type_ffi: Promise<T> type ref (name + type arg)" {
-    // Async returns are wrapped Promise<T> by the checker; the signature return
-    // type of `async function f(): string` is Promise<string>.
-    const src = "async function f(): string { return ''; }";
+    // The checker takes an async function's explicit return annotation as-is
+    // (ez-checker 8ab0df9 stopped re-wrapping it), so annotate Promise<string>.
+    const src = "async function f(): Promise<string> { return ''; }";
     const h = ez_type_open(src.ptr, @intCast(src.len), @intFromEnum(Language.ts), 1);
     try std.testing.expect(h != 0);
     defer ez_type_close(h);

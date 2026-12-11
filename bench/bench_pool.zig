@@ -69,10 +69,6 @@ pub fn main(init: std.process.Init) !void {
     // ── Section 3: pool2 N_lex sweep (large files only) ──────────────────────
     std.debug.print("── pool2 reserved-lex-pool sweep (large files >500 KB) ──\n", .{});
     runNLexSweep(gpa, io, large.items);
-
-    // ── Section 4: batch-size sweep (pool 3-stage, large files only) ──────────
-    std.debug.print("── batch-size sweep (pool 3-stage, large files >500 KB) ──\n", .{});
-    runBatchSweep(gpa, io, large.items);
 }
 
 fn runNLexSweep(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8) void {
@@ -152,51 +148,6 @@ fn runComparison(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8) 
     std.debug.print("\n", .{});
 }
 
-fn runBatchSweep(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8) void {
-    const SWEEP_RUNS: usize = 3;
-    // Lex batch masks to try (batch_size - 1, must be power-of-2 - 1).
-    const lex_masks = [_]usize{ 63, 127, 255, 511, 1023 };
-    // Sem batch masks to try.
-    const sem_masks = [_]usize{ 255, 511, 1023, 2047, 4095, 8191, 16383 };
-
-    // Baseline: both defaults (lex=1023, sem=4095).
-    var r_base = ParallelRunner.init(gpa); defer r_base.deinit();
-    r_base.bench_skip_lint = true;
-    var t_base: [SWEEP_RUNS]u64 = undefined;
-    for (0..SWEEP_RUNS) |i| t_base[i] = timeRun(io, files, .pool, &r_base);
-    const med_base = medianN(&t_base, SWEEP_RUNS);
-    const fps_base = files.len * 1_000_000_000 / @max(med_base, 1);
-    std.debug.print("  baseline (lex=1023 sem=4095): {d}ms  {d} files/s\n\n", .{ med_base / 1_000_000, fps_base });
-
-    std.debug.print("  lex batch sweep (sem fixed at default 4095):\n", .{});
-    for (lex_masks) |lm| {
-        var r = ParallelRunner.init(gpa); defer r.deinit();
-        r.bench_skip_lint = true;
-        r.bench_lex_batch_mask = lm;
-        var times: [SWEEP_RUNS]u64 = undefined;
-        for (0..SWEEP_RUNS) |i| times[i] = timeRun(io, files, .pool, &r);
-        const med = medianN(&times, SWEEP_RUNS);
-        const fps = files.len * 1_000_000_000 / @max(med, 1);
-        std.debug.print("    lex_batch={d:>5}: {d}ms  {d} files/s  ({s}{d}%)\n", .{
-            lm + 1, med / 1_000_000, fps, sign(pctDiff(fps_base, fps)), pctDiff(fps_base, fps),
-        });
-    }
-    std.debug.print("\n  sem batch sweep (lex fixed at default 1023):\n", .{});
-    for (sem_masks) |sm| {
-        var r = ParallelRunner.init(gpa); defer r.deinit();
-        r.bench_skip_lint = true;
-        r.bench_sem_batch_mask = sm;
-        var times: [SWEEP_RUNS]u64 = undefined;
-        for (0..SWEEP_RUNS) |i| times[i] = timeRun(io, files, .pool, &r);
-        const med = medianN(&times, SWEEP_RUNS);
-        const fps = files.len * 1_000_000_000 / @max(med, 1);
-        std.debug.print("    sem_batch={d:>6}: {d}ms  {d} files/s  ({s}{d}%)\n", .{
-            sm + 1, med / 1_000_000, fps, sign(pctDiff(fps_base, fps)), pctDiff(fps_base, fps),
-        });
-    }
-    std.debug.print("\n", .{});
-}
-
 fn medianN(times: []u64, n: usize) u64 {
     std.mem.sort(u64, times[0..n], {}, std.sort.asc(u64));
     return times[n / 2];
@@ -231,7 +182,6 @@ fn median(times: []const u64) u64 {
     return buf[n / 2];
 }
 
-const AT_FDCWD: std.posix.fd_t = -2;
 
 fn statSizeFast(path: []const u8) u64 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -239,7 +189,5 @@ fn statSizeFast(path: []const u8) u64 {
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&buf);
-    var st: std.posix.Stat = undefined;
-    if (std.c.fstatat(AT_FDCWD, path_z, &st, 0) != 0) return 0;
-    return @intCast(st.size);
+    return ez.stat_size.pathSize(path_z) orelse 0;
 }

@@ -131,17 +131,13 @@ fn specifierIsTypeOnly(sp: NodeIndex, ctx: *const LintContext) bool {
     if (local == .none) return false;
     const sym = ctx.symbolForDeclNode(local) orelse return false;
     if (ctx.symbolIsTypeOnly(sym)) {
-        // es-parser doesn't emit a `read` ref for the implicit JSX factory
-        // (issue #34): when a file uses intrinsic JSX (`<div/>`), the classic
-        // runtime calls `<pragma>.createElement`, but no reference is recorded
-        // for the pragma binding — so a default import of the factory looks
-        // type-only and would FP.  Suppress ONLY for the actual factory import:
-        // a default import whose name matches the JSX pragma, in a file that
-        // contains JSX elements.  A genuinely type-only default import (or any
-        // import in a JSX-free file) is still reported.  The node scan is gated
-        // behind the cheap name check so it runs only for that rare candidate.
-        if (tag == .import_default_specifier and ctx.language.isJsx() and
-            importIsJsxFactory(local, ctx) and fileHasJsxElement(ctx)) return false;
+        // es-parser doesn't emit the implicit JSX factory references (issue
+        // #34). typescript-eslint's scope manager adds a value reference to
+        // `parserOptions.jsxPragma` for every JSX element and fragment, and to
+        // `parserOptions.jsxFragmentName` for every fragment, so an import
+        // with one of those names isn't type-only when the file has JSX.  The
+        // node scan runs only after the cheap name check matches.
+        if (ctx.language.isJsx() and importIsJsxFactory(local, ctx)) return false;
         return true;
     }
     // es-parser emits `read` (not `type_read`) for specifiers inside
@@ -150,37 +146,57 @@ fn specifierIsTypeOnly(sp: NodeIndex, ctx: *const LintContext) bool {
     return ctx.symbolRefsAllInTypeExports(sym);
 }
 
-/// True when `local` (a default-import binding) names the JSX factory pragma —
-/// the leading identifier of the classic-runtime factory. Defaults to `React`;
-/// honours `settings.react.pragma` when configured.
+/// True when the file's JSX makes typescript-eslint reference `local` (an
+/// import binding) implicitly: it is named `parserOptions.jsxPragma` and the
+/// file has a JSX element or fragment, or it is named
+/// `parserOptions.jsxFragmentName` and the file has a fragment.
 fn importIsJsxFactory(local: NodeIndex, ctx: *const LintContext) bool {
     const name = ctx.tokenText(ctx.nodeMainToken(local));
-    return std.mem.eql(u8, name, jsxFactoryPragma(ctx));
+    const pragma = parserOption(ctx, "jsxPragma", "React");
+    const fragment_name = parserOption(ctx, "jsxFragmentName", null);
+    const is_pragma = pragma != null and std.mem.eql(u8, name, pragma.?);
+    const is_fragment_name = fragment_name != null and std.mem.eql(u8, name, fragment_name.?);
+    if (!is_pragma and !is_fragment_name) return false;
+    const jsx = scanJsx(ctx);
+    return (is_pragma and (jsx.element or jsx.fragment)) or (is_fragment_name and jsx.fragment);
 }
 
-fn jsxFactoryPragma(ctx: *const LintContext) []const u8 {
-    const settings = ctx.getSettings() orelse return "React";
-    if (settings.* != .object) return "React";
-    const react = settings.object.get("react") orelse return "React";
-    if (react != .object) return "React";
-    const pragma = react.object.get("pragma") orelse return "React";
-    if (pragma != .string) return "React";
-    return pragma.string;
+/// A string `parserOptions` entry read the way typescript-eslint's scope
+/// manager reads `jsxPragma` / `jsxFragmentName`: absent gives `default`,
+/// `null` gives null (for `jsxPragma`, the automatic runtime), a string gives
+/// itself. `settings.react.pragma` is eslint-plugin-react's setting and
+/// doesn't affect scope analysis.
+fn parserOption(ctx: *const LintContext, key: []const u8, default: ?[]const u8) ?[]const u8 {
+    const lo = ctx.getLanguageOptions() orelse return default;
+    if (lo.* != .object) return default;
+    const po = lo.object.get("parserOptions") orelse return default;
+    if (po != .object) return default;
+    const v = po.object.get(key) orelse return default;
+    return switch (v) {
+        .null => null,
+        .string => |str| str,
+        else => default,
+    };
 }
 
-/// True when the file contains at least one JSX element / fragment — the
-/// condition under which the implicit JSX-factory reference exists.
-fn fileHasJsxElement(ctx: *const LintContext) bool {
+const JsxPresence = struct { element: bool = false, fragment: bool = false };
+
+/// Which JSX node kinds the file contains: elements (each has an opening
+/// element) and fragments.
+fn scanJsx(ctx: *const LintContext) JsxPresence {
+    var found: JsxPresence = .{};
     const total: u32 = @intCast(ctx.ast.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
         const ni: NodeIndex = @enumFromInt(i);
         switch (ctx.nodeTag(ni)) {
-            .jsx_element, .jsx_self_closing, .jsx_fragment => return true,
+            .jsx_element, .jsx_self_closing => found.element = true,
+            .jsx_fragment => found.fragment = true,
             else => {},
         }
+        if (found.element and found.fragment) break;
     }
-    return false;
+    return found;
 }
 
 fn extendSemi(sp: *Span, ctx: *const LintContext) void {

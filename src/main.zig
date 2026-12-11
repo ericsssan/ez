@@ -4,7 +4,6 @@ const parser_root = @import("es_parser");
 const Lexer = parser_root.Lexer;
 const parser = @import("es_parser");
 const debug = parser_root.debug;
-const diagnostic = parser_root.diagnostic;
 const Token = parser_root.token;
 const semantic = parser_root.semantic;
 const linter_root = @import("linter/root.zig");
@@ -268,17 +267,56 @@ pub fn main(init: std.process.Init) !void {
 
         if (tree.errors.len > 0) {
             for (tree.errors) |err| {
-                try err.format(line_starts, source, file_path, stdout);
+                try writeParseError(&err, line_starts, source, file_path, stdout);
             }
         }
 
         if (!json_format) {
             try debug.dumpAst(&tree, stdout);
         } else {
-            try diagnostic.formatJson(tree.errors, line_starts, source, file_path, stdout);
+            try writeParseErrorsJson(tree.errors, line_starts, source, file_path, stdout);
         }
         try stdout.flush();
     }
+}
+
+// ── Parse-error output ───────────────────────────────────────────
+// es-parser dropped `Diagnostic.format` and `diagnostic.formatJson` (no callers
+// on its side), so the CLI formats parse errors itself.
+
+/// Write one parse error as "file:line:col: severity: message".
+fn writeParseError(
+    err: *const Diagnostic,
+    line_starts: []const u32,
+    source: []const u8,
+    file_path: []const u8,
+    writer: *Io.Writer,
+) !void {
+    const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+    try writer.print("{s}:{d}:{d}: {s}: {s}\n", .{
+        file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
+    });
+}
+
+/// Write parse errors as a JSON array (the `--json` form of the AST dump).
+fn writeParseErrorsJson(
+    errors: []const Diagnostic,
+    line_starts: []const u32,
+    source: []const u8,
+    file_path: []const u8,
+    writer: *Io.Writer,
+) !void {
+    try writer.writeAll("[");
+    for (errors, 0..) |err, i| {
+        if (i > 0) try writer.writeAll(",");
+        const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+        try writer.print(
+            \\{{"severity":"{s}","message":"{s}","file":"{s}","line":{d},"column":{d},"offset":{d}}}
+        , .{
+            @tagName(err.severity), err.message, file_path, loc.line + 1, loc.column + 1, err.span.start,
+        });
+    }
+    try writer.writeAll("]\n");
 }
 
 // ── Single-file lint fast path ───────────────────────────────────
@@ -317,7 +355,7 @@ fn lintSingleFile(
 
     if (tree.errors.len > 0) {
         for (tree.errors) |err| {
-            try err.format(line_starts, source, file_path, stdout);
+            try writeParseError(&err, line_starts, source, file_path, stdout);
         }
     }
 

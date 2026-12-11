@@ -1,0 +1,4 @@
+test262-parser-tests:  must-parse: 3966/3966  must-reject: 1389/1389  skipped: 8
+tc39/test262:          must-parse: 19214/19214  must-reject: 4389/4389
+babel:                 must-parse: 1928/1931  must-reject: 1548/1550  skipped: 1729
+typescript:            must-parse: 4967/4968  must-reject: 824/903  skipped: 36

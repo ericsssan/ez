@@ -3,13 +3,15 @@
     .version = "0.0.1",
     .dependencies = .{
         .es_parser = .{
-            .path = "../es-parser",
+            .url = "git+https://github.com/ericsssan/es-parser.git#3e54c4ff8297234f476923461dee752112f12a45",
+            .hash = "es_parser-0.2.14-C15LK6a5GABnd-Yz3qQk8mX8D3pujCJijgLWBUgsOkTZ",
         },
         .ez_checker = .{
-            .path = "../ez-checker",
+            .url = "git+https://github.com/ericsssan/ez-checker.git#1fdc1db833bc797e6d1994dc85151c276545d5fe",
+            .hash = "ez_checker-0.1.1-AwFnOjk7HQAZwg5qax9N8cx4bpqJQ1DCzmBDMLVTdN55",
         },
     },
-    .minimum_zig_version = "0.17.0-dev.607+456b2ec07",
+    .minimum_zig_version = "0.17.0",
     .fingerprint = 0xe983153fc28c38f3,
     .paths = .{
         "build.zig",
