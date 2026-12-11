@@ -516,7 +516,7 @@ class WorkerPool {
   // synchronous linter only when --fix or --fix-dry-run is set.
   let lintTextSync = null;
   if (args.fix || args.fixDryRun) {
-    const { lintText } = await createSyncLinter({ rules, languageSettings, corePlugins: CORE_PLUGINS });
+    const { lintText } = await createSyncLinter({ rules, languageSettings, noConfigLookup: true, corePlugins: CORE_PLUGINS });
     lintTextSync = lintText;
   }
 
@@ -525,7 +525,7 @@ class WorkerPool {
   const hwc = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
 
   if (forceInline) {
-    const lintFile = await createFileLinter({ rules, languageSettings, corePlugins: CORE_PLUGINS });
+    const lintFile = await createFileLinter({ rules, languageSettings, noConfigLookup: true, corePlugins: CORE_PLUGINS });
     const tReady = performance.now();
     for (const file of args.files) {
       let diags;
@@ -599,7 +599,7 @@ class WorkerPool {
     const file = args.files[0];
     if (nWorkers === 1) {
       // One worker has no parallelism — direct inline is faster (no spawn).
-      const lintFile = await createFileLinter({ rules, languageSettings, corePlugins: CORE_PLUGINS });
+      const lintFile = await createFileLinter({ rules, languageSettings, noConfigLookup: true, corePlugins: CORE_PLUGINS });
       const tReady = performance.now();
       let diags;
       try { diags = lintFile(file); }

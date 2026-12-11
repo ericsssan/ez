@@ -79,7 +79,8 @@ async function _resolveConfigImpl(config = {}) {
   let pluginPkgs = [];  // plugin package names to load
 
   // Load flat config if present
-  const loaded = await _loadFlatConfig(config.configFile, cwd);
+  // The bun CLI resolves its own config and passes rules + languageSettings.
+  const loaded = config.noConfigLookup ? null : await _loadFlatConfig(config.configFile, cwd);
   const flatConfig = loaded && loaded.config;
   let languageSettings = { baseDir: cwd, entries: [] };
   if (flatConfig) {
