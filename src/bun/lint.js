@@ -24,7 +24,7 @@ const tStart = performance.now();
 // --compile` can follow the dependency graph and inline everything into the
 // standalone binary.  Dynamic requires would leave api.js + its transitive
 // closure (rules.bundle.js, eslint-visitor-keys, etc.) outside the bundle.
-const { createFileLinter, createSyncLinter, applyFixes, extractLanguageSettings } = require("../../js/api.js");
+const { createFileLinter, createSyncLinter, applyFixes, extractLanguageSettings, warnCustomParser, customParserIn } = require("../../js/api.js");
 const fs = require("node:fs");
 
 // ESLint applies up to 10 fix passes by default; we follow that convention.
@@ -317,7 +317,10 @@ class WorkerPool {
   // enables file-parallelism (every worker can lint any file with the
   // full rule set).  Both modes are safe now that the NAPI binding's
   // config cache is thread-local (src/cli/napi.zig:tl_config_cache_*).
-  constructor(nWorkers, rulesConfigPerWorker, languageSettings) {
+  // languageConfig — { path, baseDir } of the config file whose parser
+  // settings apply, or null.  Each worker loads it itself: its entries can
+  // hold functions, which postMessage can't clone.
+  constructor(nWorkers, rulesConfigPerWorker, languageConfig) {
     this.workers = [];
     const workerUrl = new URL("./lint-worker.js", import.meta.url);
     const perWorker = Array.isArray(rulesConfigPerWorker)
@@ -327,7 +330,7 @@ class WorkerPool {
       const w = new Worker(workerUrl);
       const slot = { id: i, worker: w, ready: false, busy: false, mode: "queue" };
       w.onmessage = (e) => this._onMessage(slot, e);
-      w.postMessage({ type: "init", rules: perWorker[i], languageSettings });
+      w.postMessage({ type: "init", rules: perWorker[i], languageConfig });
       this.workers.push(slot);
     }
     this._queue = [];
@@ -445,8 +448,9 @@ class WorkerPool {
   let rules;
   let configSource = null;
   // Parser settings (languageOptions.sourceType, ecmaFeatures.jsx, parser) of
-  // the config, as plain data so it can be posted to the workers.
+  // the config, and where workers load them from.
   let languageSettings;
+  let languageConfig = null;
   if (args.recommended) {
     rules = Object.fromEntries(ESLINT_RECOMMENDED.map(r => [r, "error"]));
     configSource = "--recommended";
@@ -467,7 +471,14 @@ class WorkerPool {
       process.stderr.write(`ezlint: failed to load config ${cfgPath}: ${e.message}\n`);
       process.exit(2);
     }
-    languageSettings = extractLanguageSettings(cfgArr, require("node:path").dirname(cfgPath));
+    // ESLint matches `files` relative to cwd for a config given with -c, else
+    // relative to the config file's folder.
+    const baseDir = args.configPath ? process.cwd() : require("node:path").dirname(cfgPath);
+    languageSettings = extractLanguageSettings(cfgArr, baseDir);
+    languageConfig = { path: cfgPath, baseDir };
+    // Warn here, once per run, rather than once per worker.
+    const customParser = customParserIn(languageSettings);
+    if (customParser) warnCustomParser(customParser);
     const flatRules = extractRulesFromConfig(cfgArr);
     if (Object.keys(flatRules).length === 0) {
       process.stderr.write(`ezlint: ${cfgPath} has no \`rules\` field — nothing to lint\n`);
@@ -615,7 +626,7 @@ class WorkerPool {
     for (let i = 0; i < ruleNames.length; i++) {
       partitions[i % nWorkers][ruleNames[i]] = rules[ruleNames[i]];
     }
-    const pool = new WorkerPool(nWorkers, partitions, languageSettings);
+    const pool = new WorkerPool(nWorkers, partitions, languageConfig);
     const tDispatch = performance.now();
     const partials = await pool.runRuleParallel(file);
     const tDone = performance.now();
@@ -651,7 +662,7 @@ class WorkerPool {
   // pulls whole files from a queue.  Workers stay warm across files.
   const nWorkers = Math.max(1, Math.min(args.workers ?? hwc, args.files.length));
 
-  const pool = new WorkerPool(nWorkers, rules, languageSettings);
+  const pool = new WorkerPool(nWorkers, rules, languageConfig);
   const tDispatch = performance.now();
   const results = await pool.run(args.files);
   const tDone = performance.now();
