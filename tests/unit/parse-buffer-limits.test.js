@@ -117,23 +117,46 @@ test("a shared buffer grown for a large parse is dropped afterwards", () => {
 }, 60_000);
 
 test("#41: a retry capped at maxBufferBytes that still runs out of room is 'source too large'", () => {
-  const out = run(`
+  // The real repro (max = need + 64) fails on some platforms and fits on
+  // others; either way it is never "invalid source".
+  const real = run(`
     const src = ${DENSE};
     let need = 0;
     try { ez.parseSourceIntoBuffer(src, new ArrayBuffer(8 << 20)); } catch (e) { need = e.neededBytes; }
-    const max = need + 64;
     const res = [];
-    for (const f of [() => ez.parseSource(src, { maxBufferBytes: max }),
-                     () => ez.parseAndLintSource(src, { maxBufferBytes: max })]) {
-      try { f(); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
+    for (const f of [ez.parseSource, ez.parseAndLintSource]) {
+      try { f(src, { maxBufferBytes: need + 64 }); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
     }
     return [need > 8 << 20, res];
   `);
-  // parseSource's retry, capped at need + 64, loses its margin and fails: that
-  // is "source too large", never "invalid source". The lint path may fit.
-  expect(out[0]).toBe(true);
-  expect(out[1][0]).toBe("EZ_SOURCE_TOO_LARGE");
-  expect(["ok", "EZ_SOURCE_TOO_LARGE"]).toContain(out[1][1]);
+  expect(real[0]).toBe(true);
+  for (const r of real[1]) expect(["ok", "EZ_SOURCE_TOO_LARGE"]).toContain(r);
+
+  // Deterministic: the native side fails the retry with each failure code.
+  const out = run(`
+    const res = [];
+    for (const api of ["parse", "parseAndLint"]) {
+      const real = b[api];
+      for (const retryCode of [1, 3, 2]) {
+        let calls = 0;
+        b[api] = (buf) => {
+          const dv = new DataView(buf);
+          dv.setUint32(0, 1 << 20, true);
+          dv.setUint32(4, calls++ === 0 ? 1 : retryCode, true);
+          return 0;
+        };
+        const f = api === "parse" ? ez.parseSource : ez.parseAndLintSource;
+        try { f("let x = 1;", { maxBufferBytes: 4 << 20 }); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
+        res.push(calls);
+      }
+      b[api] = real;
+    }
+    return res;
+  `);
+  expect(out).toEqual([
+    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parse failed (invalid source)", 2,
+    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parseAndLintSource failed (invalid source)", 2,
+  ]);
 }, 60_000);
 
 test("#41: the parse-into-buffer APIs set the native limit from their own options", () => {
