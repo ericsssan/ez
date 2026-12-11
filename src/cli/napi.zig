@@ -1789,12 +1789,16 @@ fn lintImpl(
     if (out_len < 4) return 0;
     const out = out_ptr[0..out_len];
 
-    std.mem.writeInt(u32, out[0..4], @intCast(diagnostics.len), .little);
+    // Write the count of diagnostics that fit, not the total: the out buffer
+    // may run out before the last one.
     var pos: u32 = 4;
+    var written: u32 = 0;
     for (diagnostics) |diag| {
         const w = serializeDiag(out, pos, diag) orelse break;
         pos = w;
+        written += 1;
     }
+    std.mem.writeInt(u32, out[0..4], written, .little);
     return pos;
 }
 
@@ -2141,7 +2145,7 @@ fn napiParse(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     }
     const result = run.call(buf_ptr, @intCast(buf_len), source_start, source_len) catch |e|
         reportParseError(e, buf_ptr, buf_len, buf_ptr[source_start .. source_start + source_len], run);
-    if (result == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+    if (result == 0 and !failureWritten()) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
 
     var js_result: n.Value = undefined;
     if (n.napi_create_uint32(env, result, &js_result) != n.OK) return null;
@@ -2351,7 +2355,7 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     }
     const bytes_used = run.call(buf_ptr, @intCast(buf_len), source_start, source_len) catch |e|
         reportParseError(e, buf_ptr, buf_len, buf_ptr[source_start .. source_start + source_len], run);
-    if (bytes_used == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+    if (bytes_used == 0 and !failureWritten()) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
     return returnU32(env, bytes_used);
 }
 
@@ -2434,7 +2438,7 @@ fn reportParseError(e: anyerror, buf_ptr: [*]u8, buf_len: usize, source: []const
 /// True when the parse already wrote a failure status (writeFailure) — the
 /// impls also return 0 without one for bad arguments.
 threadlocal var tl_failure_written: bool = false;
-fn failureWritten(_: [*]u8, _: usize) bool {
+fn failureWritten() bool {
     return tl_failure_written;
 }
 
@@ -2497,7 +2501,7 @@ fn runOnFile(buf_ptr: [*]u8, buf_len: usize, path_z: [:0]const u8, run: anytype)
     };
     const used = run.call(buf_ptr, @intCast(buf_len), file_info.source_start, file_info.source_len) catch |e|
         return reportParseError(e, buf_ptr, buf_len, buf_ptr[file_info.source_start .. file_info.source_start + file_info.source_len], run);
-    if (used == 0 and !failureWritten(buf_ptr, buf_len)) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
+    if (used == 0 and !failureWritten()) writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
     return used;
 }
 

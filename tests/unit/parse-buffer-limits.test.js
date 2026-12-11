@@ -115,3 +115,51 @@ test("a shared buffer grown for a large parse is dropped afterwards", () => {
   `);
   expect(out).toEqual([true, 4 << 20, false]);
 }, 60_000);
+
+test("#41: a retry capped at maxBufferBytes that still runs out of room is 'source too large'", () => {
+  const out = run(`
+    const src = ${DENSE};
+    let need = 0;
+    try { ez.parseSourceIntoBuffer(src, new ArrayBuffer(8 << 20)); } catch (e) { need = e.neededBytes; }
+    const max = need + 64;
+    const res = [];
+    for (const f of [() => ez.parseSource(src, { maxBufferBytes: max }),
+                     () => ez.parseAndLintSource(src, { maxBufferBytes: max })]) {
+      try { f(); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
+    }
+    return [need > 8 << 20, res];
+  `);
+  // parseSource's retry, capped at need + 64, loses its margin and fails: that
+  // is "source too large", never "invalid source". The lint path may fit.
+  expect(out[0]).toBe(true);
+  expect(out[1][0]).toBe("EZ_SOURCE_TOO_LARGE");
+  expect(["ok", "EZ_SOURCE_TOO_LARGE"]).toContain(out[1][1]);
+}, 60_000);
+
+test("#41: the parse-into-buffer APIs set the native limit from their own options", () => {
+  const out = run(`
+    const src = ${DENSE};
+    const res = [];
+    for (const api of ["parseSourceIntoBuffer", "parseAndLintSourceIntoBuffer"]) {
+      try { ez.parseSource(src, { maxBufferBytes: 2 << 20 }); } catch (_) {}
+      try { ez[api](src, new ArrayBuffer(8 << 20)); res.push(null); } catch (e) { res.push([e.code, e.neededBytes > 8 << 20]); }
+      try { ez[api](src, new ArrayBuffer(8 << 20), { maxBufferBytes: 2 << 20 }); res.push(null); } catch (e) { res.push([e.code, e.neededBytes]); }
+    }
+    return res;
+  `);
+  expect(out).toEqual([
+    ["EZ_BUFFER_TOO_SMALL", true], ["EZ_SOURCE_TOO_LARGE", 0],
+    ["EZ_BUFFER_TOO_SMALL", true], ["EZ_SOURCE_TOO_LARGE", 0],
+  ]);
+}, 60_000);
+
+test("#41: maxBufferBytes floors first and must be at least HEADER_SIZE", () => {
+  const out = run(`
+    const res = [];
+    for (const v of [0.5, 1, ez.HEADER_SIZE - 0.5, ez.HEADER_SIZE + 0.5, 4 << 20]) {
+      try { ez.parseSource("let x = 1;", { maxBufferBytes: v }); res.push("ok"); } catch (e) { res.push(e.name === "TypeError" ? "TypeError" : e.code); }
+    }
+    return res;
+  `);
+  expect(out).toEqual(["TypeError", "TypeError", "TypeError", "EZ_SOURCE_TOO_LARGE", "ok"]);
+}, 60_000);
