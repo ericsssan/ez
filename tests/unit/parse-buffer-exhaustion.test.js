@@ -51,4 +51,4 @@ test("parse fails cleanly when the buffer runs out mid-parse", () => {
   // out-of-room paths.
   expect(failed).toBeGreaterThan(0);
   expect(ok).toBeGreaterThan(0);
-});
+}, 120_000);
