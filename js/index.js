@@ -113,13 +113,10 @@ function _maxBufferBytes(options) {
   return Math.min(Math.floor(v), MAX_BUFFER_BYTES_LIMIT);
 }
 
-// Tell the native side how far it may measure (see _neededSize).
-let _nativeMaxBufferBytes = -1;
+// Tell the native side how far it may measure (see _neededSize). Set before
+// every parse: the native limit is per thread, and cheap to set.
 function _setNativeMax(b, max) {
-  if (max !== _nativeMaxBufferBytes) {
-    b.setMaxBufferBytes(max);
-    _nativeMaxBufferBytes = max;
-  }
+  b.setMaxBufferBytes(max);
 }
 
 function _tooLarge(what, max, needed) {

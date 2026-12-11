@@ -2375,7 +2375,8 @@ pub const FAIL_TOO_LARGE: u32 = 3;
 /// Largest scratch buffer measureNeed may reserve. Set from JS through
 /// setMaxBufferBytes (the library's maxBufferBytes). Offsets are u32 and the
 /// JS side never allocates more than 2^31, so neither does this.
-var g_measure_limit: usize = 512 * 1024 * 1024;
+/// Threadlocal: worker threads each run their own JS and set their own limit.
+threadlocal var g_measure_limit: usize = 512 * 1024 * 1024;
 const MEASURE_LIMIT_MAX: usize = 1 << 31;
 
 fn writeFailure(buf_ptr: [*]u8, buf_len: usize, needed: usize, code: u32) void {
