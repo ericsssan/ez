@@ -1,0 +1,176 @@
+"use strict";
+// The lint API parses each file the way the user's config tells ESLint to:
+// languageOptions.sourceType, parserOptions.ecmaFeatures.jsx, and `files`
+// scoping relative to the config file's folder. A file that parses under
+// those settings must not get a fatal "Parsing error".
+const { test, expect, beforeAll, afterAll } = require("bun:test");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+const { lint, lintSource } = require("../../js/api");
+
+const RULES = { "no-debugger": "error" };
+
+// Top-level `return`, valid under sourceType "commonjs". es-parser still
+// rejects it (ericsssan/es-parser#96), so the commonjs tests below tell
+// commonjs from module by sloppy-mode syntax instead (CJS_SRC).
+const RETURN_SRC = 'const x = require("y");\nif (!x) return;\ndebugger;\n';
+// Legacy octal: an error in strict code (module), fine in commonjs / script.
+const CJS_SRC = 'const fs = require("fs");\nfs.chmodSync("x", 0777);\ndebugger;\n';
+const OCTAL_SRC = 'fs.chmodSync("x", 0777);\ndebugger;\n';
+const JSX_SRC = "export const App = () => <div>hi</div>;\ndebugger;\n";
+
+let dir;
+beforeAll(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "ez-language-options-")); });
+afterAll(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+// Writes `files` (relative path → source) and, unless `configSrc` is null,
+// an eslint.config.mjs into a fresh folder. Returns the folder.
+function project(name, configSrc, files) {
+  const d = fs.mkdtempSync(path.join(dir, `${name}-`));
+  if (configSrc !== null) fs.writeFileSync(path.join(d, "eslint.config.mjs"), configSrc);
+  for (const [rel, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true });
+    fs.writeFileSync(path.join(d, rel), src);
+  }
+  return d;
+}
+
+async function diagsOf(d, rel, opts = {}) {
+  const file = path.join(d, rel);
+  const results = await lint([file], { cwd: d, rules: RULES, includeClean: true, ...opts });
+  expect(results.length).toBe(1);
+  return results[0].diagnostics;
+}
+
+const onlyDebugger = (diags) => {
+  expect(diags.filter(d => d.fatal)).toEqual([]);
+  expect(diags.map(d => d.ruleId)).toEqual(["no-debugger"]);
+};
+const fatalMessage = (diags) => {
+  expect(diags.length).toBe(1);
+  expect(diags[0].fatal).toBe(true);
+  return diags[0].message;
+};
+
+const cfg = (entries) => `export default ${JSON.stringify(entries)};\n`;
+
+test("no config: .js parses as module, so top-level return / octal / JSX are fatal", async () => {
+  const d = project("noconfig", null, { "a.js": RETURN_SRC, "b.js": OCTAL_SRC, "App.js": JSX_SRC });
+  expect(fatalMessage(await diagsOf(d, "a.js"))).toContain("return");
+  expect(fatalMessage(await diagsOf(d, "b.js"))).toContain("Octal");
+  expect(fatalMessage(await diagsOf(d, "App.js"))).toBe("Parsing error: Expected expression");
+});
+
+test("no config: .cjs defaults to commonjs", async () => {
+  const d = project("noconfig-cjs", null, { "a.cjs": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "a.cjs"));
+});
+
+test.todo('sourceType "commonjs" allows top-level return (es-parser#96)', async () => {
+  const d = project("commonjs-return", cfg([{ languageOptions: { sourceType: "commonjs" } }]), { "a.js": RETURN_SRC });
+  onlyDebugger(await diagsOf(d, "a.js"));
+});
+
+test('sourceType "commonjs" parses .js files as sloppy-mode CommonJS', async () => {
+  const d = project("commonjs", cfg([{ languageOptions: { sourceType: "commonjs" } }]), { "a.js": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "a.js"));
+});
+
+test('sourceType "script" allows legacy octal literals', async () => {
+  const d = project("script", cfg([{ languageOptions: { sourceType: "script" } }]), { "b.js": OCTAL_SRC });
+  onlyDebugger(await diagsOf(d, "b.js"));
+});
+
+test('sourceType "module" overrides the .cjs default', async () => {
+  const d = project("module", cfg([{ languageOptions: { sourceType: "module" } }]),
+    { "a.cjs": 'import x from "y";\ndebugger;\n', "b.cjs": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "a.cjs"));
+  expect(fatalMessage(await diagsOf(d, "b.cjs"))).toContain("Octal");
+});
+
+test("the last matching entry wins", async () => {
+  const d = project("last-wins", cfg([
+    { languageOptions: { sourceType: "module" } },
+    { languageOptions: { sourceType: "commonjs" } },
+  ]), { "a.js": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "a.js"));
+});
+
+test("ecmaFeatures.jsx on parses JSX in .js files; off does not", async () => {
+  const on = project("jsx-on", cfg([{ languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } }]),
+    { "App.js": JSX_SRC, "App.mjs": JSX_SRC });
+  onlyDebugger(await diagsOf(on, "App.js"));
+  onlyDebugger(await diagsOf(on, "App.mjs"));
+  const off = project("jsx-off", cfg([{ languageOptions: { parserOptions: { ecmaFeatures: { jsx: false } } } }]),
+    { "App.js": JSX_SRC });
+  expect(fatalMessage(await diagsOf(off, "App.js"))).toBe("Parsing error: Expected expression");
+});
+
+test("legacy-shaped top-level parserOptions.ecmaFeatures.jsx is honoured", async () => {
+  const d = project("jsx-legacy", cfg([{ parserOptions: { ecmaFeatures: { jsx: true } } }]), { "App.js": JSX_SRC });
+  onlyDebugger(await diagsOf(d, "App.js"));
+});
+
+test("a files-scoped entry applies only to the files it matches, relative to the config folder", async () => {
+  const d = project("files", cfg([{ files: ["lib/**/*.js"], languageOptions: { sourceType: "commonjs" } }]),
+    { "lib/a.js": CJS_SRC, "src/a.js": CJS_SRC });
+  // cwd is the parent folder: `files` must still match relative to the config file.
+  const opts = { cwd: dir, configFile: path.join(d, "eslint.config.mjs") };
+  onlyDebugger(await diagsOf(d, "lib/a.js", opts));
+  expect(fatalMessage(await diagsOf(d, "src/a.js", opts))).toContain("Octal");
+});
+
+test("an entry's ignores exclude files from its languageOptions", async () => {
+  const d = project("ignores", cfg([{ ignores: ["src/**"], languageOptions: { sourceType: "commonjs" } }]),
+    { "lib/a.js": CJS_SRC, "src/a.js": CJS_SRC });
+  onlyDebugger(await diagsOf(d, "lib/a.js"));
+  expect(fatalMessage(await diagsOf(d, "src/a.js"))).toContain("Octal");
+});
+
+test("lintSource() honours languageOptions passed by the caller", async () => {
+  const opts = { cwd: dir, rules: RULES, filename: path.join(dir, "x.js") };
+  expect(fatalMessage(await lintSource(CJS_SRC, opts))).toContain("Octal");
+  onlyDebugger(await lintSource(CJS_SRC, { ...opts, languageOptions: { sourceType: "commonjs" } }));
+  onlyDebugger(await lintSource(OCTAL_SRC, { ...opts, languageOptions: { sourceType: "script" } }));
+  onlyDebugger(await lintSource(JSX_SRC, {
+    ...opts, languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } },
+  }));
+});
+
+test("a custom parser: ez's parse errors are not fatal, rules still run, one warning", async () => {
+  const d = project("custom-parser", `export default [{
+  languageOptions: { parser: { meta: { name: "@babel/eslint-parser" }, parse() {} } },
+}];\n`, { "a.js": "var c = ;\ndebugger;\n", "b.js": "debugger;\n" });
+  const writes = [];
+  const orig = process.stderr.write;
+  process.stderr.write = function (chunk, ...rest) { writes.push(String(chunk)); return true; };
+  let results;
+  try {
+    results = await lint([path.join(d, "a.js"), path.join(d, "b.js")], { cwd: d, rules: RULES, includeClean: true });
+  } finally {
+    process.stderr.write = orig;
+  }
+  for (const r of results) onlyDebugger(r.diagnostics);
+  const warnings = writes.filter(w => w.includes("custom parsers are not supported"));
+  expect(warnings.length).toBe(1);
+  expect(warnings[0]).toContain("@babel/eslint-parser");
+});
+
+test("the bun ezlint CLI reads languageOptions from its config", () => {
+  // ezlint bundles ESLint's core rules from the eslint submodule, which CI
+  // doesn't check out.
+  const rulesDir = path.resolve(__dirname, "../conformance/eslint/lib/rules");
+  if (typeof Bun === "undefined" || !fs.existsSync(rulesDir)) return;
+  const d = project("ezlint", cfg([
+    { rules: RULES, languageOptions: { sourceType: "commonjs", parserOptions: { ecmaFeatures: { jsx: true } } } },
+  ]), { "a.js": CJS_SRC, "App.js": "const App = () => <div>hi</div>;\ndebugger;\n" });
+  const cli = path.resolve(__dirname, "../../src/bun/lint.js");
+  for (const f of ["a.js", "App.js"]) {
+    const r = spawnSync(process.execPath, [cli, "--workers=0", "--config", path.join(d, "eslint.config.mjs"), path.join(d, f)],
+      { cwd: d, encoding: "utf8", timeout: 60000 });
+    expect(r.stdout).not.toContain("Parsing error");
+    expect(r.stdout).toContain("no-debugger");
+  }
+});

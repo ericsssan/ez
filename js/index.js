@@ -25,13 +25,56 @@ function loadBinding() {
       }
     }
   }
+  _checkBufferLayout(binding);
   return binding;
+}
+
+// BufferHeader offsets read here (see src/js_buffer.zig). They must match the
+// layout the loaded binding writes; _checkBufferLayout enforces that at load.
+const BUFFER_VERSION = 2;
+const HEADER_SIZE = 176;
+const H_SOURCE_LEN = 20;
+const H_SOURCE_OFFSET = 52;
+const H_SOURCE_TYPE = 84;
+const H_PARSE_ERROR_COUNT = 160;
+const H_PARSE_ERROR_OFFSET = 164;
+const H_PARSE_ERROR_MESSAGE_OFFSET = 168;
+const H_PARSE_ERROR_MESSAGE_LEN = 172;
+
+/**
+ * Fail clearly when js/index.js and ez.node disagree on the buffer layout
+ * (e.g. a newer index.js with an older ez.node), instead of reading garbage.
+ */
+function _checkBufferLayout(b) {
+  const layout = typeof b.bufferLayout === "function" ? b.bufferLayout() : null;
+  const expected = {
+    version: BUFFER_VERSION,
+    headerSize: HEADER_SIZE,
+    sourceLen: H_SOURCE_LEN,
+    sourceOffset: H_SOURCE_OFFSET,
+    sourceType: H_SOURCE_TYPE,
+    parseErrorCount: H_PARSE_ERROR_COUNT,
+    parseErrorOffset: H_PARSE_ERROR_OFFSET,
+    parseErrorMessageOffset: H_PARSE_ERROR_MESSAGE_OFFSET,
+    parseErrorMessageLen: H_PARSE_ERROR_MESSAGE_LEN,
+  };
+  const bad = layout
+    ? Object.keys(expected).filter(k => layout[k] !== expected[k])
+    : ["bufferLayout"];
+  if (bad.length > 0) {
+    binding = undefined;
+    const got = layout ? `version ${layout.version}, header ${layout.headerSize} bytes` : "no bufferLayout()";
+    throw new Error(
+      `ez: native binding buffer layout mismatch (${bad.join(", ")}): js/index.js expects ` +
+      `version ${BUFFER_VERSION}, header ${HEADER_SIZE} bytes; ez.node has ${got}. ` +
+      "Rebuild the native binding (`make napi`) or reinstall ez so both come from the same version."
+    );
+  }
 }
 
 // ── Buffer management ────────────────────────────────────────────
 
 const DEFAULT_BUFFER_SIZE = 4 * 1024 * 1024; // 4 MB
-const HEADER_SIZE = 176; // BufferHeader in src/js_buffer.zig: 44 fields × 4 bytes
 const MAGIC = 0x5A4E4153; // ASCII "SANZ" little-endian — legacy magic, kept for binary stability
 
 let sharedBuffer = null;
@@ -313,14 +356,6 @@ function _offsetToLineCol(lineStarts, offset, bytes) {
   return { line: lo + 1, col };
 }
 
-// BufferHeader parse-error fields (see `parse_error_*` in src/js_buffer.zig).
-const H_PARSE_ERROR_COUNT = 160;
-const H_PARSE_ERROR_OFFSET = 164;
-const H_PARSE_ERROR_MESSAGE_OFFSET = 168;
-const H_PARSE_ERROR_MESSAGE_LEN = 172;
-const H_SOURCE_LEN = 20;
-const H_SOURCE_OFFSET = 52;
-
 /**
  * Read the parse error the native parser recorded in a freshly written
  * buffer. Returns null when the source parsed, otherwise the earliest error:
@@ -433,9 +468,9 @@ function parseSource(source, options = {}) {
   // Allow caller to override source_type in the header (offset 84).
   // Needed when parsing script-mode code (sourceType: "script").
   if (options.sourceType === "script") {
-    new DataView(buf).setUint32(84, 0, true);
+    new DataView(buf).setUint32(H_SOURCE_TYPE, 0, true);
   } else if (options.sourceType === "module") {
-    new DataView(buf).setUint32(84, 1, true);
+    new DataView(buf).setUint32(H_SOURCE_TYPE, 1, true);
   }
   const view = _newAstView(buf);
   // Stash the exact base language the buffer was parsed with so the type-aware
@@ -505,11 +540,12 @@ function lintSourceNative(source, options = {}) {
     : options.filename ? detectLang(options.filename) : LANG.js;
 
   // Forward sourceType — bit 7 of lang_val encodes module mode in
-  // napi.lint (mirroring parseAndLint).  Top-level await / for-await
-  // / await-using only parse in module mode.
+  // napi.lint (mirroring parseAndLint), bit 6 globalReturn.  Top-level
+  // await / for-await / await-using only parse in module mode; CommonJS
+  // top-level `return` only with globalReturn.
   const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0);
+    (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0);
 
   const { buf, sourceStart, sourceLen } = _encodeSource(source);
   _ensureLintOutBuf(sourceLen);
@@ -562,8 +598,8 @@ function parseAndLintSource(source, options = {}) {
   if (bytesUsed === 0) throw new Error("ez: parseAndLintSource failed (buffer too small or invalid source)");
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(buf).setUint32(84, 0, true);
-  else if (options.sourceType === "module") new DataView(buf).setUint32(84, 1, true);
+  if (options.sourceType === "script") new DataView(buf).setUint32(H_SOURCE_TYPE, 0, true);
+  else if (options.sourceType === "module") new DataView(buf).setUint32(H_SOURCE_TYPE, 1, true);
 
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
@@ -619,8 +655,8 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
   if (bytesUsed === 0) throw new Error("ez: parseSourceIntoBuffer failed (buffer too small or invalid source)");
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(targetBuf).setUint32(84, 0, true);
-  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(84, 1, true);
+  if (options.sourceType === "script") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 0, true);
+  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 1, true);
   return { ast: _newAstView(targetBuf), sourceStart, sourceLen };
 }
 
@@ -660,8 +696,8 @@ function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
   if (bytesUsed === 0) throw new Error("ez: parseAndLintSourceIntoBuffer failed (buffer too small or invalid source)");
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(targetBuf).setUint32(84, 0, true);
-  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(84, 1, true);
+  if (options.sourceType === "script") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 0, true);
+  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 1, true);
 
   const srcBytes = new Uint8Array(targetBuf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
@@ -689,7 +725,9 @@ function parseAndLintNative(filePath, options = {}) {
     }
   }
   // options.sourceType: "module" | "commonjs" | "script" (default script).
-  const langWithFlag = lang | _sourceTypeBits(options.sourceType);
+  // options.lintOnParseError: run native rules even if the file has parse
+  // errors (bit 8), for files the user parses with a custom parser.
+  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | (options.lintOnParseError ? 0x100 : 0);
   let buf = sharedBuffer || ensureBufferBytes(DEFAULT_BUFFER_SIZE);
   let bytesUsed = b.parseAndLintFile(buf, filePath, langWithFlag, _lintOutBuf, configBuf);
   if (bytesUsed === 0) {
@@ -708,8 +746,8 @@ function parseAndLintNative(filePath, options = {}) {
   getTagNames();
 
   const dv0 = new DataView(buf);
-  const sourceLen = dv0.getUint32(20, true);
-  const sourceStart = dv0.getUint32(52, true);
+  const sourceLen = dv0.getUint32(H_SOURCE_LEN, true);
+  const sourceStart = dv0.getUint32(H_SOURCE_OFFSET, true);
 
   const ast = _newAstView(buf);
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
