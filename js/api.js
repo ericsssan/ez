@@ -15,9 +15,10 @@ const fs   = require("fs");
 const path = require("path");
 const {
   parseSource, parseAndLintNative, lintSourceNative, discoverFiles,
-  getTagNames, getNativeRules, buildNativeConfig, detectLang, LANG,
+  getTagNames, getNativeRules, buildNativeConfig, detectLang, LANG, sourceTypeForFile,
 } = require("./index");
 const { runPlugins, applyDisableDirectives } = require("./eslint-runner");
+const { minimatch } = require("minimatch");
 const { loadCoreRules, loadPlugin, getNativeMessageTemplate } = require("./load-plugin");
 
 // Type-aware services init is deferred — eslint-runner calls ts-services
@@ -31,7 +32,7 @@ const SKIP_PLUGINS = new Set([]);
 // ── Config resolution ───────────────────────────────────────────
 
 /**
- * Resolve a flat config file from cwd. Returns the config array or null.
+ * Resolve a flat config file from cwd. Returns { config, path } or null.
  */
 async function _loadFlatConfig(configFile, cwd) {
   const candidates = configFile
@@ -44,10 +45,10 @@ async function _loadFlatConfig(configFile, cwd) {
       // ESM config: use dynamic import
       if (p.endsWith(".mjs") || p.endsWith(".js")) {
         const mod = await import(p);
-        return mod.default || mod;
+        return { config: mod.default || mod, path: p };
       }
       // CJS config
-      return require(p);
+      return { config: require(p), path: p };
     } catch { continue; }
   }
   return null;
@@ -78,9 +79,15 @@ async function _resolveConfigImpl(config = {}) {
   let pluginPkgs = [];  // plugin package names to load
 
   // Load flat config if present
-  const flatConfig = await _loadFlatConfig(config.configFile, cwd);
+  // The bun CLI resolves its own config and passes rules + languageSettings.
+  const loaded = config.noConfigLookup ? null : await _loadFlatConfig(config.configFile, cwd);
+  const flatConfig = loaded && loaded.config;
+  let languageSettings = { baseDir: cwd, entries: [] };
   if (flatConfig) {
     const configs = Array.isArray(flatConfig) ? flatConfig : [flatConfig];
+    // ESLint matches `files` relative to the config file's folder, or to cwd
+    // when the config file was given explicitly (-c).
+    languageSettings = extractLanguageSettings(configs, config.configFile ? cwd : path.dirname(loaded.path));
     for (const cfg of configs) {
       if (cfg.rules) Object.assign(rules, cfg.rules);
       if (cfg.plugins) {
@@ -98,6 +105,15 @@ async function _resolveConfigImpl(config = {}) {
 
   // Override with inline config
   if (config.rules) Object.assign(rules, config.rules);
+  // Pre-extracted settings (the bun CLI's), then the caller's own
+  // languageOptions / parserOptions, which apply to every file.
+  if (config.languageSettings) {
+    languageSettings.entries.push(...config.languageSettings.entries.map(e => ({
+      ...e, baseDir: e.baseDir || config.languageSettings.baseDir,
+    })));
+  }
+  const inline = _languageEntry(config, cwd);
+  if (inline) languageSettings.entries.push(inline);
   if (config.plugins) {
     for (const entry of config.plugins) {
       if (typeof entry === "string") {
@@ -197,7 +213,179 @@ async function _resolveConfigImpl(config = {}) {
     if (name && ruleOptions[name]) ruleConfig[name] = ruleOptions[name];
   }
 
-  return { jsPlugins, nativeConfig, ruleSeverities, ruleOptions, ruleConfig, cwd };
+  return {
+    jsPlugins, nativeConfig, ruleSeverities, ruleOptions, ruleConfig, cwd, languageSettings,
+    // The bun CLI warns about custom parsers once on its main thread.
+    warnCustomParser: config.warnCustomParser !== false,
+  };
+}
+
+// ── Parser settings (languageOptions) ───────────────────────────
+
+/**
+ * Load a flat config file and extract its parser settings (see
+ * extractLanguageSettings). Used by bun CLI workers: config entries can hold
+ * functions (`files` matchers, parser objects), which can't be posted to a
+ * worker, so each worker loads the config itself.
+ */
+async function loadLanguageSettings(configPath, baseDir) {
+  const loaded = await _loadFlatConfig(configPath, baseDir);
+  if (!loaded) return { baseDir, entries: [] };
+  const configs = Array.isArray(loaded.config) ? loaded.config : [loaded.config];
+  return extractLanguageSettings(configs, baseDir);
+}
+
+/**
+ * The parser-relevant part of one config entry, or null when the entry sets
+ * none of it. `files` / `ignores` are kept as given (strings, nested arrays,
+ * functions). Reads
+ * languageOptions.sourceType, languageOptions.parserOptions.ecmaFeatures.jsx,
+ * languageOptions.parser, and top-level parserOptions.ecmaFeatures.jsx /
+ * parser of legacy-shaped entries.
+ */
+function _languageEntry(cfg, baseDir) {
+  if (!cfg || typeof cfg !== "object") return null;
+  const lo = cfg.languageOptions && typeof cfg.languageOptions === "object" ? cfg.languageOptions : {};
+  const legacyPO = cfg.parserOptions && typeof cfg.parserOptions === "object" ? cfg.parserOptions : {};
+  const po = lo.parserOptions && typeof lo.parserOptions === "object" ? lo.parserOptions : {};
+  const jsxOf = (o) => (o.ecmaFeatures && typeof o.ecmaFeatures.jsx === "boolean" ? o.ecmaFeatures.jsx : undefined);
+  const entry = {
+    sourceType: ["module", "commonjs", "script"].includes(lo.sourceType) ? lo.sourceType : undefined,
+    jsx: jsxOf(po) ?? jsxOf(legacyPO),
+    parser: _parserName(lo.parser ?? cfg.parser),
+  };
+  if (entry.sourceType === undefined && entry.jsx === undefined && entry.parser === undefined) return null;
+  entry.files = Array.isArray(cfg.files) ? cfg.files : undefined;
+  entry.ignores = Array.isArray(cfg.ignores) ? cfg.ignores : undefined;
+  entry.baseDir = baseDir;
+  return entry;
+}
+
+// Parsers ez stands in for: ESLint's default and typescript-eslint's (whose
+// base config sets it with no `files`, so it covers .js files too).
+const _BUILTIN_PARSERS = new Set(["espree", "typescript-eslint/parser", "@typescript-eslint/parser"]);
+
+/**
+ * undefined when the entry sets no parser, null for a parser ez stands in
+ * for, else the custom parser's name.
+ */
+function _parserName(parser) {
+  if (!parser) return undefined;
+  const name = typeof parser === "string" ? parser : (parser.meta?.name || parser.name || "custom parser");
+  return _BUILTIN_PARSERS.has(name) ? null : name;
+}
+
+const _MINIMATCH_OPTS = { dot: true };
+// A pattern ez can't evaluate: the entry is treated as matching.
+class _Unevaluable extends Error {}
+
+function _matchPattern(abs, rel, pattern) {
+  if (typeof pattern === "string") {
+    const p = pattern.startsWith("./") ? pattern.slice(2) : pattern.startsWith("!./") ? `!${pattern.slice(3)}` : pattern;
+    return minimatch(rel, p, _MINIMATCH_OPTS);
+  }
+  if (typeof pattern === "function") {
+    try { return !!pattern(abs); } catch { throw new _Unevaluable(); }
+  }
+  throw new _Unevaluable();
+}
+
+/** ESLint's `files`: any pattern matches; a nested array matches if all of its patterns do. */
+function _matchesFiles(abs, rel, files) {
+  return files.some(p => (Array.isArray(p) ? p.every(q => _matchPattern(abs, rel, q)) : _matchPattern(abs, rel, p)));
+}
+
+/** ESLint's `ignores`: in order, a `!pattern` un-ignores what an earlier pattern ignored. */
+function _matchesIgnores(abs, rel, ignores) {
+  let ignored = false;
+  for (const p of ignores) {
+    if (typeof p === "string" && p.startsWith("!")) {
+      if (ignored) ignored = !_matchPattern(abs, rel, p.slice(1));
+    } else if (!ignored) {
+      ignored = _matchPattern(abs, rel, p);
+    }
+  }
+  return ignored;
+}
+
+function _entryApplies(e, abs, base) {
+  const rel = path.relative(base, abs).split(path.sep).join("/");
+  try {
+    if (e.files && !_matchesFiles(abs, rel, e.files)) return false;
+    if (e.ignores && _matchesIgnores(abs, rel, e.ignores)) return false;
+  } catch (err) {
+    if (err instanceof _Unevaluable) return true;
+    throw err;
+  }
+  return true;
+}
+
+/**
+ * Parser settings of a flat config array: { baseDir, entries }. `files` /
+ * `ignores` patterns match relative to baseDir: the config file's folder, or
+ * cwd for a config given with -c, as in ESLint.
+ */
+function extractLanguageSettings(configArray, baseDir) {
+  const entries = [];
+  for (const cfg of configArray) {
+    const e = _languageEntry(cfg, baseDir);
+    if (e) entries.push(e);
+  }
+  return { baseDir, entries };
+}
+
+/**
+ * How to parse `filename`: { sourceType, lang, parser }. The last matching
+ * entry that sets a key wins (ESLint merges languageOptions in order);
+ * otherwise ESLint's defaults: commonjs for .cjs, module for the rest.
+ */
+function _parseSettingsFor(filename, resolved) {
+  let sourceType, jsx, parser;
+  const settings = resolved.languageSettings;
+  if (settings && settings.entries.length > 0) {
+    const abs = path.resolve(resolved.cwd || process.cwd(), filename);
+    for (const e of settings.entries) {
+      const base = e.baseDir || settings.baseDir;
+      if (!_entryApplies(e, abs, base)) continue;
+      if (e.sourceType !== undefined) sourceType = e.sourceType;
+      if (e.jsx !== undefined) jsx = e.jsx;
+      if (e.parser !== undefined) parser = e.parser;
+    }
+  }
+  return {
+    sourceType: sourceType || sourceTypeForFile(filename),
+    lang: jsx && /\.[mc]?js$/.test(filename) ? "jsx" : undefined,
+    parser,
+  };
+}
+
+let _warnedCustomParser = false;
+/** Warn, once per process, that `parser` (a custom parser's name) isn't supported. */
+function warnCustomParser(parser) {
+  if (_warnedCustomParser) return;
+  _warnedCustomParser = true;
+  process.stderr.write(
+    `ez: custom parsers are not supported (languageOptions.parser: ${parser}); ` +
+    "files configured with one are parsed by ez, its parse errors are not reported, " +
+    "and files it can't parse are not fixed.\n"
+  );
+}
+
+/** The custom parser named by any entry of `settings`, or undefined. */
+function customParserIn(settings) {
+  return settings && settings.entries.map(e => e.parser).find(Boolean);
+}
+
+/**
+ * A file ez couldn't parse but linted anyway (custom parser): its fixes were
+ * computed on a recovered AST, so never apply them.
+ */
+function _withoutFixes(diagnostics) {
+  return diagnostics.map(d => {
+    if (!d.fix) return d;
+    const { fix, ...rest } = d;
+    return rest;
+  });
 }
 
 function _normalizeSeverity(val) {
@@ -256,6 +444,23 @@ function _fromNativeDiag(d) {
   };
 }
 
+// ESLint's diagnostic for a file that doesn't parse: one fatal error at the
+// parser's position, and no rule runs.
+function _fromParseError(pe) {
+  return {
+    ruleId: null,
+    fatal: true,
+    severity: 2,
+    message: `Parsing error: ${pe.message}`,
+    line: pe.line,
+    column: pe.column,
+  };
+}
+
+function _hasFatal(diagnostics) {
+  return diagnostics.some(d => d.fatal);
+}
+
 // ── Fix application ─────────────────────────────────────────────
 
 function applyFixes(source, fixes) {
@@ -278,13 +483,20 @@ function _lintOne(filePath, resolved) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
+  // Parse with the settings ESLint would use, and run rules with the same.
+  const { sourceType, lang, parser } = _parseSettingsFor(filePath, resolved);
+  // With a custom parser, ez's parse errors may not be the user's (e.g. Babel
+  // syntax plugins): keep linting the file as if it parsed.
+  if (parser && resolved.warnCustomParser) warnCustomParser(parser);
+
   // Parse + native lint in one pass
   const { ast, diags: nativeDiags } = nativeConfig
-    ? parseAndLintNative(filePath, { config: nativeConfig })
-    : { ast: require("./index").parse(filePath), diags: [] };
+    ? parseAndLintNative(filePath, { config: nativeConfig, sourceType, lang, lintOnParseError: !!parser })
+    : { ast: require("./index").parse(filePath, { sourceType, lang }), diags: [] };
+  if (ast.parseError && !parser) return { diagnostics: [_fromParseError(ast.parseError)], ast };
 
   const rawReports = jsPlugins.length > 0
-    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities })
+    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities, sourceType })
     : [];
   // ESLint suppresses violations covered by `eslint-disable*` comments. Apply the
   // same filter to runner reports so directives in the source actually take effect.
@@ -296,15 +508,19 @@ function _lintOne(filePath, resolved) {
     ...reports.map(_fromRunnerReport),
   ].sort((a, b) => (a.line - b.line) || (a.column - b.column));
 
-  return { diagnostics, ast };
+  // Only reachable with a custom parser: never fix a file ez couldn't parse.
+  return { diagnostics: ast.parseError ? _withoutFixes(diagnostics) : diagnostics, ast };
 }
 
 function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const ast = parseSource(source, { filename });
-  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig }) : [];
+  const { sourceType, lang, parser } = _parseSettingsFor(filename, resolved);
+  if (parser && resolved.warnCustomParser) warnCustomParser(parser);
+  const ast = parseSource(source, { filename, sourceType, lang });
+  if (ast.parseError && !parser) return [_fromParseError(ast.parseError)];
+  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig, sourceType, lang }) : [];
 
   const rawReports = jsPlugins.length > 0
     ? runPlugins(ast, jsPlugins, {
@@ -312,6 +528,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
         filename,
         ruleConfig,
         ruleSeverities,
+        sourceType,
         // Pass through optional advanced flags. errorBudget controls the
         // per-rule short-circuit (default 200 in production); benchmarks
         // pass Infinity for honest counts.
@@ -320,10 +537,12 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
     : [];
   const reports = rawReports.length > 0 ? applyDisableDirectives(source, rawReports) : rawReports;
 
-  return [
+  const diagnostics = [
     ...nativeDiags.map(_fromNativeDiag),
     ...reports.map(_fromRunnerReport),
   ].sort((a, b) => (a.line - b.line) || (a.column - b.column));
+  // Only reachable with a custom parser: never fix a file ez couldn't parse.
+  return ast.parseError ? _withoutFixes(diagnostics) : diagnostics;
 }
 
 // ── Public API ──────────────────────────────────────────────────
@@ -424,7 +643,9 @@ async function fix(targets, config = {}) {
   for (const file of files) {
     try {
       const { diagnostics, ast } = _lintOne(file, resolved);
-      const fixes = diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
+      // Never rewrite a file that doesn't parse.
+      const fixes = _hasFatal(diagnostics) ? []
+        : diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
       if (fixes.length > 0) {
         const source = ast.source;
         const fixed = applyFixes(source, fixes);
@@ -456,7 +677,8 @@ async function fixSource(source, config = {}) {
   const resolved = await _resolveConfig(config);
   const filename = config.filename || "<input>";
   const diagnostics = _lintSourceOne(source, filename, resolved);
-  const fixes = diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
+  const fixes = _hasFatal(diagnostics) ? []
+    : diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
   const fixed = fixes.length > 0 ? applyFixes(source, fixes) : source;
   const remaining = diagnostics.filter(d => !d.fix);
   return { fixed, remaining };
@@ -517,4 +739,8 @@ async function createFileLinter(config = {}) {
   };
 }
 
-module.exports = { lint, lintSource, fix, fixSource, applyFixes, createLinter, createSyncLinter, createFileLinter };
+module.exports = {
+  lint, lintSource, fix, fixSource, applyFixes, createLinter, createSyncLinter, createFileLinter, extractLanguageSettings, loadLanguageSettings, warnCustomParser, customParserIn,
+  // For tests: let the next custom parser warn again.
+  _resetCustomParserWarning: () => { _warnedCustomParser = false; },
+};
