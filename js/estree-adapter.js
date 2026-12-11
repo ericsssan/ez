@@ -306,6 +306,9 @@ class AstView {
     const dv = new DataView(buffer);
 
     this.buffer = buffer;
+    // Earliest parse error, or null. Filled in by js/index.js from the
+    // header's parse_error_* fields; declared here to keep the object shape stable.
+    this.parseError = null;
     this.nodeCount = dv.getUint32(H.NODE_COUNT, true);
     this.tokenCount = dv.getUint32(H.TOKEN_COUNT, true);
     this.extraCount = dv.getUint32(H.EXTRA_COUNT, true);
