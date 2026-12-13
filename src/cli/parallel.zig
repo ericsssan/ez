@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_diag = @import("json_diag.zig");
 const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 const parser = @import("es_parser");
@@ -79,6 +80,9 @@ pub const ParallelRunner = struct {
     config: ?*const Config = null,
     timings: PhaseTimings = .{},
     profile_phases: bool = false,
+    /// Emit one JSON object per diagnostic (see json_diag.zig) instead of
+    /// text lines; set by `--lint --format=json`.
+    json_output: bool = false,
     /// Bench-only: skip the actual linter computation in lint stages so the
     /// benchmark measures scheduling/IO/parse/sem overhead, not linter throughput.
     /// All strategies still produce valid result entries so file counts match.
@@ -1228,6 +1232,11 @@ pub const ParallelRunner = struct {
             switch (ref.kind) {
                 .parse_error => {
                     const err = &tree.errors[ref.idx];
+                    if (self.json_output) {
+                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, column + 1, @tagName(err.severity), null, err.message) catch {};
+                        error_count += 1;
+                        continue;
+                    }
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
                         file_path, loc.line + 1, column + 1, @tagName(err.severity), err.message,
                     }) catch continue;
@@ -1242,6 +1251,10 @@ pub const ParallelRunner = struct {
                         else => {},
                     }
                     const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
+                    if (self.json_output) {
+                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, column + 1, @tagName(diag.severity), rn, null) catch {};
+                        continue;
+                    }
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
                         file_path, loc.line + 1, column + 1, @tagName(diag.severity), rn,
                     }) catch continue;
@@ -1303,7 +1316,6 @@ pub const ParallelRunner = struct {
         tree: *const ast_mod,
         diagnostics: []const LintDiagnostic,
     ) struct { output: []const u8, error_count: u32, warning_count: u32 } {
-        _ = self;
         var error_count: u32 = 0;
         var warning_count: u32 = 0;
         const total_count = tree.errors.len + diagnostics.len;
@@ -1329,6 +1341,11 @@ pub const ParallelRunner = struct {
             switch (ref.kind) {
                 .parse_error => {
                     const err = &tree.errors[ref.idx];
+                    if (self.json_output) {
+                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), null, err.message) catch {};
+                        error_count += 1;
+                        continue;
+                    }
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
                         file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
                     }) catch continue;
@@ -1343,6 +1360,10 @@ pub const ParallelRunner = struct {
                         else => {},
                     }
                     const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
+                    if (self.json_output) {
+                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), rn, null) catch {};
+                        continue;
+                    }
                     const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
                         file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), rn,
                     }) catch continue;

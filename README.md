@@ -31,8 +31,6 @@ that runs ESLint plugin rules on ez's AST.
 - Legacy `.eslintrc.*` configs are not loaded by `bin/ez.js`; use a flat config.
   (The native CLI reads `ez.config.json`, or `.eslintrc.json` with
   `--eslint-compat`.)
-- The native CLI's `--format=json` has no effect with `--lint`; output stays
-  text.
 - No prebuilt binaries, and the npm packaging is not ready: `js/package.json` is
   private, its `bin` entries point outside the package, its `files` list is
   incomplete, and it does not include `ez.node`. Build from source.
