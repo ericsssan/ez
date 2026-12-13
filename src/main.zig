@@ -206,9 +206,9 @@ pub fn main(init: std.process.Init) !void {
         const total_errors = runner.totalErrors();
         const total_warnings = runner.totalWarnings();
         if (json_format) {
-            const outputs = try allocator.alloc([]const u8, results.len);
+            const outputs = try allocator.alloc(json_diag.Output, results.len);
             defer allocator.free(outputs);
-            for (results, outputs) |res, *o| o.* = res.output;
+            for (results, outputs) |res, *o| o.* = .{ .file_path = res.file_path, .text = res.output, .is_json = res.output_is_json };
             try json_diag.writeArray(outputs, stdout);
         } else try DiagnosticFormatter.formatResults(results, stdout);
 
