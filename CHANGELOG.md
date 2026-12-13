@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- `lintSource` no longer hangs when native and JS rules run together (for
+  example with every core rule on): the native lint wrote into the buffer
+  backing the parsed AST and broke its parent links (#36).
 - The native CLI honors `--format=json` with `--lint`: it prints one JSON
   array of diagnostics (`file`, `line`, `column`, `severity`, `rule`,
   `message`) for a single file or a directory, with no summary line (#48). The
