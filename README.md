@@ -77,7 +77,8 @@ per diagnostic, and no summary line:
 `severity` is `"warning"` or `"error"`. `line` and `column` are 1-based, and
 `column` counts bytes, not UTF-16 code units as the JS CLI does. `message` is
 null for rule diagnostics; `line`, `column` and `rule` are null for file-level
-errors such as an unreadable file, which carry a `message`. The exit code is the
+errors such as an unreadable file, which carry a `message`. Parse errors have
+`line` and `column`, `rule` null, and a `message`. The exit code is the
 same as for text output. This shape is not the JS CLI's `--json` output, which
 is an array of `{file, diagnostics}` objects with numeric severities (1 warning,
 2 error).
