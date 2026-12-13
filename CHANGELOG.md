@@ -2,5 +2,12 @@
 
 ## Unreleased
 
+First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
+
+- A JavaScript, TypeScript, JSX and TSX parser with scope and reference analysis.
+- A native `ez` CLI that dumps tokens or the AST and lints with built-in rules.
+- A Node-API module and `bin/ez.js` that lint with ESLint flat configs and plugin rules, with `--fix` and an LSP server.
+- The README now says what works, what does not, how to build and use ez, and security notes.
+
 - Comment and README touch-ups from the #44 review: the README says how to build and run the JS unit tests from the repo root (#45).
 - `EZ_SOURCE_TOO_LARGE` errors carry `neededBytes`, and a capped retry whose scratch block could not be reserved reports the size it measured instead of 0; `maxBufferBytes: Infinity` is documented as 2 GiB; a test checks the native failure codes without a stubbed binding (#43).
