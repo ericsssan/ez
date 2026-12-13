@@ -65,6 +65,23 @@ zig-out/bin/ez --dump-ast file.ts
 Run `zig-out/bin/ez --help` for all options. Inline disables use
 `// ez-disable-next-line [rule-name]`.
 
+`zig-out/bin/ez --lint --format=json src/` prints one JSON array with an object
+per diagnostic, and no summary line:
+
+```json
+[
+  {"file":"src/a.js","line":3,"column":1,"severity":"warning","rule":"no-debugger","message":null}
+]
+```
+
+`severity` is `"warning"` or `"error"`. `line` and `column` are 1-based, and
+`column` counts bytes, not UTF-16 code units as the JS CLI does. `message` is
+null for rule diagnostics; `line`, `column` and `rule` are null for file-level
+errors such as an unreadable file, which carry a `message`. The exit code is the
+same as for text output. This shape is not the JS CLI's `--json` output, which
+is an array of `{file, diagnostics}` objects with numeric severities (1 warning,
+2 error).
+
 Node.js CLI (needs `zig build` and `npm ci` in `js/`):
 
 ```sh

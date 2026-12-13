@@ -61,7 +61,9 @@ pub fn writeDiagnostic(
     try writer.writeAll("}");
 }
 
-/// `writeDiagnostic` plus a newline, into an arena-backed buffer.
+/// `writeDiagnostic` plus a newline, into an arena-backed buffer. On error
+/// the buffer is cut back to its previous length so no half-written object
+/// is left behind.
 pub fn appendDiagnostic(
     buf: *std.ArrayList(u8),
     arena: std.mem.Allocator,
@@ -72,10 +74,28 @@ pub fn appendDiagnostic(
     rule: ?[]const u8,
     message: ?[]const u8,
 ) !void {
+    const start = buf.items.len;
     var aw: std.Io.Writer.Allocating = .fromArrayList(arena, buf);
     defer buf.* = aw.toArrayList();
+    errdefer aw.shrinkRetainingCapacity(start);
     try writeDiagnostic(&aw.writer, file_path, line, column, severity, rule, message);
     try aw.writer.writeByte('\n');
+}
+
+/// The JSON array for a run that only hit a file-level error, such as a
+/// single file that could not be read.
+pub fn writeFileError(writer: anytype, file_path: []const u8, message: []const u8) !void {
+    try writer.writeAll("[\n  ");
+    try writeFileErrorObject(writer, file_path, message);
+    try writer.writeAll("\n]\n");
+}
+
+fn writeFileErrorObject(writer: anytype, file_path: []const u8, message: []const u8) !void {
+    try writer.writeAll("{\"file\":");
+    try writeString(writer, file_path);
+    try writer.writeAll(",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":");
+    try writeString(writer, message);
+    try writer.writeAll("}");
 }
 
 /// One per-file output for `writeArray`.
@@ -102,11 +122,13 @@ pub fn writeArray(outputs: []const Output, writer: anytype) !void {
             if (out.is_json) {
                 try writer.writeAll(line);
             } else {
-                try writer.writeAll("{\"file\":");
-                try writeString(writer, out.file_path);
-                try writer.writeAll(",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":");
-                try writeString(writer, line);
-                try writer.writeAll("}");
+                // Text errors read "<path>: error: <message>"; the path is
+                // already in "file", so keep only the message.
+                var msg = line;
+                if (std.mem.startsWith(u8, msg, out.file_path) and
+                    std.mem.startsWith(u8, msg[out.file_path.len..], ": error: "))
+                    msg = msg[out.file_path.len + ": error: ".len ..];
+                try writeFileErrorObject(writer, out.file_path, msg);
             }
         }
     }
@@ -122,7 +144,7 @@ test "writeArray joins objects and escapes text errors, even ones starting with 
         .{ .file_path = "{x.js", .text = "{x.js: error: bad \"q\"\n", .is_json = false },
     }, &w);
     try std.testing.expectEqualStrings(
-        "[\n  {\"a\":1},\n  {\"file\":\"{x.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"{x.js: error: bad \\\"q\\\"\"}\n]\n",
+        "[\n  {\"a\":1},\n  {\"file\":\"{x.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"bad \\\"q\\\"\"}\n]\n",
         w.buffered(),
     );
     w = .fixed(&buf);
@@ -145,4 +167,23 @@ test "writeString replaces invalid UTF-8 and keeps valid multibyte text" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeString(&w, "a\xffb\xc3\xa9\x01");
     try std.testing.expectEqualStrings("\"a\\ufffdb\xc3\xa9\\u0001\"", w.buffered());
+}
+
+test "appendDiagnostic leaves the buffer unchanged on failure" {
+    var mem: [16]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&mem);
+    var buf: std.ArrayList(u8) = try .initCapacity(fba.allocator(), 8);
+    buf.appendSliceAssumeCapacity("keep\n");
+    try std.testing.expectError(error.WriteFailed, appendDiagnostic(&buf, fba.allocator(), "a-long-file-name.js", 1, 1, "error", "no-var", null));
+    try std.testing.expectEqualStrings("keep\n", buf.items);
+}
+
+test "writeFileError prints a one-element array" {
+    var b: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&b);
+    try writeFileError(&w, "x.js", "could not read file");
+    try std.testing.expectEqualStrings(
+        "[\n  {\"file\":\"x.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"could not read file\"}\n]\n",
+        w.buffered(),
+    );
 }
