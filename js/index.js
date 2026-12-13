@@ -641,6 +641,8 @@ function resetBuffer() {
   resetView();
 }
 
+let _lintInBuffer = null;
+
 function lintSourceNative(source, options = {}) {
   const b = loadBinding();
   // No _setNativeMax: napi.lint never measures a buffer need. If it ever does,
@@ -658,7 +660,16 @@ function lintSourceNative(source, options = {}) {
     (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
   const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0);
 
-  const { buf, sourceStart, sourceLen } = _encodeSource(source);
+  // napi.lint uses the whole input buffer as parse scratch, so it must not
+  // share `sharedBuffer`: an AstView from parseSource may still be reading it
+  // (lintSource parses, then lints natively, then runs JS rules on that AST).
+  // Encode into a separate reusable buffer by swapping it in for the call.
+  const outer = sharedBuffer;
+  sharedBuffer = _lintInBuffer;
+  let enc;
+  try { enc = _encodeSource(source); }
+  finally { _lintInBuffer = sharedBuffer; sharedBuffer = outer; }
+  const { buf, sourceStart, sourceLen } = enc;
   _ensureLintOutBuf(sourceLen);
 
   let configBuf;
@@ -674,6 +685,7 @@ function lintSourceNative(source, options = {}) {
   const bytesWritten = (filePath && b.lintWithPath)
     ? b.lintWithPath(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, filePath)
     : b.lint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
+  if (buf.byteLength > SHARED_BUFFER_KEEP_BYTES) _lintInBuffer = null;
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
   return _parseDiags(bytesWritten, srcBytes);
 }

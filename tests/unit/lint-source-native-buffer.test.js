@@ -1,0 +1,34 @@
+"use strict";
+// lintSource parses the file, lints it with the native rules, then runs the JS
+// rules on the parsed AST. The native lint used the same shared buffer as that
+// AST and overwrote its parent table, so a JS rule walking parents up to the
+// root never stopped: with every core rule on, a one-line file hung (#36).
+//
+// The hang is synchronous, so it runs in a child process with a spawn timeout.
+const { test, expect } = require("bun:test");
+const { spawnSync } = require("child_process");
+const path = require("path");
+
+const API = path.resolve(__dirname, "../../js/api.js");
+
+function lintInChild(rules) {
+  const child = `
+    const { lintSource } = require(${JSON.stringify(API)});
+    lintSource("var m = 1;", { rules: ${JSON.stringify(rules)} })
+      .then(d => console.log(JSON.stringify(d.map(x => x.ruleId).sort())));
+  `;
+  const r = spawnSync(process.execPath, ["-e", child], { encoding: "utf8", timeout: 30_000 });
+  expect({ status: r.status, signal: r.signal, stderr: r.stderr }).toEqual({ status: 0, signal: null, stderr: "" });
+  return JSON.parse(r.stdout.trim().split("\n").pop());
+}
+
+test("a native rule does not clobber the AST the JS rules walk", () => {
+  // no-use-before-define runs natively; no-unused-vars runs in JS and calls
+  // isInLoop, which walks parents to the root.
+  expect(lintInChild({ "no-use-before-define": "error", "no-unused-vars": "error" }))
+    .toEqual(["no-unused-vars"]);
+}, 40_000);
+
+test("every core rule on a one-line file returns", () => {
+  expect(lintInChild({})).toContain("no-unused-vars");
+}, 40_000);
