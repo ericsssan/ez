@@ -137,25 +137,31 @@ test("#41: a retry capped at maxBufferBytes that still runs out of room is 'sour
     const res = [];
     for (const api of ["parse", "parseAndLint"]) {
       const real = b[api];
-      for (const retryCode of [1, 3, 2]) {
-        let calls = 0;
-        b[api] = (buf) => {
-          const dv = new DataView(buf);
-          dv.setUint32(0, 1 << 20, true);
-          dv.setUint32(4, calls++ === 0 ? 1 : retryCode, true);
-          return 0;
-        };
-        const f = api === "parse" ? ez.parseSource : ez.parseAndLintSource;
-        try { f("let x = 1;", { maxBufferBytes: 4 << 20 }); res.push("ok"); } catch (e) { res.push(e.code || e.message); }
-        res.push(calls);
+      try {
+        for (const retryCode of [1, 3, 2]) {
+          let calls = 0;
+          b[api] = (buf) => {
+            const dv = new DataView(buf);
+            // First attempt: needs 1 MiB. Retry: FAIL_TOO_LARGE writes the limit.
+            dv.setUint32(0, calls === 0 ? 1 << 20 : 3 << 20, true);
+            dv.setUint32(4, calls++ === 0 ? 1 : retryCode, true);
+            return 0;
+          };
+          const f = api === "parse" ? ez.parseSource : ez.parseAndLintSource;
+          try { f("let x = 1;", { maxBufferBytes: 4 << 20 }); res.push("ok"); } catch (e) { res.push(e.code || e.message, e.neededBytes); }
+          res.push(calls);
+        }
+      } finally {
+        b[api] = real;
       }
-      b[api] = real;
     }
     return res;
   `);
+  // A failed retry reports the size it ran out at (FAIL_NEED_BYTES) or, when
+  // its scratch block could not be reserved, the size the first attempt measured.
   expect(out).toEqual([
-    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parse failed (invalid source)", 2,
-    "EZ_SOURCE_TOO_LARGE", 2, "EZ_SOURCE_TOO_LARGE", 2, "ez: parseAndLintSource failed (invalid source)", 2,
+    "EZ_SOURCE_TOO_LARGE", 3 << 20, 2, "EZ_SOURCE_TOO_LARGE", 1 << 20, 2, "ez: parse failed (invalid source)", null, 2,
+    "EZ_SOURCE_TOO_LARGE", 3 << 20, 2, "EZ_SOURCE_TOO_LARGE", 1 << 20, 2, "ez: parseAndLintSource failed (invalid source)", null, 2,
   ]);
 }, 60_000);
 
@@ -179,10 +185,34 @@ test("#41: the parse-into-buffer APIs set the native limit from their own option
 test("#41: maxBufferBytes floors first and must be at least HEADER_SIZE", () => {
   const out = run(`
     const res = [];
-    for (const v of [0.5, 1, ez.HEADER_SIZE - 0.5, ez.HEADER_SIZE + 0.5, 4 << 20]) {
+    for (const v of [0.5, 1, ez.HEADER_SIZE - 0.5, ez.HEADER_SIZE + 0.5, 4 << 20, NaN, Infinity]) {
       try { ez.parseSource("let x = 1;", { maxBufferBytes: v }); res.push("ok"); } catch (e) { res.push(e.name === "TypeError" ? "TypeError" : e.code); }
     }
     return res;
   `);
-  expect(out).toEqual(["TypeError", "TypeError", "TypeError", "EZ_SOURCE_TOO_LARGE", "ok"]);
+  // Infinity is the 2^31 maximum; NaN is rejected.
+  expect(out).toEqual(["TypeError", "TypeError", "TypeError", "EZ_SOURCE_TOO_LARGE", "ok", "TypeError", "ok"]);
+}, 60_000);
+
+test("#43: the native parse writes FAIL_NEED_BYTES / FAIL_TOO_LARGE itself (no stub)", () => {
+  // The JS retry hands the same native entry point a buffer; drive it directly
+  // so the failure words come from napi.zig, not from a stubbed binding.
+  const out = run(`
+    const src = Buffer.from(${DENSE});
+    const call = (bufBytes, max) => {
+      b.setMaxBufferBytes(max);
+      const buf = new ArrayBuffer(bufBytes);
+      const start = bufBytes - src.length;
+      new Uint8Array(buf).set(src, start);
+      const used = b.parse(buf, start, src.length, 0);
+      const dv = new DataView(buf);
+      return [used, dv.getUint32(0, true), dv.getUint32(4, true)];
+    };
+    const small = 8 << 20;
+    const needRes = call(small, 512 << 20);
+    const tooLarge = call(small, 4 << 20);
+    b.setMaxBufferBytes(512 << 20);
+    return [needRes[0], needRes[2], needRes[1] > small, tooLarge[0], tooLarge[2], tooLarge[1]];
+  `);
+  expect(out).toEqual([0, 1, true, 0, 3, 4 << 20]);
 }, 60_000);
