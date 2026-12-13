@@ -133,13 +133,14 @@ function _tooLarge(what, max, needed) {
   return err;
 }
 
-// After a parse into `buf` returned 0: the buffer size to retry at, or 0 when
-// the source is invalid (no retry). Throws the "source too large" error when
-// the need is over `max`.
+// The need a failed parse into `buf` wrote to its header, or 0.
 function _measuredNeed(buf) {
   return buf.byteLength < 8 ? 0 : new DataView(buf).getUint32(0, true);
 }
 
+// After a parse into `buf` returned 0: the buffer size to retry at, or 0 when
+// the source is invalid (no retry). Throws the "source too large" error when
+// the need is over `max`.
 function _neededSize(buf, max, what) {
   if (buf.byteLength < 8) return 0;
   const dv = new DataView(buf);
@@ -155,7 +156,8 @@ function _neededSize(buf, max, what) {
 // out of room (a retry capped at `max` loses its margin) or hit the limit.
 // Invalid source returns, for the caller's "invalid source" error.
 // `measured` is the need the first attempt reported: a retry that fails with
-// FAIL_TOO_LARGE (its scratch block could not be reserved) reports that size.
+// FAIL_TOO_LARGE (it went over the limit, or its scratch block could not be
+// reserved) reports that size.
 function _checkRetryFailure(buf, max, what, measured) {
   if (buf.byteLength < 8) return;
   const dv = new DataView(buf);

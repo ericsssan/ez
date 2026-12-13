@@ -118,9 +118,10 @@ grow or retry: on a buffer that is too small they throw
 
 ## Running the tests
 
-`zig build test` runs the Zig tests. The JS unit tests load `zig-out/lib/ez.node`
-(build it first with `zig build`). Run them from `tests/unit` with `bun test`,
-or name files with a leading `./` (`bun test ./tests/unit/foo.test.js`): without
+`zig build test` runs the Zig tests. The JS unit tests load `zig-out/lib/ez.node`;
+`zig build napi` (Zig 0.17.1) is enough to build it. Run them from the repo root
+with a leading `./` on each file (`bun test ./tests/unit/foo.test.js`), or from
+`tests/unit` with `bun test`: without the `./`
 it, bun treats the argument as a filter, scans the whole repo, and every test
 fails with a JSON EOF error.
 
