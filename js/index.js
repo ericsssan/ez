@@ -104,6 +104,8 @@ const FAIL_NEED_BYTES = 1;
 const FAIL_INVALID = 2;
 const FAIL_TOO_LARGE = 3;
 
+// maxBufferBytes above 2^31 (Infinity included) means 2^31, the most the u32
+// buffer offsets allow; NaN and values under HEADER_SIZE are rejected.
 function _maxBufferBytes(options) {
   const v = options && options.maxBufferBytes;
   if (v === undefined || v === null) return DEFAULT_MAX_BUFFER_BYTES;
@@ -126,12 +128,18 @@ function _tooLarge(what, max, needed) {
     `ez: source too large: ${what} ${need}; the maxBufferBytes limit of ${max} bytes was reached ` +
     "(raise maxBufferBytes, up to 2^31, to parse it)");
   err.code = "EZ_SOURCE_TOO_LARGE";
+  // The measured need, or 0 when it is unknown (over the limit before it was measured).
+  err.neededBytes = needed > 0 ? needed : 0;
   return err;
 }
 
 // After a parse into `buf` returned 0: the buffer size to retry at, or 0 when
 // the source is invalid (no retry). Throws the "source too large" error when
 // the need is over `max`.
+function _measuredNeed(buf) {
+  return buf.byteLength < 8 ? 0 : new DataView(buf).getUint32(0, true);
+}
+
 function _neededSize(buf, max, what) {
   if (buf.byteLength < 8) return 0;
   const dv = new DataView(buf);
@@ -146,13 +154,15 @@ function _neededSize(buf, max, what) {
 // After the retry also returned 0: throw "source too large" when it still ran
 // out of room (a retry capped at `max` loses its margin) or hit the limit.
 // Invalid source returns, for the caller's "invalid source" error.
-function _checkRetryFailure(buf, max, what) {
+// `measured` is the need the first attempt reported: a retry that fails with
+// FAIL_TOO_LARGE (its scratch block could not be reserved) reports that size.
+function _checkRetryFailure(buf, max, what, measured) {
   if (buf.byteLength < 8) return;
   const dv = new DataView(buf);
   const needed = dv.getUint32(0, true);
   const code = dv.getUint32(4, true);
   if (code === FAIL_NEED_BYTES) throw _tooLarge(what, max, needed);
-  if (code === FAIL_TOO_LARGE) throw _tooLarge(what, max, 0);
+  if (code === FAIL_TOO_LARGE) throw _tooLarge(what, max, measured);
 }
 
 // The shared buffer, at least `totalBytes` (at most `max` unless it is
@@ -224,12 +234,13 @@ function _parseSourceGrowing(source, run, max) {
   let bytesUsed = run(enc.buf, enc.sourceStart, enc.sourceLen);
   if (bytesUsed === 0) {
     let size;
+    const measured = _measuredNeed(enc.buf);
     try { size = _neededSize(enc.buf, max, "the source"); } catch (e) { _releaseIfLarge(enc.buf); throw e; }
     if (size > 0) {
       enc = _encodeSource(source, max, size);
       bytesUsed = run(enc.buf, enc.sourceStart, enc.sourceLen);
       if (bytesUsed === 0) {
-        try { _checkRetryFailure(enc.buf, max, "the source"); } catch (e) { _releaseIfLarge(enc.buf); throw e; }
+        try { _checkRetryFailure(enc.buf, max, "the source", measured); } catch (e) { _releaseIfLarge(enc.buf); throw e; }
       }
     }
   }
@@ -253,12 +264,13 @@ function _parseFileGrowing(filePath, run, max) {
   let bytesUsed = run(buf);
   if (bytesUsed === 0) {
     let size;
+    const measured = _measuredNeed(buf);
     try { size = _neededSize(buf, max, filePath); } catch (e) { _releaseIfLarge(buf); throw e; }
     if (size > 0) {
       buf = ensureBufferBytes(size, max);
       bytesUsed = run(buf);
       if (bytesUsed === 0) {
-        try { _checkRetryFailure(buf, max, filePath); } catch (e) { _releaseIfLarge(buf); throw e; }
+        try { _checkRetryFailure(buf, max, filePath, measured); } catch (e) { _releaseIfLarge(buf); throw e; }
       }
     }
   }
@@ -629,6 +641,9 @@ function resetBuffer() {
 
 function lintSourceNative(source, options = {}) {
   const b = loadBinding();
+  // No _setNativeMax: napi.lint never measures a buffer need. If it ever does,
+  // set the limit here first, or it inherits whatever the last parse on this
+  // thread set.
   const lang = options.lang
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
@@ -944,6 +959,9 @@ function discoverFiles(roots) {
  */
 function parseSourceLean(source, options = {}) {
   const b = loadBinding();
+  // No _setNativeMax: parseLean never measures a buffer need. If it ever does,
+  // set the limit here first, or it inherits whatever the last parse on this
+  // thread set.
   const lang = options.lang ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
   const { buf, sourceStart, sourceLen } = _encodeSource(source);

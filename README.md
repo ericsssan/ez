@@ -103,8 +103,10 @@ size. Until the failed buffer is collected, one call can hold up to about 3x
 `maxBufferBytes` (the failed buffer, the native scratch block it measures in,
 and the retry buffer). Every
 buffer is capped by the `maxBufferBytes` option of `parse`, `parseSource`,
-`parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB);
-a source that needs more fails with `code: "EZ_SOURCE_TOO_LARGE"`. Lower it
+`parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB;
+larger values, `Infinity` included, mean 2 GiB); a source that needs more fails
+with `code: "EZ_SOURCE_TOO_LARGE"` and `neededBytes` (the measured need, or 0
+when the source was over the limit before it could be measured). Lower it
 when parsing untrusted input. Reserving the scratch block can fail under strict
 overcommit (`vm.overcommit_memory=2`) or an `RLIMIT_AS` limit; that is also
 reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer is dropped after any parse that
@@ -113,6 +115,14 @@ the process. `parseSourceIntoBuffer` and `parseAndLintSourceIntoBuffer` never
 grow or retry: on a buffer that is too small they throw
 `code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`, measured up to their own
 `maxBufferBytes` option.
+
+## Running the tests
+
+`zig build test` runs the Zig tests. The JS unit tests load `zig-out/lib/ez.node`
+(build it first with `zig build`). Run them from `tests/unit` with `bun test`,
+or name files with a leading `./` (`bun test ./tests/unit/foo.test.js`): without
+it, bun treats the argument as a filter, scans the whole repo, and every test
+fails with a JSON EOF error.
 
 ## Requirements
 
