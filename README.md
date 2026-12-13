@@ -129,9 +129,11 @@ that needs more fails with `code: "EZ_SOURCE_TOO_LARGE"` and `neededBytes` (the
 measured need, or 0 when the source was over the limit before it could be
 measured). Lower it when parsing untrusted input. Reserving the scratch block
 can fail under strict overcommit (`vm.overcommit_memory=2`) or an `RLIMIT_AS`
-limit; that is also reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer is
-dropped after any parse that grew it past 64 MB, so one large file does not keep
-that memory for the life of the process. `parseSourceIntoBuffer` and
+limit; that is also reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer and a
+second scratch buffer (used by `lintSourceNative` and `parseSourceLean`) are
+each dropped after a call that grew them past 64 MB, so one large file does not
+keep that memory for the life of the process and at most two 64 MB buffers stay
+resident. `parseSourceIntoBuffer` and
 `parseAndLintSourceIntoBuffer` never grow or retry: on a buffer that is too
 small they throw `code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`, measured up
 to their own `maxBufferBytes` option.
