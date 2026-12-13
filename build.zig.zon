@@ -1,6 +1,6 @@
 .{
     .name = .ez,
-    .version = "0.0.1",
+    .version = "0.1.0",
     .dependencies = .{
         .es_parser = .{
             .url = "git+https://github.com/ericsssan/es-parser.git#3e54c4ff8297234f476923461dee752112f12a45",

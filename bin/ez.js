@@ -4,14 +4,13 @@
  * ez — fast JavaScript/TypeScript toolchain
  *
  * Commands:
- *   ez check .               Lint + format check + type-check
- *   ez check --fix .         Fix everything
+ *   ez check .               Same as lint for now (format and type checks not implemented yet)
+ *   ez check --fix .         Lint + autofix
  *   ez lint .                Lint only
  *   ez lint --fix src/       Lint + autofix
- *   ez fmt .                 Format files
- *   ez fmt --check .         Check formatting (CI)
- *   ez init                  Create ez config
- *   ez migrate               Migrate from eslint/prettier config
+ *   ez fmt .                 Not implemented yet
+ *   ez init                  Not implemented yet
+ *   ez migrate               Not implemented yet
  */
 
 const { lint, fix } = require("../js/api");
@@ -58,15 +57,15 @@ function printMainHelp() {
 Usage: ez <command> [options] <paths...>
 
 Commands:
-  check             Lint + format check + type-check (the CI command)
+  check             Same as lint for now
   lint              Lint files
-  fmt               Format files
+  fmt               Not implemented yet
   lsp               Start LSP server (stdio JSON-RPC, for editors)
-  init              Create ez config
-  migrate           Migrate from eslint/prettier config
+  init              Not implemented yet
+  migrate           Not implemented yet
 
 Options:
-  --fix             Apply autofixes (lint --fix, check --fix, fmt)
+  --fix             Apply autofixes (lint --fix, check --fix)
   --config, -c      Path to config file
   --json            Output JSON
   --help, -h        Show help
@@ -77,8 +76,6 @@ Examples:
   ez check --fix src/
   ez lint .
   ez lint --fix src/
-  ez fmt .
-  ez fmt --check src/
   ez lsp
 `);
 }
@@ -154,7 +151,7 @@ function runCheck(cmdArgs) {
   if (opts.help) {
     console.log(`Usage: ez check [options] <paths...>
 
-Runs lint + format check + type-check in one pass.
+Runs lint. Format and type checks are not implemented yet.
 
 Options:
   --fix             Fix lint errors and format files
@@ -198,10 +195,9 @@ function runFmt(cmdArgs) {
   if (opts.help) {
     console.log(`Usage: ez fmt [options] <paths...>
 
-Format files. Writes in place by default.
+Not implemented yet.
 
 Options:
-  --check           Check formatting without writing (exit 1 if unformatted)
   --config, -c      Path to config file
   --json            Output JSON
 `);
