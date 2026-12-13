@@ -3,8 +3,6 @@
 A JavaScript/TypeScript parser and linter written in Zig, with a Node.js runner
 that runs ESLint plugin rules on ez's AST.
 
-Ez has not been released yet; 0.1.0 will be its first release.
-
 ## What it does today
 
 - Parses JavaScript, TypeScript, JSX and TSX (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`)
@@ -31,13 +29,16 @@ Ez has not been released yet; 0.1.0 will be its first release.
 - Legacy `.eslintrc.*` configs are not loaded by `bin/ez.js`; use a flat config.
   (The native CLI reads `ez.config.json`, or `.eslintrc.json` with `--eslint-compat`.)
 - The native CLI's `--format=json` has no effect with `--lint`; output stays text.
-- No prebuilt binaries and no npm package; build from source.
+- No prebuilt binaries, and the npm packaging is not ready: `js/package.json` is
+  private, its `bin` entries point outside the package, its `files` list is
+  incomplete, and it does not include `ez.node`. Build from source.
+- Unknown `--rule` names are not rejected.
 - CI builds and tests on Linux and macOS only. Windows is not tested.
 
 ## Build
 
 Requires Zig 0.17 (0.17.0 and 0.17.1 are tested; Zig 0.18 development builds
-fail in dependency build scripts) and, for the JS runner, Node.js 18 or later.
+fail in dependency build scripts) and, for the JS runner, Node.js 20.19 or later. CI tests the JS side with bun.
 
 ```sh
 zig build            # zig-out/bin/ez and zig-out/lib/ez.node
@@ -70,12 +71,16 @@ node bin/ez.js lint --config eslint.config.mjs --json src/
 node bin/ez.js lsp
 ```
 
-Exit code is 1 when errors are reported and 2 when the run fails.
+`bin/ez.js` exits 1 when errors are reported and 2 when the run fails. The native
+CLI exits 1 on any failure (an unknown option, an unreadable file, a missing
+`--rule` argument).
 
 ## Security notes
 
 - Loading an ESLint config or plugin runs its JavaScript with your user's
   permissions. Only lint projects whose config and `node_modules` you trust.
+- To analyze plugin rules, `js/rule-metadata.js` spawns `process.execPath`, or
+  `bun` from `PATH`.
 - `--fix` rewrites files in place.
 - When parsing untrusted input through the JS API, lower `maxBufferBytes`
   (see below) to bound memory use.
@@ -94,9 +99,8 @@ repeated). The first parse of a file gets 48x; when that is not enough, the
 native side measures what the parse needs and the parse is retried once at that
 size. Until the failed buffer is collected, one call can hold up to about 3x
 `maxBufferBytes` (the failed buffer, the native scratch block it measures in,
-and the retry buffer). Every
-buffer is capped by the `maxBufferBytes` option of `parse`, `parseSource`,
-`parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB;
+and the retry buffer). Every buffer is capped by the `maxBufferBytes` option of
+`parse`, `parseSource`, `parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB;
 larger values, `Infinity` included, mean 2 GiB); a source that needs more fails
 with `code: "EZ_SOURCE_TOO_LARGE"` and `neededBytes` (the measured need, or 0
 when the source was over the limit before it could be measured). Lower it
