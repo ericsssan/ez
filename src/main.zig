@@ -347,6 +347,10 @@ fn lintSingleFile(
         allocator,
         Io.Limit.limited(10 * 1024 * 1024),
     ) catch |err| {
+        if (json_format) {
+            try json_diag.writeFileError(stdout, file_path, "could not read file");
+            try stdout.flush();
+        }
         std.debug.print("Error reading file '{s}': {}\n", .{ file_path, err });
         std.process.exit(1);
     };

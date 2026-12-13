@@ -167,6 +167,15 @@ else
   fail "--lint --format=json with no diagnostics should print []"
 fi
 
+if "$BIN" --lint --format=json "$FIXTURES/missing.js" 2>/dev/null | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  process.exit(d.length === 1 && d[0].rule === null && d[0].line === null && d[0].message === "could not read file" ? 0 : 1);
+'; then
+  pass "--lint --format=json on an unreadable file prints the error as JSON"
+else
+  fail "--lint --format=json on an unreadable file should print the error as JSON"
+fi
+
 # ── Unknown option ──────────────────────────────────────────
 
 echo ""
