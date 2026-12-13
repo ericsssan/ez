@@ -5,11 +5,11 @@ that runs ESLint plugin rules on ez's AST.
 
 ## What it does today
 
-- Parses JavaScript, TypeScript, JSX and TSX (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`)
-  and builds a scope tree with symbol and reference tracking.
-- `zig-out/bin/ez` is a standalone native CLI: it prints tokens (`--dump-tokens`)
-  or the AST (the default), and with `--lint` runs ez's built-in rules,
-  walking directories and linting files in parallel.
+- Parses JavaScript, TypeScript, JSX and TSX
+  (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`) and builds a scope tree with symbol and reference tracking.
+- `zig-out/bin/ez` is a standalone native CLI: it prints tokens
+  (`--dump-tokens`) or the AST (the default), and with `--lint` runs ez's
+  built-in rules, walking directories and linting files in parallel.
 - `ez.node` (a Node-API module) and `bin/ez.js` lint through ESLint flat
   configs (`eslint.config.js`, `.mjs`, `.cjs`), run rules from ESLint plugins
   loaded from `node_modules`, and apply autofixes with `--fix`.
@@ -21,14 +21,18 @@ that runs ESLint plugin rules on ez's AST.
 ## What it does not do
 
 - `ez fmt`, `ez init` and `ez migrate` print "coming soon" and exit 1.
-- `ez check` runs the same lint as `ez lint`; it does not check formatting or types yet.
+- `ez check` runs the same lint as `ez lint`; it does not check formatting or
+  types yet.
 - The parser accepts some invalid TypeScript that `tsc` rejects, and a few
   Babel and TypeScript cases are still failing or skipped (see
   `tests/conformance/expected-parser.txt`).
-- Custom parsers set in an ESLint config are not used; ez parses every file itself.
+- Custom parsers set in an ESLint config are not used; ez parses every file
+  itself.
 - Legacy `.eslintrc.*` configs are not loaded by `bin/ez.js`; use a flat config.
-  (The native CLI reads `ez.config.json`, or `.eslintrc.json` with `--eslint-compat`.)
-- The native CLI's `--format=json` has no effect with `--lint`; output stays text.
+  (The native CLI reads `ez.config.json`, or `.eslintrc.json` with
+  `--eslint-compat`.)
+- The native CLI's `--format=json` has no effect with `--lint`; output stays
+  text.
 - No prebuilt binaries, and the npm packaging is not ready: `js/package.json` is
   private, its `bin` entries point outside the package, its `files` list is
   incomplete, and it does not include `ez.node`. Build from source.
@@ -38,7 +42,8 @@ that runs ESLint plugin rules on ez's AST.
 ## Build
 
 Requires Zig 0.17 (0.17.0 and 0.17.1 are tested; Zig 0.18 development builds
-fail in dependency build scripts) and, for the JS runner, Node.js 20.19 or later. CI tests the JS side with bun.
+fail in dependency build scripts) and, for the JS runner, Node.js
+`^20.19.0 || ^22.13.0 || >=24`. Node.js is not tested in CI; CI tests the JS side with bun.
 
 ```sh
 zig build            # zig-out/bin/ez and zig-out/lib/ez.node
@@ -54,7 +59,7 @@ more than 4 GB of memory.
 Native CLI:
 
 ```sh
-zig-out/bin/ez --lint src/                  # built-in rules, ez.config.json if present
+zig-out/bin/ez --lint src/                  # built-in rules + ez.config.json
 zig-out/bin/ez --lint --rule eqeqeq file.js # one rule
 zig-out/bin/ez --dump-ast file.ts
 ```
@@ -71,9 +76,11 @@ node bin/ez.js lint --config eslint.config.mjs --json src/
 node bin/ez.js lsp
 ```
 
-`bin/ez.js` exits 1 when errors are reported and 2 when the run fails. The native
-CLI exits 1 on any failure (an unknown option, an unreadable file, a missing
-`--rule` argument).
+`bin/ez.js` exits 1 when errors are reported or on a usage error (an unknown
+option, no paths, or a command that is not implemented yet), and 2 when the run
+fails. The native CLI exits 1 whenever `--lint` reports any diagnostic and on
+any failure (an unknown option, an unreadable file, a missing `--rule`
+argument).
 
 ## Security notes
 
@@ -93,32 +100,33 @@ data through typed array views on the same memory. See [DESIGN.md](DESIGN.md).
 
 ### Memory use of the JS API
 
-The AST buffer takes a multiple of the source size: 25-35x for typical code,
-up to ~250x for the densest code (short statements such as `x;` or `a+b;`
+The AST buffer takes a multiple of the source size: 25-35x for typical code, up
+to ~250x for the densest code (short statements such as `x;` or `a+b;`
 repeated). The first parse of a file gets 48x; when that is not enough, the
 native side measures what the parse needs and the parse is retried once at that
 size. Until the failed buffer is collected, one call can hold up to about 3x
 `maxBufferBytes` (the failed buffer, the native scratch block it measures in,
 and the retry buffer). Every buffer is capped by the `maxBufferBytes` option of
-`parse`, `parseSource`, `parseAndLintSource` and `parseAndLintNative` (default 512 MB, at most 2 GiB;
-larger values, `Infinity` included, mean 2 GiB); a source that needs more fails
-with `code: "EZ_SOURCE_TOO_LARGE"` and `neededBytes` (the measured need, or 0
-when the source was over the limit before it could be measured). Lower it
-when parsing untrusted input. Reserving the scratch block can fail under strict
-overcommit (`vm.overcommit_memory=2`) or an `RLIMIT_AS` limit; that is also
-reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer is dropped after any parse that
-grew it past 64 MB, so one large file does not keep that memory for the life of
-the process. `parseSourceIntoBuffer` and `parseAndLintSourceIntoBuffer` never
-grow or retry: on a buffer that is too small they throw
-`code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`, measured up to their own
-`maxBufferBytes` option.
+`parse`, `parseSource`, `parseAndLintSource` and `parseAndLintNative` (default
+512 MB, at most 2 GiB; larger values, `Infinity` included, mean 2 GiB); a source
+that needs more fails with `code: "EZ_SOURCE_TOO_LARGE"` and `neededBytes` (the
+measured need, or 0 when the source was over the limit before it could be
+measured). Lower it when parsing untrusted input. Reserving the scratch block
+can fail under strict overcommit (`vm.overcommit_memory=2`) or an `RLIMIT_AS`
+limit; that is also reported as `EZ_SOURCE_TOO_LARGE`. The shared buffer is
+dropped after any parse that grew it past 64 MB, so one large file does not keep
+that memory for the life of the process. `parseSourceIntoBuffer` and
+`parseAndLintSourceIntoBuffer` never grow or retry: on a buffer that is too
+small they throw `code: "EZ_BUFFER_TOO_SMALL"` with `neededBytes`, measured up
+to their own `maxBufferBytes` option.
 
 ## Running the tests
 
-`zig build test` runs the Zig tests. The JS unit tests load `zig-out/lib/ez.node`;
-`zig build napi` is enough to build it. Run them from the repo root
-with a leading `./` on each file (`bun test ./tests/unit/foo.test.js`), or from
-`tests/unit` with `bun test`. Without the `./`, bun treats the argument as a filter, scans the whole repo, and every test
+`zig build test` runs the Zig tests. The JS unit tests load
+`zig-out/lib/ez.node`; `zig build napi` is enough to build it. Run them from the
+repo root with a leading `./` on each file (`bun test
+./tests/unit/foo.test.js`), or from `tests/unit` with `bun test`. Without the
+`./`, bun treats the argument as a filter, scans the whole repo, and every test
 fails with a JSON EOF error.
 
 ## License

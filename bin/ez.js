@@ -65,7 +65,7 @@ Commands:
   migrate           Not implemented yet
 
 Options:
-  --fix             Apply autofixes (lint --fix, check --fix, fmt)
+  --fix             Apply autofixes (lint --fix, check --fix)
   --config, -c      Path to config file
   --json            Output JSON
   --help, -h        Show help
@@ -76,8 +76,6 @@ Examples:
   ez check --fix src/
   ez lint .
   ez lint --fix src/
-  ez fmt .
-  ez fmt --check src/
   ez lsp
 `);
 }
@@ -200,7 +198,6 @@ function runFmt(cmdArgs) {
 Not implemented yet.
 
 Options:
-  --check           Check formatting without writing (exit 1 if unformatted)
   --config, -c      Path to config file
   --json            Output JSON
 `);

@@ -2,7 +2,7 @@
   "name": "@ericsssan/ez",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=20.19" },
+  "engines": { "node": "^20.19.0 || ^22.13.0 || >=24" },
   "description": "Fast JavaScript/TypeScript linter — native Zig rules + ESLint compat",
   "main": "api.js",
   "bin": {
