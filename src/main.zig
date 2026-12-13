@@ -139,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
 
         // For a single explicit file, use the fast path.
         if (paths.len == 1 and hasJsExtension(paths[0])) {
-            try lintSingleFile(allocator, io, paths[0], resolved_config, stdout);
+            try lintSingleFile(allocator, io, paths[0], resolved_config, json_format, stdout);
             return;
         }
 
@@ -171,6 +171,11 @@ pub fn main(init: std.process.Init) !void {
         const files = discovery.getFiles();
 
         if (files.len == 0) {
+            if (json_format) {
+                try stdout.writeAll("[]\n");
+                try stdout.flush();
+                return;
+            }
             try stdout.print("ez: no source files found\n", .{});
             try stdout.flush();
             return;
@@ -181,6 +186,7 @@ pub fn main(init: std.process.Init) !void {
         defer runner.deinit();
         runner.config = resolved_config;
         runner.profile_phases = profile_phases;
+        runner.json_output = json_format;
         // Strategy override for benchmarking: EZ_STRATEGY=pool|pool2 (default = static).
         const parallel_pool_mod = @import("cli/parallel_pool.zig");
         const strat_c = std.c.getenv("EZ_STRATEGY");
@@ -197,11 +203,16 @@ pub fn main(init: std.process.Init) !void {
 
         // Output results.
         const results = runner.results.items;
-        try DiagnosticFormatter.formatResults(results, stdout);
-
         const total_errors = runner.totalErrors();
         const total_warnings = runner.totalWarnings();
-        try DiagnosticFormatter.formatSummary(
+        if (json_format) {
+            const outputs = try allocator.alloc(json_diag.Output, results.len);
+            defer allocator.free(outputs);
+            for (results, outputs) |res, *o| o.* = .{ .file_path = res.file_path, .text = res.output, .is_json = res.output_is_json };
+            try json_diag.writeArray(outputs, stdout);
+        } else try DiagnosticFormatter.formatResults(results, stdout);
+
+        if (!json_format) try DiagnosticFormatter.formatSummary(
             total_errors,
             total_warnings,
             @intCast(files.len),
@@ -327,6 +338,7 @@ fn lintSingleFile(
     io: Io,
     file_path: []const u8,
     config: ?*const Config,
+    json_format: bool,
     stdout: anytype,
 ) !void {
     const source = Io.Dir.cwd().readFileAlloc(
@@ -335,6 +347,10 @@ fn lintSingleFile(
         allocator,
         Io.Limit.limited(10 * 1024 * 1024),
     ) catch |err| {
+        if (json_format) {
+            try json_diag.writeFileError(stdout, file_path, "could not read file");
+            try stdout.flush();
+        }
         std.debug.print("Error reading file '{s}': {}\n", .{ file_path, err });
         std.process.exit(1);
     };
@@ -353,10 +369,15 @@ fn lintSingleFile(
     const line_starts = try parser.span.computeLineStarts(allocator, source);
     defer allocator.free(line_starts);
 
-    if (tree.errors.len > 0) {
-        for (tree.errors) |err| {
-            try writeParseError(&err, line_starts, source, file_path, stdout);
-        }
+    if (json_format) try stdout.writeAll("[");
+    var json_count: usize = 0;
+    for (tree.errors) |err| {
+        if (json_format) {
+            const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+            try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
+            json_count += 1;
+            try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), null, err.message);
+        } else try writeParseError(&err, line_starts, source, file_path, stdout);
     }
 
     var sem_result = try semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{
@@ -382,8 +403,15 @@ fn lintSingleFile(
     defer allocator.free(lint_diagnostics);
 
     for (lint_diagnostics) |*diag| {
-        try diag.format(line_starts, source, file_path, &linter.rule_names, stdout);
+        if (json_format) {
+            const loc = parser.span.Location.fromLineStarts(line_starts, source, diag.span.start);
+            const name = if (diag.rule_index < linter.rule_names.len) linter.rule_names[diag.rule_index] else "unknown";
+            try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
+            json_count += 1;
+            try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), name, null);
+        } else try diag.format(line_starts, source, file_path, &linter.rule_names, stdout);
     }
+    if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
 
     if (lint_diagnostics.len > 0) {
@@ -393,6 +421,7 @@ fn lintSingleFile(
 
 // ── Helpers ──────────────────────────────────────────────────────
 
+const json_diag = @import("cli/json_diag.zig");
 const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
 /// Detect if a file should be parsed in module mode based on extension.

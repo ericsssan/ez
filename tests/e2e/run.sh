@@ -135,6 +135,47 @@ else
   pass "--lint on .ts file (warnings ok)"
 fi
 
+# ── Lint mode: JSON output ──────────────────────────────────
+
+echo ""
+echo "JSON output:"
+# Each check parses the output and asserts on its shape: an array of
+# diagnostics carrying file, line, column, severity and rule.
+json_check() {
+  node -e '
+    const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const want = process.argv[1];
+    if (!Array.isArray(data)) process.exit(1);
+    if (want === "empty") process.exit(data.length === 0 ? 0 : 1);
+    const hit = data.find(d => d.rule === want);
+    process.exit(hit && hit.line > 0 && hit.column > 0 && hit.file ? 0 : 1);
+  ' "$1"
+}
+if "$BIN" --lint --format=json "$FIXTURES/has_errors.js" 2>/dev/null | json_check no-debugger; then
+  pass "--lint --format=json on a file prints a JSON array"
+else
+  fail "--lint --format=json on a file should print a JSON array"
+fi
+if "$BIN" --lint --format=json "$FIXTURES/project" 2>/dev/null | json_check no-debugger; then
+  pass "--lint --format=json on a directory prints a JSON array"
+else
+  fail "--lint --format=json on a directory should print a JSON array"
+fi
+if "$BIN" --lint --format=json --rule no-debugger "$FIXTURES/clean.js" 2>/dev/null | json_check empty; then
+  pass "--lint --format=json with no diagnostics prints []"
+else
+  fail "--lint --format=json with no diagnostics should print []"
+fi
+
+if "$BIN" --lint --format=json "$FIXTURES/missing.js" 2>/dev/null | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  process.exit(d.length === 1 && d[0].rule === null && d[0].line === null && d[0].message === "could not read file" ? 0 : 1);
+'; then
+  pass "--lint --format=json on an unreadable file prints the error as JSON"
+else
+  fail "--lint --format=json on an unreadable file should print the error as JSON"
+fi
+
 # ── Unknown option ──────────────────────────────────────────
 
 echo ""
