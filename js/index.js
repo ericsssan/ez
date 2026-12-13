@@ -641,7 +641,25 @@ function resetBuffer() {
   resetView();
 }
 
-let _lintInBuffer = null;
+// Input buffer for native calls that use their whole input buffer as scratch
+// and leave no AstView behind (napi.lint, napi.parseLean). They must not use
+// `sharedBuffer`: an AstView from parseSource may still be reading it, e.g.
+// lintSource parses, lints natively, then runs JS rules on that AST (#36).
+// This buffer is kept between calls like `sharedBuffer`, so up to two buffers
+// of SHARED_BUFFER_KEEP_BYTES (64 MB) each can stay resident.
+let _scratchBuffer = null;
+
+// Encode `source` into `_scratchBuffer` and run `run(buf, sourceStart,
+// sourceLen)`. Drops the buffer afterwards if it grew large, even on a throw.
+function _withScratchBuffer(source, run) {
+  const outer = sharedBuffer;
+  sharedBuffer = _scratchBuffer;
+  let enc;
+  try { enc = _encodeSource(source); }
+  finally { _scratchBuffer = sharedBuffer; sharedBuffer = outer; }
+  try { return run(enc.buf, enc.sourceStart, enc.sourceLen); }
+  finally { if (enc.buf.byteLength > SHARED_BUFFER_KEEP_BYTES) _scratchBuffer = null; }
+}
 
 function lintSourceNative(source, options = {}) {
   const b = loadBinding();
@@ -660,18 +678,6 @@ function lintSourceNative(source, options = {}) {
     (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
   const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0);
 
-  // napi.lint uses the whole input buffer as parse scratch, so it must not
-  // share `sharedBuffer`: an AstView from parseSource may still be reading it
-  // (lintSource parses, then lints natively, then runs JS rules on that AST).
-  // Encode into a separate reusable buffer by swapping it in for the call.
-  const outer = sharedBuffer;
-  sharedBuffer = _lintInBuffer;
-  let enc;
-  try { enc = _encodeSource(source); }
-  finally { _lintInBuffer = sharedBuffer; sharedBuffer = outer; }
-  const { buf, sourceStart, sourceLen } = enc;
-  _ensureLintOutBuf(sourceLen);
-
   let configBuf;
   if (options.config instanceof Uint8Array) {
     configBuf = options.config;
@@ -682,12 +688,13 @@ function lintSourceNative(source, options = {}) {
   // Pass the absolute file path when available so cross-module type resolution
   // (ModuleCache) activates in the native linter.
   const filePath = options.filename ?? "";
-  const bytesWritten = (filePath && b.lintWithPath)
-    ? b.lintWithPath(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, filePath)
-    : b.lint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
-  if (buf.byteLength > SHARED_BUFFER_KEEP_BYTES) _lintInBuffer = null;
-  const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
-  return _parseDiags(bytesWritten, srcBytes);
+  return _withScratchBuffer(source, (buf, sourceStart, sourceLen) => {
+    _ensureLintOutBuf(sourceLen);
+    const bytesWritten = (filePath && b.lintWithPath)
+      ? b.lintWithPath(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, filePath)
+      : b.lint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
+    return _parseDiags(bytesWritten, new Uint8Array(buf, sourceStart, sourceLen));
+  });
 }
 
 function parseAndLintSource(source, options = {}) {
@@ -978,8 +985,8 @@ function parseSourceLean(source, options = {}) {
   // thread set.
   const lang = options.lang ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
-  const { buf, sourceStart, sourceLen } = _encodeSource(source);
-  return b.parseLean(buf, sourceStart, sourceLen, lang);
+  return _withScratchBuffer(source, (buf, sourceStart, sourceLen) =>
+    b.parseLean(buf, sourceStart, sourceLen, lang));
 }
 
 module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };

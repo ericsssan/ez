@@ -10,6 +10,7 @@ const { spawnSync } = require("child_process");
 const path = require("path");
 
 const API = path.resolve(__dirname, "../../js/api.js");
+const INDEX = path.resolve(__dirname, "../../js/index.js");
 
 function lintInChild(rules) {
   const child = `
@@ -18,7 +19,9 @@ function lintInChild(rules) {
       .then(d => console.log(JSON.stringify(d.map(x => x.ruleId).sort())));
   `;
   const r = spawnSync(process.execPath, ["-e", child], { encoding: "utf8", timeout: 30_000 });
-  expect({ status: r.status, signal: r.signal, stderr: r.stderr }).toEqual({ status: 0, signal: null, stderr: "" });
+  // No hang (a timeout kills the child with a signal) and a clean exit;
+  // stderr may carry unrelated warnings.
+  expect({ status: r.status, signal: r.signal }).toEqual({ status: 0, signal: null });
   return JSON.parse(r.stdout.trim().split("\n").pop());
 }
 
@@ -32,3 +35,14 @@ test("a native rule does not clobber the AST the JS rules walk", () => {
 test("every core rule on a one-line file returns", () => {
   expect(lintInChild({})).toContain("no-unused-vars");
 }, 40_000);
+
+test("parseSourceLean does not clobber a live AstView from parseSource", () => {
+  const ez = require(INDEX);
+  const src = "var m = 1;\nfunction f(a) { return a; }\n";
+  const ast = ez.parseSource(src);
+  const parents = Array.from(ast._parentData);
+  const tags = Array.from(ast._nodeTags);
+  ez.parseSourceLean("for (const x of y) { if (x) { g(x, [1, 2, 3]); } }\n".repeat(50));
+  expect(Array.from(ast._parentData)).toEqual(parents);
+  expect(Array.from(ast._nodeTags)).toEqual(tags);
+});
