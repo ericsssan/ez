@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The native CLI honors `--format=json` with `--lint`: it prints one JSON
+  array of diagnostics (`file`, `line`, `column`, `severity`, `rule`,
+  `message`) for a single file or a directory, with no summary line (#48).
 - Comment and README touch-ups from the #44 review: the README says how to build
   and run the JS unit tests from the repo root (#45).
 - `EZ_SOURCE_TOO_LARGE` errors carry `neededBytes`, and a capped retry whose
