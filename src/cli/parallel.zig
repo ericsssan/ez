@@ -53,6 +53,9 @@ pub const FileResult = struct {
     warning_count: u32,
     /// True if the file could not be read or parsed.
     had_error: bool,
+    /// True when `output` holds JSON diagnostic lines (json_diag.zig) rather
+    /// than plain text, so the JSON writer never has to guess from content.
+    output_is_json: bool = false,
 };
 
 /// Per-phase timing counters (nanoseconds, summed across all files/threads).
@@ -1278,6 +1281,7 @@ pub const ParallelRunner = struct {
             .error_count = error_count,
             .warning_count = warning_count,
             .had_error = false,
+            .output_is_json = self.json_output,
         });
     }
 

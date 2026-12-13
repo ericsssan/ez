@@ -327,6 +327,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
         .error_count = formatted.error_count,
         .warning_count = formatted.warning_count,
         .had_error = formatted.error_count > 0,
+        .output_is_json = ctx.runner.json_output,
     });
 }
 

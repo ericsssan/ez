@@ -6,19 +6,35 @@
 
 const std = @import("std");
 
-/// Write `s` as a JSON string literal, quotes included.
+/// Write `s` as a JSON string literal, quotes included. Bytes that are not
+/// valid UTF-8 (possible in file paths) become U+FFFD so the output stays
+/// valid JSON.
 pub fn writeString(writer: anytype, s: []const u8) !void {
     try writer.writeAll("\"");
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+                try writer.writeAll("\\ufffd");
+                i += 1;
+            } else {
+                try writer.writeAll(s[i .. i + n]);
+                i += n;
+            }
+            continue;
+        }
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            0...8, 11, 12, 14...0x1f => try writer.print("\\u{x:0>4}", .{c}),
+            0...8, 11, 12, 14...0x1f, 0x7f => try writer.print("\\u{x:0>4}", .{c}),
             else => try writer.writeByte(c),
         }
+        i += 1;
     }
     try writer.writeAll("\"");
 }
@@ -62,23 +78,33 @@ pub fn appendDiagnostic(
     try aw.writer.writeByte('\n');
 }
 
-/// Join per-file outputs (one object per line) into a JSON array. Lines
-/// that are not objects are the runners' plain-text file errors ("x: error:
-/// could not read file"); they become objects with only a message.
-pub fn writeArray(outputs: []const []const u8, writer: anytype) !void {
+/// One per-file output for `writeArray`.
+pub const Output = struct {
+    file_path: []const u8,
+    text: []const u8,
+    /// True when `text` is lines from `appendDiagnostic`; otherwise it is a
+    /// runner's plain-text file error ("x: error: could not read file"),
+    /// which is escaped into an object with only file and message.
+    is_json: bool,
+};
+
+/// Join per-file outputs into one JSON array.
+pub fn writeArray(outputs: []const Output, writer: anytype) !void {
     try writer.writeAll("[");
     var first = true;
     for (outputs) |out| {
-        var it = std.mem.splitScalar(u8, out, '\n');
+        var it = std.mem.splitScalar(u8, out.text, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
             if (!first) try writer.writeAll(",");
             first = false;
             try writer.writeAll("\n  ");
-            if (line[0] == '{') {
+            if (out.is_json) {
                 try writer.writeAll(line);
             } else {
-                try writer.writeAll("{\"file\":null,\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":");
+                try writer.writeAll("{\"file\":");
+                try writeString(writer, out.file_path);
+                try writer.writeAll(",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":");
                 try writeString(writer, line);
                 try writer.writeAll("}");
             }
@@ -87,12 +113,16 @@ pub fn writeArray(outputs: []const []const u8, writer: anytype) !void {
     try writer.writeAll(if (first) "]\n" else "\n]\n");
 }
 
-test "writeArray joins objects and wraps text errors" {
+test "writeArray joins objects and escapes text errors, even ones starting with {" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeArray(&.{ "{\"a\":1}\n", "", "x.js: error: bad \"q\"\n" }, &w);
+    try writeArray(&.{
+        .{ .file_path = "a.js", .text = "{\"a\":1}\n", .is_json = true },
+        .{ .file_path = "b.js", .text = "", .is_json = true },
+        .{ .file_path = "{x.js", .text = "{x.js: error: bad \"q\"\n", .is_json = false },
+    }, &w);
     try std.testing.expectEqualStrings(
-        "[\n  {\"a\":1},\n  {\"file\":null,\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"x.js: error: bad \\\"q\\\"\"}\n]\n",
+        "[\n  {\"a\":1},\n  {\"file\":\"{x.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"{x.js: error: bad \\\"q\\\"\"}\n]\n",
         w.buffered(),
     );
     w = .fixed(&buf);
@@ -108,4 +138,11 @@ test "writeDiagnostic escapes strings" {
         "{\"file\":\"a\\\\b.js\",\"line\":2,\"column\":3,\"severity\":\"error\",\"rule\":\"no-var\",\"message\":null}",
         w.buffered(),
     );
+}
+
+test "writeString replaces invalid UTF-8 and keeps valid multibyte text" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeString(&w, "a\xffb\xc3\xa9\x01");
+    try std.testing.expectEqualStrings("\"a\\ufffdb\xc3\xa9\\u0001\"", w.buffered());
 }
