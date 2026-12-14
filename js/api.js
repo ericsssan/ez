@@ -33,6 +33,10 @@ const SKIP_PLUGINS = new Set([]);
 
 /**
  * Resolve a flat config file from cwd. Returns { config, path } or null.
+ *
+ * Matches ESLint: only "no config found during auto-discovery" returns null
+ * (the caller falls back to the default rules). An explicit `configFile`
+ * that does not exist, or any config that throws while loading, is an error.
  */
 async function _loadFlatConfig(configFile, cwd) {
   const candidates = configFile
@@ -40,7 +44,10 @@ async function _loadFlatConfig(configFile, cwd) {
     : ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs"].map(f => path.join(cwd, f));
 
   for (const p of candidates) {
-    if (!fs.existsSync(p)) continue;
+    if (!fs.existsSync(p)) {
+      if (configFile) throw new Error(`Config file not found: ${p}`);
+      continue;
+    }
     try {
       // ESM config: use dynamic import
       if (p.endsWith(".mjs") || p.endsWith(".js")) {
@@ -49,7 +56,11 @@ async function _loadFlatConfig(configFile, cwd) {
       }
       // CJS config
       return { config: require(p), path: p };
-    } catch { continue; }
+    } catch (e) {
+      const err = new Error(`Failed to load config file ${p}: ${e && e.message ? e.message : e}`);
+      err.cause = e;
+      throw err;
+    }
   }
   return null;
 }
