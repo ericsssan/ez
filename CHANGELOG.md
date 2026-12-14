@@ -16,6 +16,12 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- A config file that fails to load (a syntax error, a missing import, a
+  throw) is now a fatal error naming the file, and `ez lint` / `ez check` exit
+  2, as ESLint does. Before, ez silently used the default rules and could exit
+  0. `--config` / `-c` with a path that does not exist is also an error. When
+  no `eslint.config.{js,mjs,cjs}` is found, ez still lints with its default
+  rules (#15).
 - `lintSource` no longer hangs when native and JS rules run together (for
   example with every core rule on): the native lint wrote into the buffer
   backing the parsed AST and broke its parent links (#36). `parseSourceLean`
