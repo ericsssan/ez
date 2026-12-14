@@ -98,6 +98,12 @@ fails. The native CLI exits 1 whenever `--lint` reports any diagnostic and on
 any failure (an unknown option, an unreadable file, a missing `--rule`
 argument).
 
+`bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current
+directory, or uses the file given with `--config`. A config file that fails to
+load, or a `--config` path that does not exist, is a run failure (exit 2) with
+the file named in the message. If no config file is found, ez lints with its
+default rules; ESLint 9 exits 2 in that case instead.
+
 ## Security notes
 
 - Loading an ESLint config or plugin runs its JavaScript with your user's
