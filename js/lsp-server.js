@@ -288,11 +288,11 @@ function _onCodeAction(id, { textDocument, range }) {
 // ── Conversion helpers ────────────────────────────────────────────
 
 function _diagRange(d) {
-  // ez: line 1-based, column 0-based  →  LSP: both 0-based
+  // The public API uses one-based UTF-16 columns; LSP uses zero-based.
   const sl = Math.max(0, (d.line || 1) - 1);
-  const sc = d.column || 0;
+  const sc = Math.max(0, (d.column ?? 1) - 1);
   const el = Math.max(0, (d.endLine ?? d.line ?? 1) - 1);
-  const ec = d.endColumn ?? d.column ?? 0;
+  const ec = Math.max(0, (d.endColumn ?? d.column ?? 1) - 1);
   return { start: { line: sl, character: sc }, end: { line: el, character: ec } };
 }
 
