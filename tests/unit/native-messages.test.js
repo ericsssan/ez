@@ -39,6 +39,19 @@ for (const [rule, source, expected, options = []] of cases) {
 }
 
 const { escapeHumanOutput } = require("../../js/native-message");
+test("public hydration renders native null comparisons and builtin property names", async () => {
+  const { lintSource } = require("../../js/api");
+  const rules = { "no-eq-null": "error", "no-prototype-builtins": "error" };
+  const diagnostics = await lintSource("if (value == null || null != other) obj['hasOwnProperty']('key');", {
+    rules, noConfigLookup: true,
+  });
+  expect(diagnostics.map(d => d.message)).toEqual([
+    "Use '===' to compare with null.",
+    "Use '!==' to compare with null.",
+    "Do not access Object.prototype method 'hasOwnProperty' from target object.",
+  ]);
+});
+
 test("public hydration retains fixes and multiline operands", async () => {
   const { lintSource } = require("../../js/api");
   const [operator] = await lintSource('if (typeof value == "string") {}', { rules: { eqeqeq: "error" } });

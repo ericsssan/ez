@@ -36,6 +36,6 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         return;
     }
     if ((ctx.nodeHasStaticPropName(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)) and ctx.nodePropNameInSet(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs), DISALLOWED_PROPS[0..]))) {
-        ctx.reportSpanWithMessageId(.{ .start = ctx.nodeSpan(ctx.nodeData(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)).rhs).start, .end = ctx.nodeSpan(ctx.nodeData(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)).rhs).end }, "prototypeBuildIn");
+        ctx.reportSpanWithMessageIdAndData(.{ .start = ctx.nodeSpan(ctx.nodeData(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)).rhs).start, .end = ctx.nodeSpan(ctx.nodeData(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)).rhs).end }, "prototypeBuildIn", &[_]@import("../../lint_context.zig").MessageDataEntry{ .{ .key = "prop", .val = (ctx.staticPropertyName(ctx.nodeSkipGrouping(ctx.nodeData(node).lhs)) orelse return) } });
     }
 }
