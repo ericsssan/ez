@@ -81,6 +81,7 @@ pub const ParallelRunner = struct {
     results: std.ArrayList(FileResult),
     mutex: SpinLock,
     config: ?*const Config = null,
+    experimental_decorators: bool = false,
     timings: PhaseTimings = .{},
     profile_phases: bool = false,
     /// Emit one JSON object per diagnostic (see json_diag.zig) instead of
@@ -1123,7 +1124,12 @@ pub const ParallelRunner = struct {
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lex_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
         const is_module = std.mem.endsWith(u8, file_path, ".mjs") or std.mem.endsWith(u8, file_path, ".mts");
-        var tree = parser_mod.Parser.parseWithLanguage(arena, source, tokens.slice(), lang, is_module) catch {
+        var tree = parser_mod.Parser.parseWithOptions(arena, source, tokens.slice(), .{
+            .language = lang,
+            .is_module = is_module,
+            .experimental_decorators = self.experimental_decorators,
+            .emit_events = true,
+        }) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: parsing failed\n",
@@ -1924,6 +1930,7 @@ pub const ParallelRunner = struct {
             tokens_buf: *TokenList,
             lang: Language,
             is_module: bool,
+            experimental_decorators: bool,
             published_len: *std.atomic.Value(usize),
             lex_done: *std.atomic.Value(bool),
             parse_done: *std.atomic.Value(bool),
@@ -1977,6 +1984,7 @@ pub const ParallelRunner = struct {
                 const tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens_buf.slice(), .{
                     .language = c.lang,
                     .is_module = c.is_module,
+                    .experimental_decorators = c.experimental_decorators,
                     .emit_events = true,
                 }) catch {
                     c.parse_done.store(true, .release);
@@ -2026,6 +2034,7 @@ pub const ParallelRunner = struct {
         var parse_ctx = ParseCtx{
             .alloc = arena_parse.allocator(), .source = source, .tokens_buf = &tokens_buf,
             .lang = lang, .is_module = is_module,
+            .experimental_decorators = self.experimental_decorators,
             .published_len = &published, .lex_done = &lex_done,
             .parse_done = &parse_done,
             .ast_view = &ast_view, .ast_ready = &ast_ready,

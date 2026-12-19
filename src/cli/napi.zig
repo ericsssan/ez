@@ -267,7 +267,7 @@ pub export fn ez_parse(
     source_len: u32,
     lang: u8,
 ) u32 {
-    return parseImpl(buf_ptr, buf_len, source_start, source_len, lang, false, false, &.{}) catch 0;
+    return parseImpl(buf_ptr, buf_len, source_start, source_len, .{ .language = @enumFromInt(lang), .emit_events = true }, &.{}) catch 0;
 }
 
 /// Lean parse: lex + parse only — no semantic analysis, no parent
@@ -292,7 +292,7 @@ fn parseLeanImpl(
     buf_len: u32,
     source_start: u32,
     source_len: u32,
-    lang: u8,
+    lang: u32,
 ) !u32 {
     if (source_start + source_len > buf_len) return 0;
     if (source_start < js_buffer.HEADER_SIZE) return 0;
@@ -300,7 +300,7 @@ fn parseLeanImpl(
     const raw_source = buf_ptr[source_start .. source_start + source_len];
     const bom = js_buffer.stripBom(raw_source);
     const source = bom.text;
-    const language: Language = @enumFromInt(lang);
+    const language: Language = @enumFromInt(langOf(lang));
 
     var backing = js_buffer.JsBufferAllocator.init(buf_ptr, source_start);
     const alloc = backing.allocator();
@@ -310,7 +310,7 @@ fn parseLeanImpl(
 
     const tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
         .language = language,
-        .is_module = false,
+        .experimental_decorators = experimentalDecoratorsFlag(lang),
         .emit_events = false, // lean: no scope-event emission
     }) catch |e| return e;
     _ = tree; // emitted into bump
@@ -328,9 +328,7 @@ fn parseImpl(
     buf_len: u32,
     source_start: u32,
     source_len: u32,
-    lang: u8,
-    is_module: bool,
-    global_return: bool,
+    parse_options: parser_mod.Parser.ParseOptions,
     globals: []const u8,
 ) !u32 {
     if (source_start + source_len > buf_len) return 0;
@@ -340,7 +338,7 @@ fn parseImpl(
     const raw_source = buf_ptr[source_start .. source_start + source_len];
     const bom = js_buffer.stripBom(raw_source);
     const source = bom.text;
-    const language: Language = @enumFromInt(lang);
+    const language = parse_options.language;
     // Only TS-family files can have type-aware rules, so only they pay the
     // stash (tokens clone) that powers facade parse-reuse. JS parses skip it.
     const stash_for_types = language == .ts or language == .tsx or language == .dts;
@@ -480,12 +478,7 @@ fn parseImpl(
     // published incrementally to the sem worker; otherwise sequential.
     var tree = blk: {
         if (use_stream_sem and stream_sem_thread != null) {
-            const t = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
-                .language = language,
-                .is_module = is_module,
-                .global_return = global_return,
-                .emit_events = true,
-            }) catch |e| return e;
+            const t = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
             // Signal worker: full AST and all events are now available.
             s_ast_view = t;
             s_ast_ready.store(true, .release);
@@ -493,12 +486,7 @@ fn parseImpl(
             s_parse_done.store(true, .release);
             break :blk t;
         }
-        break :blk parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
-            .language = language,
-            .is_module = is_module,
-            .global_return = global_return,
-            .emit_events = true,
-        }) catch |e| return e;
+        break :blk parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
     };
     const t_parse_end = if (trace_main) TraceTs.now() else undefined;
 
@@ -1194,7 +1182,7 @@ pub export fn ez_parse_and_lint(
     out_ptr: [*]u8,
     out_len: u32,
 ) u32 {
-    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, lang_val, false, false, false, &.{}, out_ptr, out_len, null) catch 0;
+    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, .{ .language = @enumFromInt(lang_val), .emit_events = true }, false, &.{}, out_ptr, out_len, null) catch 0;
 }
 
 fn parseAndLintImpl(
@@ -1202,9 +1190,7 @@ fn parseAndLintImpl(
     buf_len: u32,
     source_start: u32,
     source_len: u32,
-    lang_val: u8,
-    is_module: bool,
-    global_return: bool,
+    parse_options: parser_mod.Parser.ParseOptions,
     lint_on_parse_error: bool,
     globals: []const u8,
     out_ptr: [*]u8,
@@ -1217,19 +1203,14 @@ fn parseAndLintImpl(
     const raw_source = buf_ptr[source_start .. source_start + source_len];
     const bom = js_buffer.stripBom(raw_source);
     const source = bom.text;
-    const language: Language = @enumFromInt(lang_val);
+    const language = parse_options.language;
 
     var backing = js_buffer.JsBufferAllocator.init(buf_ptr, source_start);
     const alloc = backing.allocator();
 
     const lex_result = tokenizeMaybeFused(alloc, source, language) catch |e| return e;
     var tokens = lex_result.tokens;
-    var tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
-        .language = language,
-        .is_module = is_module,
-        .global_return = global_return,
-        .emit_events = true,
-    }) catch |e| return e;
+    var tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
     const parse_errors = try js_buffer.copyParseErrors(alloc, buf_ptr, &tree);
 
     const traversal = traversal_builder.buildTraversal(&tree, alloc) catch |e| return e;
@@ -1250,7 +1231,7 @@ fn parseAndLintImpl(
     defer sem_arena.deinit();
     var sem_result_opt: ?semantic_mod.SemanticResult = null;
     if (semantic_mod.SemanticAnalyzer.analyzeWithOptions(sem_arena.allocator(), &tree, .{
-        .is_module = is_module,
+        .is_module = parse_options.is_module,
         .globals = globals,
         .build_parents = true,
     })) |sr| {
@@ -1515,7 +1496,7 @@ fn parseAndLintImpl(
         .pre_order_offset       = pre_order_offset,
         .post_order_offset      = post_order_offset,
         .dfs_events_offset      = dfs_events_offset,
-        .source_type            = if (is_module) 1 else 0,
+        .source_type            = if (parse_options.is_module) 1 else 0,
         .comment_count          = comment_count,
         .comment_starts_offset  = comment_starts_offset,
         .comment_ends_offset    = comment_ends_offset,
@@ -1729,7 +1710,7 @@ fn lintImpl(
     buf_len: u32,
     source_start: u32,
     source_len: u32,
-    lang_val: u8,
+    lang_val: u32,
     out_ptr: [*]u8,
     out_len: u32,
     config: ?*const linter_root.config.Config,
@@ -1746,8 +1727,8 @@ fn lintImpl(
     // using fail to parse as await_expr and rules like await-thenable miss
     // the diagnostics; without globalReturn, CommonJS top-level `return`
     // doesn't parse.
-    const is_module = isModuleFlag(lang_val);
-    const language: Language = @enumFromInt(langOf(lang_val));
+    const parse_options = parseOptionsFromLang(lang_val);
+    const language = parse_options.language;
 
     // Bump allocator over the AST buffer for parse data.
     var backing = js_buffer.JsBufferAllocator.init(buf_ptr, source_start);
@@ -1755,12 +1736,7 @@ fn lintImpl(
 
     const lex_result = try tokenizeMaybeFused(bump, source, language);
     var tokens = lex_result.tokens;
-    var tree = try parser_mod.Parser.parseWithOptions(bump, source, tokens.slice(), .{
-        .language = language,
-        .is_module = is_module,
-        .global_return = globalReturnFlag(lang_val),
-        .emit_events = true,
-    });
+    var tree = try parser_mod.Parser.parseWithOptions(bump, source, tokens.slice(), parse_options);
 
     // Pooled thread-local arena — reset after use, never freed between calls.
     const arena_impl = getLintArena();
@@ -2098,7 +2074,7 @@ fn napiParseLean(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     _ = n.napi_get_value_uint32(env, argv[1], &source_start);
     _ = n.napi_get_value_uint32(env, argv[2], &source_len);
     _ = n.napi_get_value_uint32(env, argv[3], &lang_val);
-    const result = parseLeanImpl(buf_ptr, @intCast(buf_len), source_start, source_len, @intCast(lang_val)) catch 0;
+    const result = parseLeanImpl(buf_ptr, @intCast(buf_len), source_start, source_len, lang_val) catch 0;
     var js_result: n.Value = undefined;
     if (n.napi_create_uint32(env, result, &js_result) != n.OK) return null;
     return js_result;
@@ -2128,17 +2104,10 @@ fn napiParse(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     _ = n.napi_get_value_uint32(env, argv[2], &source_len);
     _ = n.napi_get_value_uint32(env, argv[3], &lang_val);
 
-    // Bit 7 of lang_val encodes is_module, bit 6 encodes globalReturn (script
-    // mode wraps top-level in a function-like scope per Node-CJS/parserOptions),
-    // bits 0–5 encode the Language enum.
-    const is_module: bool = (lang_val & 0x80) != 0;
-    const global_return: bool = (lang_val & 0x40) != 0;
-    const lang_enum: u8 = @intCast(lang_val & 0x3F);
-
     // Optional 5th arg: null-separated globals Uint8Array (Buffer or Uint8Array)
     const globals: []const u8 = if (argc >= 5) (getOptionalConfigBytes(env, argv[4]) orelse &.{}) else &.{};
 
-    const run = ParseRun{ .lang = lang_enum, .is_module = is_module, .global_return = global_return, .globals = globals };
+    const run = ParseRun{ .parse_options = parseOptionsFromLang(lang_val), .globals = globals };
     if (source_start > buf_len or source_len > buf_len - source_start) {
         writeFailure(buf_ptr, buf_len, 0, FAIL_INVALID);
         return returnU32(env, 0);
@@ -2204,14 +2173,23 @@ comptime {
     std.debug.assert(info.field_values.len < 64);
     for (info.field_values) |v| std.debug.assert(v < 64);
 }
+// Bits 0–5 encode Language, bit 6 globalReturn, bit 7 module, and
+// bit 9 legacy TypeScript decorators. Bit 8 is used by the lint runner.
+fn parseOptionsFromLang(lang_val: u32) parser_mod.Parser.ParseOptions {
+    return .{
+        .language = @enumFromInt(langOf(lang_val)),
+        .is_module = (lang_val & 0x80) != 0,
+        .global_return = (lang_val & 0x40) != 0,
+        .experimental_decorators = experimentalDecoratorsFlag(lang_val),
+        .emit_events = true,
+    };
+}
+
 fn langOf(lang_val: u32) u8 {
     return @intCast(lang_val & 0x3F);
 }
-fn isModuleFlag(lang_val: u32) bool {
-    return (lang_val & 0x80) != 0;
-}
-fn globalReturnFlag(lang_val: u32) bool {
-    return (lang_val & 0x40) != 0;
+fn experimentalDecoratorsFlag(lang_val: u32) bool {
+    return (lang_val & 0x200) != 0;
 }
 /// Bit 8 (parseAndLint / parseAndLintFile): run rules even when the file has
 /// parse errors — for files the user's config parses with a custom parser.
@@ -2248,7 +2226,7 @@ fn napiParseFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     var lang_val: u32 = 0;
     _ = n.napi_get_value_uint32(env, argv[2], &lang_val);
 
-    const run = ParseRun{ .lang = langOf(lang_val), .is_module = isModuleFlag(lang_val), .global_return = globalReturnFlag(lang_val), .globals = &.{} };
+    const run = ParseRun{ .parse_options = parseOptionsFromLang(lang_val), .globals = &.{} };
     return returnU32(env, runOnFile(buf_ptr, buf_len, path_z, run));
 }
 
@@ -2292,7 +2270,7 @@ fn napiParseAndLintFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value 
     }
 
     const run = ParseAndLintRun{
-        .lang = langOf(lang_val), .is_module = isModuleFlag(lang_val), .global_return = globalReturnFlag(lang_val),
+        .parse_options = parseOptionsFromLang(lang_val),
         .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = &.{},
         .out_ptr = out_ptr, .out_len = @intCast(out_len), .config = config_ptr,
     };
@@ -2326,10 +2304,6 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     _ = n.napi_get_value_uint32(env, argv[2], &source_len);
     _ = n.napi_get_value_uint32(env, argv[3], &lang_val);
 
-    const is_module = isModuleFlag(lang_val);
-    const global_return = globalReturnFlag(lang_val);
-    const lang_enum = langOf(lang_val);
-
     var out_data: ?*anyopaque = null;
     var out_buf_len: usize = 0;
     if (n.napi_get_arraybuffer_info(env, argv[4], &out_data, &out_buf_len) != n.OK) return null;
@@ -2345,7 +2319,7 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     const globals: []const u8 = if (argc >= 7) (getOptionalConfigBytes(env, argv[6]) orelse &.{}) else &.{};
 
     const run = ParseAndLintRun{
-        .lang = lang_enum, .is_module = is_module, .global_return = global_return,
+        .parse_options = parseOptionsFromLang(lang_val),
         .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = globals,
         .out_ptr = out_ptr, .out_len = @intCast(out_buf_len), .config = config_ptr,
     };
@@ -2443,20 +2417,16 @@ fn failureWritten() bool {
 }
 
 const ParseRun = struct {
-    lang: u8,
-    is_module: bool,
-    global_return: bool,
+    parse_options: parser_mod.Parser.ParseOptions,
     globals: []const u8,
     fn call(self: ParseRun, p: [*]u8, len: u32, start: u32, slen: u32) !u32 {
         tl_failure_written = false;
-        return parseImpl(p, len, start, slen, self.lang, self.is_module, self.global_return, self.globals);
+        return parseImpl(p, len, start, slen, self.parse_options, self.globals);
     }
 };
 
 const ParseAndLintRun = struct {
-    lang: u8,
-    is_module: bool,
-    global_return: bool,
+    parse_options: parser_mod.Parser.ParseOptions,
     lint_on_parse_error: bool,
     globals: []const u8,
     out_ptr: [*]u8,
@@ -2464,7 +2434,7 @@ const ParseAndLintRun = struct {
     config: ?*const linter_root.config.Config,
     fn call(self: ParseAndLintRun, p: [*]u8, len: u32, start: u32, slen: u32) !u32 {
         tl_failure_written = false;
-        return parseAndLintImpl(p, len, start, slen, self.lang, self.is_module, self.global_return,
+        return parseAndLintImpl(p, len, start, slen, self.parse_options,
             self.lint_on_parse_error, self.globals, self.out_ptr, self.out_len, self.config);
     }
 };
@@ -2569,7 +2539,7 @@ fn napiLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
 
     const bytes_written = lintImpl(
         buf_ptr, @intCast(src_buf_len),
-        source_start, source_len, @intCast(lang_val),
+        source_start, source_len, lang_val,
         out_ptr, @intCast(out_buf_len),
         config_ptr, "",
     ) catch 0;

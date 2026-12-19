@@ -555,6 +555,11 @@ function _sourceTypeBits(sourceType) {
   return 0;
 }
 
+/** Bit 9 of the native language argument opts into legacy TypeScript decorators. */
+function _decoratorBits(options) {
+  return options.parserOptions?.experimentalDecorators === true ? 0x200 : 0;
+}
+
 function detectIsModule(filename) {
   if (!filename) return false;
   return filename.endsWith(".mjs") || filename.endsWith(".mts") ||
@@ -580,7 +585,7 @@ function parseSource(source, options = {}) {
     !!(options.parserOptions &&
        options.parserOptions.ecmaFeatures &&
        options.parserOptions.ecmaFeatures.globalReturn);
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | (globalReturn ? 0x40 : 0);
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | (globalReturn ? 0x40 : 0) | _decoratorBits(options);
 
   // Pass globals as null-separated UTF-8 bytes so Zig pre-declares them in scope 0,
   // making scope.through exact without JS post-processing.
@@ -629,7 +634,7 @@ function parse(filePath, options = {}) {
   const lang = options.lang ? LANG[options.lang] ?? LANG.js : detectLang(filePath);
 
   // options.sourceType: "module" | "commonjs" | "script" (default script).
-  const langWithFlag = lang | _sourceTypeBits(options.sourceType);
+  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath, buf => b.parseFile(buf, filePath, langWithFlag), max);
@@ -677,7 +682,7 @@ function lintSourceNative(source, options = {}) {
   // top-level `return` only with globalReturn.
   const isModule = options.sourceType === "module" ||
     (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0);
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0) | _decoratorBits(options);
 
   let configBuf;
   if (options.config instanceof Uint8Array) {
@@ -706,7 +711,7 @@ function parseAndLintSource(source, options = {}) {
 
   const isModule = options.sourceType === "module" ||
     (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0);
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
 
   let configBuf;
   if (options.config instanceof Uint8Array) {
@@ -805,7 +810,7 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
 
   const isModule = options.sourceType === "module" ||
     (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0);
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
 
   const { sourceStart, sourceLen } = _encodeSourceInto(source, targetBuf);
 
@@ -844,7 +849,7 @@ function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
 
   const isModule = options.sourceType === "module" ||
     (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0);
+  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
 
   const { sourceStart, sourceLen } = _encodeSourceInto(source, targetBuf);
   _ensureLintOutBuf(sourceLen);
@@ -885,7 +890,7 @@ function parseAndLintNative(filePath, options = {}) {
   // options.sourceType: "module" | "commonjs" | "script" (default script).
   // options.lintOnParseError: run native rules even if the file has parse
   // errors (bit 8), for files the user parses with a custom parser.
-  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | (options.lintOnParseError ? 0x100 : 0);
+  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | (options.lintOnParseError ? 0x100 : 0) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath,
@@ -987,7 +992,7 @@ function parseSourceLean(source, options = {}) {
   const lang = options.lang ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
   return _withScratchBuffer(source, (buf, sourceStart, sourceLen) =>
-    b.parseLean(buf, sourceStart, sourceLen, lang));
+    b.parseLean(buf, sourceStart, sourceLen, lang | _decoratorBits(options)));
 }
 
 module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };

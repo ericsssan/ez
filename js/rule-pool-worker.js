@@ -69,6 +69,7 @@ async function _handle(data) {
         rules: data.ruleConfig,
         plugins: data.plugins,
         languageOptions: data.languageOptions,
+        parserOptions: data.parserOptions,
         envGlobals: data.envGlobals,
         errorBudget: data.errorBudget,
       });

@@ -500,6 +500,7 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
         state.arena_parse.allocator(), state.source, state.tokens_buf.slice(), .{
             .language    = lang,
             .is_module   = is_module,
+            .experimental_decorators = ctx.runner.experimental_decorators,
             .emit_events = true,
         },
     ) catch {

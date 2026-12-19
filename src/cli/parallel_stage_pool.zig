@@ -235,9 +235,12 @@ fn handlePhase2Parse(ctx: *PoolCtx, file_idx: u32) void {
 
     const is_module = std.mem.endsWith(u8, state.file_path, ".mjs") or
                       std.mem.endsWith(u8, state.file_path, ".mts");
-    state.tree = Parser.parseWithLanguage(
-        arena, state.source, state.lex_result.?.tokens.slice(), lang, is_module,
-    ) catch {
+    state.tree = Parser.parseWithOptions(arena, state.source, state.lex_result.?.tokens.slice(), .{
+        .language = lang,
+        .is_module = is_module,
+        .experimental_decorators = ctx.runner.experimental_decorators,
+        .emit_events = true,
+    }) catch {
         state.failure_msg = "parsing failed";
         ctx.queue.push(.sem_and_rules, file_idx);
         return;

@@ -10,6 +10,8 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 const { lint, lintSource, fix, _resetCustomParserWarning } = require("../../js/api");
 
+const ez = require("../../js/index");
+
 const RULES = { "no-debugger": "error" };
 
 // Top-level `return`, valid under sourceType "commonjs". es-parser still
@@ -20,6 +22,9 @@ const RETURN_SRC = 'const x = require("y");\nif (!x) return;\ndebugger;\n';
 const CJS_SRC = 'const fs = require("fs");\nfs.chmodSync("x", 0777);\ndebugger;\n';
 const OCTAL_SRC = 'fs.chmodSync("x", 0777);\ndebugger;\n';
 const JSX_SRC = "export const App = () => <div>hi</div>;\ndebugger;\n";
+
+const DECORATED_SRC = "class C { constructor(@Inject() value: unknown) { debugger; } }\n";
+const DECORATOR_OPTIONS = { experimentalDecorators: true };
 
 let dir;
 beforeAll(() => { dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ez-language-options-")); });
@@ -179,6 +184,41 @@ test("lintSource() honours languageOptions passed by the caller", async () => {
   }));
 });
 
+test("lintSource opts into legacy constructor parameter decorators", async () => {
+  const opts = { filename: "input.ts", rules: RULES, noConfigLookup: true };
+  const on = { languageOptions: { parserOptions: DECORATOR_OPTIONS } };
+  expect(fatalMessage(await lintSource(DECORATED_SRC, opts))).toContain("Parsing error");
+  onlyDebugger(await lintSource(DECORATED_SRC, { ...opts, ...on }));
+  onlyDebugger(await lintSource(DECORATED_SRC, { ...opts, parserOptions: DECORATOR_OPTIONS }));
+});
+
+test("decorator mode follows file patterns and an explicit false overrides true", async () => {
+  const d = project("decorators", cfg([
+    { files: ["**/legacy/*.ts"], languageOptions: { parserOptions: DECORATOR_OPTIONS } },
+    { files: ["**/legacy/off.ts"], languageOptions: { parserOptions: { experimentalDecorators: false } } },
+  ]), { "legacy/on.ts": DECORATED_SRC, "legacy/off.ts": DECORATED_SRC, "default.ts": DECORATED_SRC });
+  onlyDebugger(await diagsOf(d, "legacy/on.ts"));
+  expect(await diagsOf(d, "legacy/on.ts", { rules: {} })).toEqual([]);
+  expect(fatalMessage(await diagsOf(d, "legacy/off.ts"))).toContain("Parsing error");
+  expect(fatalMessage(await diagsOf(d, "default.ts"))).toContain("Parsing error");
+});
+
+test("native source parsing accepts the decorator option in fused and caller-buffer paths", () => {
+  const opts = { filename: "input.ts", rules: RULES };
+  const parse = (options) => ez.parseSourceIntoBuffer(DECORATED_SRC, new ArrayBuffer(1024 * 1024), options).ast;
+  const lintIntoBuffer = (options) => ez.parseAndLintSourceIntoBuffer(
+    DECORATED_SRC, new ArrayBuffer(1024 * 1024), options,
+  );
+  for (const parseAndLint of [options => ez.parseAndLintSource(DECORATED_SRC, options), lintIntoBuffer]) {
+    expect(parseAndLint(opts).ast.parseError).toBeTruthy();
+    const { ast, diags } = parseAndLint({ ...opts, parserOptions: DECORATOR_OPTIONS });
+    expect(ast.parseError).toBeFalsy();
+    expect(diags.map(d => d.ruleName)).toEqual(["no-debugger"]);
+  }
+  expect(parse(opts).parseError).toBeTruthy();
+  expect(parse({ ...opts, parserOptions: DECORATOR_OPTIONS }).parseError).toBeFalsy();
+});
+
 test("a custom parser: ez's parse errors are not fatal, rules still run, one warning", async () => {
   _resetCustomParserWarning();
   const d = project("custom-parser", `export default [{
@@ -201,6 +241,19 @@ test("a custom parser: ez's parse errors are not fatal, rules still run, one war
 
 const EZ_CLI = path.resolve(__dirname, "../../bin/ez.js");
 const RUNTIME = (typeof Bun !== "undefined" && Bun.which("node")) || process.execPath;
+test("the Node CLI reads the decorator opt-in from flat config", () => {
+  const d = project("decorators-cli", cfg([
+    { rules: RULES },
+    { files: ["**/legacy.ts"], languageOptions: { parserOptions: DECORATOR_OPTIONS } },
+  ]), { "legacy.ts": DECORATED_SRC, "default.ts": DECORATED_SRC });
+  const r = spawnSync(RUNTIME, [EZ_CLI, "lint", "--json", "legacy.ts", "default.ts"],
+    { cwd: d, encoding: "utf8", timeout: 30_000 });
+  expect(r.status).toBe(1);
+  const byFile = Object.fromEntries(JSON.parse(r.stdout).map(({ file, diagnostics }) => [path.basename(file), diagnostics]));
+  onlyDebugger(byFile["legacy.ts"]);
+  expect(fatalMessage(byFile["default.ts"])).toContain("Parsing error");
+});
+
 const TS_PARSER = require.resolve("@typescript-eslint/parser", { paths: [path.resolve(__dirname, "../../js")] });
 
 test("typescript-eslint's parser is not a custom parser: a broken .ts file is fatal and never fixed", async () => {
@@ -252,6 +305,27 @@ test("a custom parser: a file ez can't parse is linted but not fixed; a good fil
   const broken = out.results.find(r => r.file.endsWith("broken.js"));
   expect(broken.diagnostics.map(x => [x.ruleId, x.fatal, !!x.fix])).toEqual([["no-extra-semi", undefined, false]]);
 });
+
+test("the Bun CLI applies the decorator opt-in with inline and worker linting", () => {
+  const rulesDir = path.resolve(__dirname, "../conformance/eslint/lib/rules");
+  if (!fs.existsSync(rulesDir)) return;
+  const d = project("ezlint-decorators", cfg([
+    { rules: RULES },
+    { files: ["**/legacy.ts"], languageOptions: { parserOptions: DECORATOR_OPTIONS } },
+  ]), { "legacy.ts": DECORATED_SRC, "default.ts": DECORATED_SRC });
+  const cli = path.resolve(__dirname, "../../src/bun/lint.js");
+  for (const workers of [0, 2]) {
+    const run = file => spawnSync(process.execPath, [cli, `--workers=${workers}`, file],
+      { cwd: d, encoding: "utf8", timeout: 30_000 });
+    const on = run("legacy.ts");
+    expect(on.status).toBe(1);
+    expect(on.stdout).toContain("no-debugger");
+    expect(on.stdout).not.toContain("Parsing error");
+    const off = run("default.ts");
+    expect(off.status).toBe(1);
+    expect(off.stdout).toContain("Parsing error");
+  }
+}, 60_000);
 
 test("the bun ezlint CLI reads languageOptions from its config", () => {
   // ezlint bundles ESLint's core rules from the eslint submodule, which CI
