@@ -1,6 +1,7 @@
 const std = @import("std");
 const json_diag = @import("json_diag.zig");
 const stat_size = @import("stat_size.zig");
+const isModuleFile = @import("file_discovery.zig").isModuleFile;
 const Io = std.Io;
 const parser = @import("es_parser");
 const Lexer = parser.Lexer;
@@ -1102,7 +1103,8 @@ pub const ParallelRunner = struct {
 
         const lang = Language.fromExtension(file_path) orelse .js;
 
-        const lex_result = Lexer.tokenizeWithLanguage(arena, source, lang) catch {
+        const is_module = isModuleFile(file_path);
+        const lex_result = Lexer.tokenizeWithOptions(arena, source, lang, is_module) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: tokenization failed\n",
@@ -1123,7 +1125,6 @@ pub const ParallelRunner = struct {
         const line_starts = parser.span.computeLineStarts(arena, source) catch &.{};
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lex_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
-        const is_module = std.mem.endsWith(u8, file_path, ".mjs") or std.mem.endsWith(u8, file_path, ".mts");
         var tree = parser_mod.Parser.parseWithOptions(arena, source, tokens.slice(), .{
             .language = lang,
             .is_module = is_module,
@@ -1903,7 +1904,7 @@ pub const ParallelRunner = struct {
         };
 
         const lang = Language.fromExtension(file_path) orelse .js;
-        const is_module = std.mem.endsWith(u8, file_path, ".mjs") or std.mem.endsWith(u8, file_path, ".mts");
+        const is_module = isModuleFile(file_path);
 
         // The lex thread replaces this with its full token list before it
         // sets `lex_done`; the parse thread reads it only after that.
@@ -1920,6 +1921,7 @@ pub const ParallelRunner = struct {
             source: []const u8,
             tokens_buf: *TokenList,
             lang: Language,
+            is_module: bool,
             publish: *std.atomic.Value(usize),
             lex_done: *std.atomic.Value(bool),
             t_start: *u64, t_end: *u64,
@@ -1952,8 +1954,8 @@ pub const ParallelRunner = struct {
                 // es-parser v0.2.0+ removed the streaming `tokenizeWithBuf` entry
                 // point; tokenize in full and publish the count at the end (loses
                 // the lex↔parse overlap of this experimental 2-stage pipeline).
-                var result = Lexer.tokenizeWithLanguage(
-                    c.alloc, c.source, c.lang,
+                var result = Lexer.tokenizeWithOptions(
+                    c.alloc, c.source, c.lang, c.is_module,
                 ) catch {
                     c.lex_done.store(true, .release);
                     c.t_end.* = nowNs();
@@ -2028,7 +2030,7 @@ pub const ParallelRunner = struct {
         const t_pipeline_start = nowNs();
         var lex_ctx = LexCtx{
             .alloc = arena_lex.allocator(), .source = source, .tokens_buf = &tokens_buf,
-            .lang = lang, .publish = &published, .lex_done = &lex_done,
+            .lang = lang, .is_module = is_module, .publish = &published, .lex_done = &lex_done,
             .t_start = &t_lex_start, .t_end = &t_lex_end,
         };
         var parse_ctx = ParseCtx{

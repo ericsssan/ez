@@ -198,6 +198,15 @@ pub fn hasJsExtension(name: []const u8) bool {
     return Language.fromExtension(name) != null;
 }
 
+/// Native CLI module mode follows the file extension and the test262
+/// *.module.js convention, including its TS and JSX variants.
+pub fn isModuleFile(path: []const u8) bool {
+    for ([_][]const u8{ ".mjs", ".mts", ".module.js", ".module.ts", ".module.jsx", ".module.tsx" }) |suffix| {
+        if (std.mem.endsWith(u8, path, suffix)) return true;
+    }
+    return false;
+}
+
 /// Returns `true` if the directory name should always be skipped.
 fn shouldSkipDir(name: []const u8) bool {
     // Hidden directories (starting with '.').

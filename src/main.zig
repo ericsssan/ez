@@ -395,13 +395,14 @@ fn lintSingleFile(
     // Detect language from file extension
     const lang = Language.fromExtension(file_path) orelse .js;
 
-    var lex_result = try Lexer.tokenizeWithOptions(allocator, source, lang, isModuleFile(file_path));
+    const is_module = isModuleFile(file_path);
+    var lex_result = try Lexer.tokenizeWithOptions(allocator, source, lang, is_module);
     defer lex_result.deinit(allocator);
     var tokens = lex_result.tokens;
 
     var tree = try parser.Parser.parseWithOptions(allocator, source, tokens.slice(), .{
         .language = lang,
-        .is_module = isModuleFile(file_path),
+        .is_module = is_module,
         .experimental_decorators = experimental_decorators,
         .emit_events = true,
     });
@@ -464,16 +465,7 @@ fn lintSingleFile(
 const json_diag = @import("cli/json_diag.zig");
 const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
-/// Detect if a file should be parsed in module mode based on extension.
-/// .mjs, .mts, and *.module.js/ts/jsx/tsx are module files.
-fn isModuleFile(path: []const u8) bool {
-    if (std.mem.endsWith(u8, path, ".mjs") or std.mem.endsWith(u8, path, ".mts")) return true;
-    // test262-parser-tests convention: *.module.js
-    if (std.mem.endsWith(u8, path, ".module.js") or std.mem.endsWith(u8, path, ".module.ts") or
-        std.mem.endsWith(u8, path, ".module.jsx") or std.mem.endsWith(u8, path, ".module.tsx"))
-        return true;
-    return false;
-}
+const isModuleFile = @import("cli/file_discovery.zig").isModuleFile;
 const Language = Token.Language;
 const isTokenChar = Token.isIdentChar;
 const Config = linter_root.config.Config;
