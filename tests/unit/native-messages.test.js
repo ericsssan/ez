@@ -37,3 +37,33 @@ for (const [rule, source, expected, options = []] of cases) {
     expect(message).toBe(expected);
   });
 }
+
+const { escapeHumanOutput } = require("../../js/native-message");
+test("public hydration retains fixes and multiline operands", async () => {
+  const { lintSource } = require("../../js/api");
+  const [operator] = await lintSource('if (typeof value == "string") {}', { rules: { eqeqeq: "error" } });
+  expect(operator.message).toBe("Expected '===' and instead saw '=='.");
+  expect(operator.fix.text).toBe("===");
+  const source = "const n = +(\n value\n);";
+  const [native] = lintSourceNative(source, { config: buildNativeConfig({ rules: { "no-implicit-coercion": "error" } }) });
+  const [hydrated] = await lintSource(source, { rules: { "no-implicit-coercion": "error" } });
+  expect(hydrated.message).toBe(renderNativeMessage(templates["no-implicit-coercion"][native.messageId], native.data));
+  expect(hydrated.message).toContain("\n");
+  expect(escapeHumanOutput(hydrated.message)).not.toContain("\n");
+});
+test("human messages escape multiline operands and runner commands", () => {
+  const raw = "Number(a\n::warning::oops\r\u001b[31m##[error])";
+  const escaped = escapeHumanOutput(raw);
+  expect(escaped).not.toMatch(/[\r\n\u001b]/);
+  expect(escaped).not.toContain("::warning::");
+  expect(escaped).not.toContain("##[error]");
+  expect(JSON.parse(JSON.stringify({ message: raw })).message).toBe(raw);
+});
+for (const [prefix, line, column] of [["const emoji = \"😀\"; ", 1, 27], ["// x\r", 2, 7], ["// x\r\n", 2, 7]]) {
+  test(`shadow location uses UTF-16 after ${JSON.stringify(prefix)}`, () => {
+    const source = prefix + "const value = 1; function f() { const value = 2; return value; }";
+    const [d] = lintSourceNative(source, { config: buildNativeConfig({ rules: { "no-shadow": "error" } }) });
+    expect(d.data.shadowedLine).toBe(String(line));
+    expect(d.data.shadowedColumn).toBe(String(column));
+  });
+}

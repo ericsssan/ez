@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+const { escapeHumanOutput } = require("../../js/native-message");
 // ezlint — single-process Bun CLI.
 //
 // One Bun process is the entry point.  Loads the Zig parser via NAPI
@@ -184,7 +185,7 @@ function extractRulesFromConfig(configArray) {
 function formatDiag(file, d) {
   const sev = d.severity === 2 ? "error" : "warning";
   const rule = d.ruleId ? ` (${d.ruleId})` : "";
-  return `${file}:${d.line}:${d.column}: ${sev}: ${d.message}${rule}`;
+  return `${escapeHumanOutput(file)}:${d.line}:${d.column}: ${sev}: ${escapeHumanOutput(d.message)}${escapeHumanOutput(rule)}`;
 }
 
 // ── Autofix application ─────────────────────────────────────────
@@ -280,7 +281,7 @@ function processFileResult(file, diags, args, sink, lintText) {
         fs.writeFileSync(file, fixedSource);
         fixedThisFile = true;
       } else {
-        process.stderr.write(`ezlint: ${file}: would fix ${totalApplied} diag(s) over ${passes} pass(es)\n`);
+        process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: would fix ${totalApplied} diag(s) over ${passes} pass(es)\n`);
       }
     }
     // Print the diags that survive after fix convergence.  These are the
@@ -468,7 +469,7 @@ class WorkerPool {
     try {
       cfgArr = await loadConfigFile(cfgPath);
     } catch (e) {
-      process.stderr.write(`ezlint: failed to load config ${cfgPath}: ${e.message}\n`);
+      process.stderr.write(`ezlint: failed to load config ${escapeHumanOutput(cfgPath)}: ${escapeHumanOutput(e.message)}\n`);
       process.exit(2);
     }
     // ESLint matches `files` relative to cwd for a config given with -c, else
@@ -481,7 +482,7 @@ class WorkerPool {
     if (customParser) warnCustomParser(customParser);
     const flatRules = extractRulesFromConfig(cfgArr);
     if (Object.keys(flatRules).length === 0) {
-      process.stderr.write(`ezlint: ${cfgPath} has no \`rules\` field — nothing to lint\n`);
+      process.stderr.write(`ezlint: ${escapeHumanOutput(cfgPath)} has no \`rules\` field — nothing to lint\n`);
       process.exit(2);
     }
     // Filter against bundled rules.  Unknown rule names get a one-line
@@ -501,7 +502,7 @@ class WorkerPool {
       );
     }
     if (Object.keys(rules).length === 0) {
-      process.stderr.write(`ezlint: ${cfgPath} enables no rules this binary supports\n`);
+      process.stderr.write(`ezlint: ${escapeHumanOutput(cfgPath)} enables no rules this binary supports\n`);
       process.exit(2);
     }
     configSource = cfgPath;
@@ -532,7 +533,7 @@ class WorkerPool {
       try {
         diags = lintFile(file);
       } catch (e) {
-        process.stderr.write(`ezlint: ${file}: ${e.message}\n`);
+        process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(e.message)}\n`);
         totalErrors++;
         continue;
       }
@@ -603,7 +604,7 @@ class WorkerPool {
       const tReady = performance.now();
       let diags;
       try { diags = lintFile(file); }
-      catch (e) { process.stderr.write(`ezlint: ${file}: ${e.message}\n`); process.exit(1); }
+      catch (e) { process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(e.message)}\n`); process.exit(1); }
       const r = processFileResult(file, diags, args, line => process.stdout.write(line + "\n"), lintTextSync);
       totalDiags = r.totalDiagsPrinted;
       totalErrors = r.errorsPrinted;
@@ -638,7 +639,7 @@ class WorkerPool {
       for (const d of r.diagnostics) allDiags.push(d);
     }
     if (workerErr) {
-      process.stderr.write(`ezlint: ${file}: ${workerErr}\n`);
+      process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(workerErr)}\n`);
       process.exit(1);
     }
     allDiags.sort((a, b) => (a.line - b.line) || (a.column - b.column));
@@ -699,6 +700,6 @@ class WorkerPool {
 
   process.exit(totalErrors > 0 ? 1 : 0);
 })().catch(e => {
-  process.stderr.write(`ezlint: ${e.stack || e.message}\n`);
+  process.stderr.write(`ezlint: ${escapeHumanOutput(e.stack || e.message)}\n`);
   process.exit(1);
 });

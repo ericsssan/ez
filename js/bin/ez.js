@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 "use strict";
+const { escapeHumanOutput } = require("../native-message");
 /**
  * ez — fast JavaScript/TypeScript toolchain
  *
@@ -138,7 +139,7 @@ Options:
         exitWithCode(results);
       }
     } catch (e) {
-      console.error(`ez lint: ${e.message}`);
+      console.error(`ez lint: ${escapeHumanOutput(e.message)}`);
       process.exit(2);
     }
   })();
@@ -182,7 +183,7 @@ Options:
         exitWithCode(results);
       }
     } catch (e) {
-      console.error(`ez check: ${e.message}`);
+      console.error(`ez check: ${escapeHumanOutput(e.message)}`);
       process.exit(2);
     }
   })();
@@ -230,7 +231,7 @@ function printResults(results, json) {
   let totalErrors = 0, totalWarnings = 0;
   for (const { file, diagnostics } of results) {
     if (diagnostics.length === 0) continue;
-    console.log(`\n${file}`);
+    console.log(`\n${escapeHumanOutput(file)}`);
     for (const d of diagnostics) {
       const line = d.line || 0;
       // Diagnostics from js/api.js already carry ESLint's 1-based columns.
@@ -238,7 +239,7 @@ function printResults(results, json) {
       const sev = d.severity === 1 ? "warning" : "error";
       const rule = d.ruleId ? `  ${d.ruleId}` : "";
       const fixable = d.fix ? " [fixable]" : "";
-      console.log(`  ${String(line).padStart(4)}:${String(col).padEnd(4)} ${sev}  ${d.message}${rule}${fixable}`);
+      console.log(`  ${String(line).padStart(4)}:${String(col).padEnd(4)} ${sev}  ${escapeHumanOutput(d.message)}${escapeHumanOutput(rule)}${fixable}`);
       if (d.severity === 1) totalWarnings++;
       else totalErrors++;
     }

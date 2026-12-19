@@ -7978,6 +7978,7 @@ pub const LintContext = struct {
             std.fmt.allocPrint(self.allocator, "{s} = String({s})", .{ self.sourceText(operand), self.sourceText(operand) }) catch return
         else
             std.fmt.allocPrint(self.allocator, "{s}({s})", .{ conversion, self.sourceText(operand) }) catch return;
+        defer self.allocator.free(recommendation);
         self.reportWithMessageIdAndData(node, "implicitCoercion", &.{.{ .key = "recommendation", .val = recommendation }});
     }
 
@@ -8034,7 +8035,7 @@ pub const LintContext = struct {
     }
 
     /// ESLint-style function description used by diagnostic templates.
-    pub fn functionDescription(self: *const LintContext, node: NodeIndex, capitalize: bool) []const u8 {
+    pub fn functionDescription(self: *const LintContext, node: NodeIndex, capitalize: bool) struct { text: []const u8, owned: bool } {
         const tag = self.nodeTag(node);
         var name: ?[]const u8 = null;
         const kind: []const u8 = switch (tag) {
@@ -8064,11 +8065,11 @@ pub const LintContext = struct {
         const prefix = if (is_async) "async " else "";
         const generator = if (is_generator) "generator " else "";
         const result = if (name) |n|
-            std.fmt.allocPrint(self.allocator, "{s}{s}{s} {c}{s}{c}", .{ prefix, generator, kind, @as(u8, 39), n, @as(u8, 39) }) catch return kind
+            std.fmt.allocPrint(self.allocator, "{s}{s}{s} {c}{s}{c}", .{ prefix, generator, kind, @as(u8, 39), n, @as(u8, 39) }) catch return .{ .text = kind, .owned = false }
         else
-            std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ prefix, generator, kind }) catch return kind;
+            std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ prefix, generator, kind }) catch return .{ .text = kind, .owned = false };
         if (capitalize and result.len > 0) result[0] = std.ascii.toUpper(result[0]);
-        return result;
+        return .{ .text = result, .owned = true };
     }
 
     fn reportFuncHead(self: *const LintContext, node: NodeIndex, msg: []const u8) void {
@@ -8088,7 +8089,9 @@ pub const LintContext = struct {
                 else => {},
             }
         }
-        self.reportSpanWithMessageIdAndData(.{ .start = start, .end = @intCast(p) }, msg, &.{.{ .key = "name", .val = self.functionDescription(node, false) }});
+        const description = self.functionDescription(node, false);
+        defer if (description.owned) self.allocator.free(description.text);
+        self.reportSpanWithMessageIdAndData(.{ .start = start, .end = @intCast(p) }, msg, &.{.{ .key = "name", .val = description.text }});
     }
 
     /// True when a function expression's name is inferred from its context
@@ -9223,7 +9226,11 @@ pub const LintContext = struct {
     fn dupeMessageData(self: *const LintContext, data: []const MessageDataEntry) ?[]MessageDataEntry {
         const out = self.allocator.alloc(MessageDataEntry, data.len) catch return null;
         for (data, 0..) |entry, i| {
-            const val_copy = self.allocator.dupe(u8, entry.val) catch return null;
+            const val_copy = self.allocator.dupe(u8, entry.val) catch {
+                for (out[0..i]) |copied| self.allocator.free(copied.val);
+                self.allocator.free(out);
+                return null;
+            };
             out[i] = .{ .key = entry.key, .val = val_copy };
         }
         return out;

@@ -476,10 +476,23 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         } else {
             const start = ctx.nodeSpan(outer_decl).start;
             const prefix = ctx.ast.source[0..start];
-            const line = std.mem.count(u8, prefix, "\n") + 1;
-            const column = start - (if (std.mem.lastIndexOfScalar(u8, prefix, 10)) |i| i + 1 else 0) + 1;
+            var line: usize = 1;
+            var column: usize = 1;
+            var i: usize = 0;
+            while (i < prefix.len) : (i += 1) {
+                const c = prefix[i];
+                if (c == 13 or c == 10) {
+                    line += 1;
+                    column = 1;
+                    if (c == 13 and i + 1 < prefix.len and prefix[i + 1] == 10) i += 1;
+                } else if (c & 0xc0 != 0x80) {
+                    column += if (c >= 0xf0) @as(usize, 2) else 1;
+                }
+            }
             const line_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{line}) catch return;
+            defer ctx.allocator.free(line_text);
             const column_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{column}) catch return;
+            defer ctx.allocator.free(column_text);
             ctx.reportWithMessageIdAndData(inner_decl, "noShadow", &.{
                 .{ .key = "name", .val = inner_name },
                 .{ .key = "shadowedLine", .val = line_text },

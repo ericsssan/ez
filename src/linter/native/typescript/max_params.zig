@@ -53,9 +53,13 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     if (count <= max) return;
     const span = computeHeadSpan(node, ctx);
     const count_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{count}) catch return;
+    defer ctx.allocator.free(count_text);
     const max_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{max}) catch return;
+    defer ctx.allocator.free(max_text);
+    const description = ctx.functionDescription(node, true);
+    defer if (description.owned) ctx.allocator.free(description.text);
     ctx.reportSpanWithMessageIdAndData(span, "exceed", &.{
-        .{ .key = "name", .val = ctx.functionDescription(node, true) },
+        .{ .key = "name", .val = description.text },
         .{ .key = "count", .val = count_text },
         .{ .key = "max", .val = max_text },
     });
