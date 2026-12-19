@@ -54,7 +54,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         // Respect ESLint globals:"off" (config + inline /* global X:off */)
         if (ctx.globalIsOff(__name__)) continue;
         if (((ctx.nodeTag(ctx.parentOf(__ref_identifier__)) == .new_expr) and (ctx.nodeData(ctx.parentOf(__ref_identifier__)).lhs == __ref_identifier__))) {
-            ctx.reportWithMessageId(__ref_identifier__, "noNewNonconstructor");
+            ctx.reportWithMessageIdAndData(__ref_identifier__, "noNewNonconstructor", &[_]@import("../../lint_context.zig").MessageDataEntry{ .{ .key = "name", .val = __name__ } });
         }
     }
 }

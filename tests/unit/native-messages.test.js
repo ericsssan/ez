@@ -1,8 +1,66 @@
 "use strict";
+const { spawnSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
 const { test, expect } = require("bun:test");
+const { lintSource } = require("../../js/api");
 const { lintSourceNative, buildNativeConfig } = require("../../js/index");
 const templates = require("../../scripts/eslint-message-templates.json");
 const { renderNativeMessage } = require("../../js/native-message");
+
+const builtinMessageRules = {
+  "no-buffer-constructor": "error",
+  "no-new-native-nonconstructor": "error",
+  "no-obj-calls": "error",
+};
+const builtinMessageSource = [
+  "Buffer(8);",
+  "Buffer?.(8);",
+  "new Buffer(8);",
+  "new Symbol('id');",
+  "new BigInt(42);",
+  "Math();",
+  "(globalThis.JSON)?.();",
+  "function valid(Symbol, Math) { new Symbol(); Math(); }",
+  "Buffer.alloc(8);",
+].join("\n");
+const bufferReplacement = "is deprecated. Use Buffer.from(), Buffer.alloc(), or Buffer.allocUnsafe() instead.";
+const builtinMessages = [
+  ["no-buffer-constructor", "deprecated", `Buffer() ${bufferReplacement}`],
+  ["no-buffer-constructor", "deprecated", `Buffer() ${bufferReplacement}`],
+  ["no-buffer-constructor", "deprecated", `new Buffer() ${bufferReplacement}`],
+  ["no-new-native-nonconstructor", "noNewNonconstructor", "`Symbol` cannot be called as a constructor."],
+  ["no-new-native-nonconstructor", "noNewNonconstructor", "`BigInt` cannot be called as a constructor."],
+  ["no-obj-calls", "unexpectedCall", "'Math' is not a function."],
+  ["no-obj-calls", "unexpectedCall", "'JSON' is not a function."],
+];
+
+test("lintSource renders native builtin diagnostic messages", async () => {
+  const diagnostics = await lintSource(builtinMessageSource, {
+    filename: "input.js", rules: builtinMessageRules, noConfigLookup: true,
+  });
+  expect(diagnostics.map(d => [d.ruleId, d.messageId, d.message])).toEqual(builtinMessages);
+  expect(diagnostics.every(d => d.fix === undefined && d.suggestions === undefined)).toBe(true);
+});
+
+test("Node CLI JSON renders native builtin diagnostic messages", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ez-native-messages-"));
+  try {
+    const input = join(cwd, "input.js");
+    writeFileSync(input, builtinMessageSource);
+    writeFileSync(join(cwd, "eslint.config.cjs"), `module.exports = { rules: ${JSON.stringify(builtinMessageRules)} };`);
+    const cli = resolve(__dirname, "../../js/bin/ez.js");
+    const result = spawnSync("node", [cli, "lint", "--json", "--fix", "input.js"], { cwd, encoding: "utf8" });
+    if (result.error) throw result.error;
+    expect(result.status).toBe(1);
+    const [{ diagnostics }] = JSON.parse(result.stdout);
+    expect(diagnostics.map(d => [d.ruleId, d.messageId, d.message])).toEqual(builtinMessages);
+    expect(readFileSync(input, "utf8")).toBe(builtinMessageSource);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 const cases = [
   ["eqeqeq", "if (a == b) {}", "Expected '===' and instead saw '=='."],

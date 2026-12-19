@@ -27,12 +27,12 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     switch (ctx.nodeTag(node)) {
         .call_expr, .optional_call_expr => {
             if ((std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(ctx.nodeData(node).lhs)), "Buffer"))) {
-                ctx.reportWithMessageId(node, "deprecated");
+                ctx.reportWithMessageIdAndData(node, "deprecated", &[_]@import("../../lint_context.zig").MessageDataEntry{ .{ .key = "expr", .val = (if (blk: { const __t = ctx.nodeTag(node); break :blk (__t == .call_expr or __t == .optional_call_expr); }) "Buffer()" else "new Buffer()") } });
             }
         },
         .new_expr => {
             if ((std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(ctx.nodeData(node).lhs)), "Buffer"))) {
-                ctx.reportWithMessageId(node, "deprecated");
+                ctx.reportWithMessageIdAndData(node, "deprecated", &[_]@import("../../lint_context.zig").MessageDataEntry{ .{ .key = "expr", .val = (if (blk: { const __t = ctx.nodeTag(node); break :blk (__t == .call_expr or __t == .optional_call_expr); }) "Buffer()" else "new Buffer()") } });
             }
         },
         else => {},
