@@ -1,4 +1,3 @@
-// GENERATED — do not edit. Source: tools/rule-ir-extract.js + tools/rule-codegen.js.
 // Rule: no-obj-calls
 
 const std = @import("std");
@@ -102,28 +101,26 @@ fn exprIsNonCallableGlobal(expr: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
-/// Unwrap grouping, then check if the callee is `globalThis.Math` etc.
-fn isGlobalThisCallCallee(raw_callee: NodeIndex, ctx: *const LintContext) bool {
-    var callee = raw_callee;
-    while (ctx.nodeTag(callee) == .grouping_expr) callee = ctx.nodeData(callee).lhs;
-
+/// Return the property name for a non-callable global accessed through a global object.
+fn nonCallableGlobalPropertyName(raw_callee: NodeIndex, ctx: *const LintContext) ?[]const u8 {
+    const callee = ctx.nodeSkipGrouping(raw_callee);
     switch (ctx.nodeTag(callee)) {
         .member_expr, .optional_member_expr => {
             const obj = ctx.nodeData(callee).lhs;
-            if (obj == .none) return false;
-            if (!isGlobalObjectRef(obj, ctx)) return false;
+            if (obj == .none) return null;
+            if (!isGlobalObjectRef(obj, ctx)) return null;
             const prop = ctx.tokenText(ctx.nodeMainToken(callee));
-            return isNonCallableGlobal(prop, ctx);
+            return if (isNonCallableGlobal(prop, ctx)) prop else null;
         },
-        else => return false,
+        else => return null,
     }
 }
 
 pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     const raw_callee = ctx.nodeData(node).lhs;
     if (raw_callee == .none) return;
-    if (isGlobalThisCallCallee(raw_callee, ctx)) {
-        ctx.reportWithMessageId(node, "unexpectedCall");
+    if (nonCallableGlobalPropertyName(raw_callee, ctx)) |name| {
+        ctx.reportWithMessageIdAndData(node, "unexpectedCall", &.{.{ .key = "name", .val = name }});
     }
 }
 
@@ -164,7 +161,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const is_call = (pt == .call_expr or pt == .optional_call_expr or pt == .new_expr) and
             ctx.calleeOf(parent) == ref_identifier;
         if (is_call) {
-            ctx.reportWithMessageId(parent, "unexpectedCall");
+            ctx.reportWithMessageIdAndData(parent, "unexpectedCall", &.{.{ .key = "name", .val = name }});
         }
     }
 }

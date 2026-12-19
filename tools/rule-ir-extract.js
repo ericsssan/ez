@@ -482,7 +482,7 @@ function extractHandlers(ruleObj, sourceFile, moduleConstants, defaultOptions, m
       return { handlers: [], unsupported: `unsupported compound selector: ${h.selector}` };
     }
     for (const { base, conds } of parts) {
-      expandedHandlers.push({ ...h, selector: base, syntheticConds: conds });
+      expandedHandlers.push({ ...h, selector: base, originalSelector: h.selector, syntheticConds: conds });
     }
   }
 
@@ -2607,7 +2607,7 @@ function extractNoRestrictedPropertiesRule(createFn, _ctxName) {
 // The REF_BINDING callback body then binds `idNode = ref.identifier` and
 // optionally `parent = idNode.parent`, followed by generic IR statements.
 function extractGlobalRefHandler(rawHandler, stmts, { ctxName, constants, helpers }) {
-  if (rawHandler.selector !== "Program:exit") return { ok: false };
+  if (rawHandler.originalSelector !== "Program:exit") return { ok: false };
   // Expect exactly two statements: scope binding + for-of loop.
   if (stmts.length !== 2) return { ok: false };
   const [sDecl, forStmt] = stmts;
@@ -2663,7 +2663,6 @@ function extractGlobalRefHandler(rawHandler, stmts, { ctxName, constants, helper
   const cbStmts = getFunctionBodyStatements(cb);
   if (!cbStmts) return { ok: false };
   const localsMap = new Map(); // JS identifier → IR expression
-  let nameBoundToNamesLoop = nameIdent.name;
   let cursor = 0;
   // idNode = ref.identifier
   if (cursor >= cbStmts.length || cbStmts[cursor].type !== "VariableDeclaration") return { ok: false };
@@ -2695,7 +2694,7 @@ function extractGlobalRefHandler(rawHandler, stmts, { ctxName, constants, helper
     idNodeBinding,
     refParam,
     specializedGlobalRef: true,
-    namesLoopBinding: nameBoundToNamesLoop,
+    namesLoopBinding: nameIdent.name,
   };
   const body = [];
   for (let i = cursor; i < cbStmts.length; i++) {
@@ -5985,9 +5984,7 @@ function extractReportCall(call, scope) {
       const extracted = tryExtractSuggestArray(p.value, scope);
       if (extracted) suggestions = extracted;
     } else if (k === "data") {
-      // Best-effort: drop the data on shapes we can't lower (conditional values,
-      // function calls).  Falls back to a null message — same behaviour as
-      // before message-data support landed.
+      // Keep reporting when the data contains a shape we can't lower.
       const r = extractMessageData(p.value, scope);
       if (r.ok) data = r.data;
     } else if (k === "loc") {
@@ -6115,32 +6112,45 @@ function extractMessageData(value, scope) {
     }
     const key = prop.key?.type === "Identifier" ? prop.key.name : prop.key?.value;
     if (typeof key !== "string") return { ok: false, reason: "data key must be string" };
-    const v = prop.value;
-    let ir = null;
-    if (v.type === "Literal" && typeof v.value === "string") {
-      ir = { op: "literal", value: v.value };
-    } else if (v.type === "MemberExpression" && !v.computed
-               && v.property?.type === "Identifier") {
-      const objR = extractExpr(v.object, scope);
-      if (!objR.ok) return { ok: false, reason: `data.${key}: ${objR.reason}` };
-      const propName = v.property.name;
-      if (propName === "name" || propName === "operator") {
-        ir = { op: "node-main-token-text", node: objR.expr };
-      } else if (propName === "type") {
-        ir = { op: "node-eslint-type-name", node: objR.expr };
-      }
-    } else {
-      const r = extractExpr(v, scope);
-      if (r.ok && r.expr.op === "__static_prop_name_marker__") {
-        ir = { op: "node-static-prop-name", node: r.expr.node };
-      }
-    }
+    const ir = extractMessageDataValue(prop.value, scope);
     if (!ir) {
       return { ok: false, reason: `unsupported data.${key} value` };
     }
     data.push({ key, value: ir });
   }
   return { ok: true, data };
+}
+
+function extractMessageDataValue(value, scope) {
+  if (value.type === "Literal" && typeof value.value === "string") {
+    return { op: "literal", value: value.value };
+  }
+  if (value.type === "ConditionalExpression") {
+    const cond = extractExpr(value.test, scope);
+    const then = extractMessageDataValue(value.consequent, scope);
+    const alternate = extractMessageDataValue(value.alternate, scope);
+    return cond.ok && then && alternate
+      ? { op: "ternary", cond: cond.expr, then, else: alternate }
+      : null;
+  }
+  if (value.type === "Identifier" && value.name === scope.namesLoopBinding && !scope.locals.has(value.name)) {
+    // The symbol pass visits matching references and binds their name.
+    return { op: "identifier", name: "__name__" };
+  }
+  if (value.type === "MemberExpression" && !value.computed && value.property?.type === "Identifier") {
+    const obj = extractExpr(value.object, scope);
+    if (!obj.ok) return null;
+    const propName = value.property.name;
+    if (propName === "name" || propName === "operator") {
+      return { op: "node-main-token-text", node: obj.expr };
+    }
+    if (propName === "type") return { op: "node-eslint-type-name", node: obj.expr };
+    return null;
+  }
+  const result = extractExpr(value, scope);
+  return result.ok && result.expr.op === "__static_prop_name_marker__"
+    ? { op: "node-static-prop-name", node: result.expr.node }
+    : null;
 }
 
 // Extract a fix arrow/function with body `return fixer.replaceText(<node>, "literal")`
