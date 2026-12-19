@@ -19,7 +19,7 @@ const path = require("path");
 
 const { bundleHas, bundleRulesFor } = require("./rule-loader");
 
-const BUNDLED_RULES_DIR = path.join(__dirname, "node_modules/eslint/lib/rules");
+const BUNDLED_RULES_DIR = path.join(path.dirname(require.resolve("eslint/package.json")), "lib/rules");
 
 function _toDescriptor(name, ruleModule) {
   if (!ruleModule || typeof ruleModule !== "object") return null;
