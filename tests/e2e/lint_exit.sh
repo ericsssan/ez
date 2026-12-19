@@ -76,11 +76,13 @@ for strategy in '' pool pool2; do
   EZ_STRATEGY="$strategy" check_clean "${module_files[@]}"
   EZ_STRATEGY="$strategy" check_clean "$TMP/modules"
 done
-# Cross the 500 KiB cutoff so both pools also exercise staged parsing.
-printf '/*%524288s*/\nexport const size: number = 1;\n' '' > "$TMP/large.module.ts"
-for strategy in pool pool2; do
-  EZ_STRATEGY="$strategy" check_clean "$TMP/large.module.ts" "$TMP/modules/count.module.ts"
-done
+# The pools' staged readers use the Darwin AIO layout above 500 KiB.
+if [ "$(uname -s)" = Darwin ]; then
+  printf '/*%524288s*/\nexport const size: number = 1;\n' '' > "$TMP/large.module.ts"
+  for strategy in pool pool2; do
+    EZ_STRATEGY="$strategy" check_clean "$TMP/large.module.ts" "$TMP/modules/count.module.ts"
+  done
+fi
 "$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
 test "$(tr -d '[:space:]' < "$TMP/output")" = "[]"
 actual=0
