@@ -158,6 +158,10 @@ const descriptorRuleMessages = new Map([
   ["no-explicit-any", {
     unexpectedAny: "Unexpected any. Specify a different type.",
   }],
+  // typescript-eslint at 7c9e06f669065bfb24b66c1f2bfb05ae2b512c09
+  ["no-redundant-type-constituents", {
+    literalOverridden: "{{literal}} is overridden by {{primitive}} in this union type.",
+  }],
 ]);
 
 let _nativeMessageMap = null;

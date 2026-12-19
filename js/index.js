@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { AstView, setTagNames, reset: resetView } = require("./estree-adapter");
+const { formatUnionLiterals } = require("./native-message");
 
 // ── Load native binding ──────────────────────────────────────────
 
@@ -385,6 +386,10 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
         if (pos + vlen > bytesWritten) break;
         const vBytes = new Uint8Array(_lintOutBuf, pos, vlen); pos += vlen;
         data[td.decode(kBytes)] = td.decode(vBytes);
+      }
+      if (ruleName === "no-redundant-type-constituents" && diag.messageId === "literalOverridden" && data.literalSpellings) {
+        data.literal = formatUnionLiterals(data.literalSpellings, data.primitive);
+        delete data.literalSpellings;
       }
       diag.data = data;
     }

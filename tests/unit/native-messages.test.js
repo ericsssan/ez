@@ -106,6 +106,114 @@ test("public no-array-for-each opt-in renders the Unicorn diagnostic message", a
   expect(await fixSource(source, optIn)).toEqual({ fixed: source, remaining: expected });
 });
 
+const literalOverrideRule = "no-redundant-type-constituents";
+const literalOverrideConfig = {
+  filename: "input.ts",
+  noConfigLookup: true,
+  corePlugins: [{ meta: { name: literalOverrideRule } }],
+  rules: { [literalOverrideRule]: "error" },
+};
+
+for (const [source, groups] of [
+  [`/* 😀 */ type T = (2 | 'x' | 3) | number | string;`, [
+    ["2 | 'x' | 3", "2 | 3", "number"],
+    ["2 | 'x' | 3", '"x"', "string"],
+  ]],
+  ["type T = (2 | 0x2) | number;", [["2 | 0x2", "2 | 2", "number"]]],
+  ["type T = -0x10 | -0 | 1e21 | number;", [
+    ["-0x10", "-16", "number"],
+    ["-0", "0", "number", true],
+    ["1e21", "1e+21", "number"],
+  ]],
+  ["type T = 0x10n | -0b10n | 0x100000000000000000000000000000000n | bigint;", [
+    ["0x10n", "16n", "bigint"],
+    ["-0b10n", "-2n", "bigint"],
+    ["0x100000000000000000000000000000000n", "340282366920938463463374607431768211456n", "bigint"],
+  ]],
+  [String.raw`type T = '\u0061\n' | "\uD800" | string;`, [
+    [String.raw`'\u0061\n'`, '"a\\n"', "string"],
+    [String.raw`"\uD800"`, '"\\ud800"', "string"],
+  ]],
+  [String.raw`type Literal = '\u0061'; type T = Literal | string;`, [["Literal", '"a"', "string", true]]],
+  ["type Numeric = number; type T = 0x2 | Numeric;", [["0x2", "2", "number"]]],
+  ["type A = 2; let x: A | number;", [["A", "2", "number", true]]],
+  ["type N = number; let x: 2 | N;", [["2", "2", "number"]]],
+  ["type T = (true | false) | boolean;", [["true | false", "true | false", "boolean"]]],
+  ["type T = `x${number}` | string;", [["`x${number}`", "template literal type", "string"]]],
+  ["type T = `x` | string;", [["`x`", '"x"', "string"]]],
+]) {
+  test(`public literal override messages and spans for ${source}`, async () => {
+    const diagnostics = await lintSource(source, literalOverrideConfig);
+    expect(diagnostics).toEqual(groups.map(([text, literal, primitive, useLast]) => {
+      const start = useLast ? source.lastIndexOf(text) : source.indexOf(text);
+      return {
+        ruleId: literalOverrideRule,
+        messageId: "literalOverridden",
+        message: `${literal} is overridden by ${primitive} in this union type.`,
+        severity: 2,
+        line: 1, column: start + 1, endLine: 1, endColumn: start + text.length + 1,
+        fix: undefined,
+      };
+    }));
+  });
+}
+
+test("literal override annotations use the visible type alias", async () => {
+  const source = [
+    "type A = 2;",
+    "{ type A = 'x'; let inner: A | string; }",
+    "let outer: A | number;",
+    "{ type Private = 3; }",
+    "let outside: Private | number;",
+  ].join("\n");
+  expect(await lintSource(source, literalOverrideConfig)).toEqual([
+    {
+      ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 2,
+      message: '"x" is overridden by string in this union type.',
+      line: 2, column: 28, endLine: 2, endColumn: 29, fix: undefined,
+    },
+    {
+      ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 2,
+      message: "2 is overridden by number in this union type.",
+      line: 3, column: 12, endLine: 3, endColumn: 13, fix: undefined,
+    },
+  ]);
+});
+
+test("oversized literal override data keeps a bounded diagnostic", async () => {
+  const literal = `"${"x".repeat(65536)}"`;
+  const source = `type T = ${literal} | string;`;
+  const config = { ...literalOverrideConfig, rules: { [literalOverrideRule]: "warn" } };
+  expect(await lintSource(source, config)).toEqual([{
+    ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 1,
+    message: "This literal group is overridden by string in this union type.",
+    line: 1, column: 10, endLine: 1, endColumn: 10 + literal.length, fix: undefined,
+  }]);
+});
+
+test("literal override opt-in and opaque alias controls", async () => {
+  const source = [
+    "type Flags = true | false; type Bool = Flags | boolean;",
+    "type Alias = 2; type Shadow<Alias> = Alias | number;",
+    "type Identity<T> = T; let generic: Identity<2> | number;",
+    "import type { Remote } from './remote'; let imported: Remote | number;",
+    "type UnknownUse = Missing | number;",
+    "type UnknownTemplate = `x${Missing}` | string;",
+    "type PlainStringTemplate = `${string}` | string;",
+  ].join("\n");
+  expect(await lintSource(source, literalOverrideConfig)).toEqual([]);
+  expect(await lintSource("type T = 2 | number;", {
+    ...literalOverrideConfig, rules: { [literalOverrideRule]: "off" },
+  })).toEqual([]);
+  const [intersection] = await lintSource("type T = 2 & number;", literalOverrideConfig);
+  expect(intersection).toMatchObject({
+    messageId: "primitiveOverridden", column: 14, endColumn: 20, fix: undefined,
+  });
+  const topType = await lintSource("type T = any | 2 | number;", literalOverrideConfig);
+  expect(topType.map(d => d.messageId)).toEqual(["overrides", "literalOverridden"]);
+  expect(topType[1].message).toBe("2 is overridden by number in this union type.");
+});
+
 const cases = [
   ["eqeqeq", "if (a == b) {}", "Expected '===' and instead saw '=='."],
   ["eqeqeq", "if (typeof a != 'string') {}", "Expected '!==' and instead saw '!='."],
