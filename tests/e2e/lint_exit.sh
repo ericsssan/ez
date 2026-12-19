@@ -46,7 +46,8 @@ check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
 
-printf '%s\n' 'function four(a,b,c,d) { return d; }' 'function five(a,b,c,d,e) { return e; }' > "$TMP/max-params.js"
+printf '%s\n' 'function four(a,b,c,d) { return d; }' 'function five(a,b,c,d,e) { return e; }' \
+  'function three(a,b,c) { return c; }' > "$TMP/max-params.js"
 check_max_params() {
   local option=$1 expected_status=$2 expected_lines=$3
   printf '{"rules":{"max-params":["error",%s]}}\n' "$option" > "$TMP/ez.config.json"
@@ -69,7 +70,16 @@ check_max_params '{"max":4e0,"maximum":3.0}' 1 1,2
 check_max_params '{"max":4e0,"maximum":0.0}' 1 2
 check_max_params '{"maximum":0e0}' 0 ''
 check_max_params 4.5 1 1,2
-check_max_params -4e0 1 1,2
+for limit in -4 -4.0 -4e0; do
+  check_max_params "$limit" 1 1,2
+  check_max_params "{\"max\":$limit}" 1 1,2
+  check_max_params "{\"maximum\":$limit}" 1 1,2
+done
+check_max_params 0 1 1,2,3
+check_max_params '{"max":0}' 1 1,2,3
+check_max_params '{"maximum":0,"max":0}' 1 1,2,3
+check_max_params '{"maximum":-4,"max":4}' 1 2
+check_max_params '{"maximum":0,"max":-4}' 0 ''
 check_max_params 4e10 0 ''
 
 for target in "$TMP/decorators/class.ts" "$TMP/decorators"; do

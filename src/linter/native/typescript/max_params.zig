@@ -81,7 +81,10 @@ fn readLimit(value: ?std.json.Value) ?u32 {
     const limit = value orelse return null;
     const max_count = std.math.maxInt(u32);
     // Parameter counts cannot exceed u32. Saturate limits beyond that range.
-    if (limit == .integer) return std.math.cast(u32, @max(0, limit.integer)) orelse max_count;
+    if (limit == .integer) {
+        if (limit.integer < 0) return null;
+        return std.math.cast(u32, limit.integer) orelse max_count;
+    }
     const number = switch (limit) {
         .float => limit.float,
         .number_string => std.fmt.parseFloat(f64, limit.number_string) catch return null,
