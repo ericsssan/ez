@@ -15,7 +15,7 @@ const INDEX = path.resolve(__dirname, "../../js/index.js");
 function lintInChild(rules) {
   const child = `
     const { lintSource } = require(${JSON.stringify(API)});
-    lintSource("var m = 1;", { rules: ${JSON.stringify(rules)} })
+    lintSource("var m = 1;", ${JSON.stringify({ noConfigLookup: true, rules })})
       .then(d => console.log(JSON.stringify(d.map(x => x.ruleId).sort())));
   `;
   const r = spawnSync(process.execPath, ["-e", child], { encoding: "utf8", timeout: 30_000 });
@@ -33,7 +33,8 @@ test("a native rule does not clobber the AST the JS rules walk", () => {
 }, 40_000);
 
 test("every core rule on a one-line file returns", () => {
-  expect(lintInChild({})).toContain("no-unused-vars");
+  // Omitting rules enables the core defaults. An explicit empty map enables none.
+  expect(lintInChild()).toContain("no-unused-vars");
 }, 40_000);
 
 test("parseSourceLean does not clobber a live AstView from parseSource", () => {
