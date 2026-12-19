@@ -69,6 +69,7 @@ Commands:
 Options:
   --fix             Apply autofixes (lint --fix, check --fix)
   --config, -c      Path to config file
+  --ts-project      Use TypeScript 7.1.2 for the experimental lint pilot
   --json            Output JSON
   --help, -h        Show help
   --version, -v     Show version
@@ -84,12 +85,13 @@ Examples:
 
 // ── Shared arg parser ───────────────────────────────────────────
 
-function parseArgs(cmdArgs, usageExit = 1) {
+function parseArgs(cmdArgs, usageExit = 1, allowTsProject = false) {
   const targets = [];
   let applyFix = false;
   let checkOnly = false;
   let configFile = null;
   let formatJson = false;
+  let tsProject = null;
 
   for (let i = 0; i < cmdArgs.length; i++) {
     const arg = cmdArgs[i];
@@ -106,24 +108,32 @@ function parseArgs(cmdArgs, usageExit = 1) {
       configFile = arg.slice(9);
       if (!configFile) { console.error("--config: expected config path"); process.exit(usageExit); }
     }
+    else if (allowTsProject && (arg === "--ts-project" || arg.startsWith("--ts-project="))) {
+      tsProject = arg === "--ts-project" ? cmdArgs[++i] : arg.slice("--ts-project=".length);
+      if (!tsProject || tsProject.startsWith("-")) {
+        console.error("--ts-project: expected tsconfig path");
+        process.exit(usageExit);
+      }
+    }
     else if (arg === "--json" || arg === "--format=json") formatJson = true;
     else if (arg === "--help" || arg === "-h") return { help: true };
     else if (!arg.startsWith("-")) targets.push(arg);
     else { console.error(`Unknown option: ${arg}`); process.exit(usageExit); }
   }
-  return { targets, applyFix, checkOnly, configFile, formatJson };
+  return { targets, applyFix, checkOnly, configFile, formatJson, tsProject };
 }
 
 // ── ez lint ─────────────────────────────────────────────────────
 
 function runLint(cmdArgs) {
-  const opts = parseArgs(cmdArgs, 2);
+  const opts = parseArgs(cmdArgs, 2, true);
   if (opts.help) {
     console.log(`Usage: ez lint [options] <paths...>
 
 Options:
   --fix             Apply autofixes
   --config, -c      Path to eslint.config.js
+  --ts-project      Path to tsconfig for experimental no-floating-promises
   --json            Output JSON
 `);
     return;
@@ -135,6 +145,13 @@ Options:
 
   const config = {};
   if (opts.configFile) config.configFile = opts.configFile;
+  if (opts.tsProject) {
+    if (process.versions.bun || opts.applyFix) {
+      console.error("ez lint: --ts-project requires Node.js and cannot be combined with --fix");
+      process.exit(2);
+    }
+    config.tsProject = opts.tsProject;
+  }
 
   (async () => {
     try {
