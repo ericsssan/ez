@@ -9116,17 +9116,18 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportWithMessageId(node_idx, message_id);
             return;
         };
-        self.diagnostics.append(self.allocator, .{
+        self.diagnostics.appendAssumeCapacity(.{
             .rule_index = self.current_rule_index,
             .span = self.nodeSpan(node_idx),
             .severity = self.severity_override orelse .warning,
             .message_id = message_id,
             .message_data = data_copy,
-        }) catch {};
+        });
     }
 
     pub fn reportSpanWithMessageIdAndData(
@@ -9135,17 +9136,18 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportSpanWithMessageId(span, message_id);
             return;
         };
-        self.diagnostics.append(self.allocator, .{
+        self.diagnostics.appendAssumeCapacity(.{
             .rule_index = self.current_rule_index,
             .span = span,
             .severity = self.severity_override orelse .warning,
             .message_id = message_id,
             .message_data = data_copy,
-        }) catch {};
+        });
     }
 
     /// Duplicate the data slice + each entry's val into the lint arena so
@@ -15263,4 +15265,42 @@ fn nlpBaseTen(text: []const u8) bool {
 
     return raw_mag != stored_mag or
         !std.mem.eql(u8, raw_coeff[0..raw_coeff_len], stored_coeff[0..stored_coeff_len]);
+}
+
+
+test "diagnostic data append capacity failure" {
+    inline for (.{ false, true }) |by_span| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
+        defer diagnostics.deinit(failing.allocator());
+        const ctx: LintContext = .{ .ast = undefined, .semantic = undefined, .diagnostics = &diagnostics, .allocator = failing.allocator() };
+        const data = [_]MessageDataEntry{.{ .key = "name", .val = "value" }};
+        if (by_span) ctx.reportSpanWithMessageIdAndData(.{ .start = 0, .end = 1 }, "message", &data)
+        else ctx.reportWithMessageIdAndData(@enumFromInt(0), "message", &data);
+        try std.testing.expectEqual(@as(usize, 0), diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), failing.allocated_bytes);
+    }
+}
+
+test "diagnostic data append success" {
+    const allocator = std.testing.allocator;
+    var lex = try parser.Lexer.tokenize(allocator, "x;");
+    defer lex.deinit(allocator);
+    var tree = try parser.Parser.parse(allocator, "x;", lex.tokens.slice());
+    defer tree.deinit(allocator);
+    inline for (.{ false, true }) |by_span| {
+        var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
+        defer diagnostics.deinit(allocator);
+        defer for (diagnostics.items) |diag| {
+            for (diag.message_data.?) |entry| allocator.free(entry.val);
+            allocator.free(diag.message_data.?);
+        };
+        const ctx: LintContext = .{ .ast = &tree, .semantic = undefined, .diagnostics = &diagnostics, .allocator = allocator };
+        const data = [_]MessageDataEntry{.{ .key = "name", .val = "value" }};
+        if (by_span) ctx.reportSpanWithMessageIdAndData(.{ .start = 0, .end = 1 }, "message", &data)
+        else ctx.reportWithMessageIdAndData(@enumFromInt(0), "message", &data);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+        try std.testing.expectEqualStrings("value", diagnostics.items[0].message_data.?[0].val);
+        try std.testing.expect(diagnostics.items[0].message_data.?[0].val.ptr != data[0].val.ptr);
+    }
 }
