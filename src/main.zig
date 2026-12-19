@@ -60,15 +60,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, arg, "--config=")) {
             config_path = arg["--config=".len..];
         } else if (std.mem.eql(u8, arg, "--config")) {
-            try stdout.print("Use --config=<path> (with =)\n", .{});
-            std.process.exit(1);
+            std.debug.print("Use --config=<path> (with =)\n", .{});
+            std.process.exit(2);
         } else if (std.mem.startsWith(u8, arg, "--rule=")) {
             rule_filter = arg["--rule=".len..];
         } else if (std.mem.eql(u8, arg, "--rule")) {
             arg_i += 1;
             if (arg_i >= args.len) {
-                try stdout.print("--rule: expected rule name\n", .{});
-                std.process.exit(1);
+                std.debug.print("--rule: expected rule name\n", .{});
+                std.process.exit(2);
             }
             rule_filter = args[arg_i];
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -81,15 +81,20 @@ pub fn main(init: std.process.Init) !void {
             try stdout.print("Unknown option: {s}\n", .{arg});
             try stdout.print(usage_text, .{});
             try stdout.flush();
-            std.process.exit(1);
+            std.process.exit(2);
         }
     }
 
 
     // ── Lint mode: multi-file support ────────────────────────
+    if (lint_mode and config_path != null and (rule_filter != null or no_config)) {
+        std.debug.print("ez: --config cannot be combined with --rule or --no-config\n", .{});
+        std.process.exit(2);
+    }
     if (file_paths.items.len == 0) {
         try stdout.print(usage_text, .{});
         try stdout.flush();
+        if (lint_mode) std.process.exit(2);
         return;
     }
 
