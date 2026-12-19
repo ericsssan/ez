@@ -29,6 +29,7 @@ const { renderNativeMessage } = require("./native-message");
 // ── Constants ───────────────────────────────────────────────────
 
 const SKIP_PLUGINS = new Set([]);
+const FLOATING_PROMISES = "no-floating-promises";
 
 // ── Config resolution ───────────────────────────────────────────
 
@@ -221,6 +222,12 @@ async function _resolveConfigImpl(config = {}) {
       nativeRuleObj[name] = opts && opts.length > 0 ? [sev, ...opts] : sev;
     }
   }
+  const projectRuleSeverity = config.tsProject && nativeRules.has(FLOATING_PROMISES)
+    ? ruleSeverities[FLOATING_PROMISES] || (!hasConfiguredRules && nativeRules.get(FLOATING_PROMISES).defaultSeverity)
+    : 0;
+  const projectNativeConfig = projectRuleSeverity ? buildNativeConfig({
+    rules: { ...nativeRuleObj, [FLOATING_PROMISES]: projectRuleSeverity },
+  }) : null;
   const nativeConfig = Object.keys(nativeRuleObj).length > 0
     ? buildNativeConfig({ rules: nativeRuleObj })
     : null;
@@ -238,6 +245,7 @@ async function _resolveConfigImpl(config = {}) {
 
   return {
     jsPlugins, nativeConfig, ruleSeverities, ruleOptions, ruleConfig, cwd, languageSettings,
+    projectRuleSeverity, projectNativeConfig,
     // The bun CLI warns about custom parsers once on its main thread.
     warnCustomParser: config.warnCustomParser !== false,
   };
@@ -506,9 +514,9 @@ function applyFixes(source, fixes) {
 
 // ── Core lint logic (single file) ───────────────────────────────
 
-function _lintOne(filePath, resolved) {
+function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
   const tagNames = getTagNames();
-  const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
+  const { jsPlugins, ruleConfig, ruleSeverities } = resolved;
 
   // Parse with the settings ESLint would use, and run rules with the same.
   const { parser, ...parseOptions } = _parseSettingsFor(filePath, resolved);
@@ -618,15 +626,38 @@ async function lint(targets, config = {}) {
     ? [...targetList].sort()
     : discoverFiles(targetList).paths.sort();
   const results = [];
-  for (const file of files) {
-    try {
-      const { diagnostics } = _lintOne(file, resolved);
+  let project;
+  try {
+    for (const file of files) {
+      const lang = resolved.projectRuleSeverity ? detectLang(file) : LANG.js;
+      const useProject = lang === LANG.ts || lang === LANG.tsx;
+      if (useProject && !project) {
+        if (resolved.ruleOptions[FLOATING_PROMISES]?.some(option => Object.keys(option ?? {}).length > 0)) {
+          throw new Error("--ts-project requires default no-floating-promises options");
+        }
+        project = await require("./ts-project-checker").openProject(path.resolve(resolved.cwd, config.tsProject));
+      }
+      let linted;
+      try {
+        linted = _lintOne(file, resolved, useProject ? resolved.projectNativeConfig : undefined);
+      } catch (e) {
+        results.push({ file, diagnostics: [{ ruleId: null, message: `Parse error: ${e.message}`, severity: 2, line: 0, column: 0 }] });
+        continue;
+      }
+      let { diagnostics } = linted;
+      const { ast } = linted;
+      if (useProject && !ast.parseError) {
+        const { reports, suppressed } = project.check(file, ast, diagnostics, resolved.projectRuleSeverity);
+        diagnostics = diagnostics.filter(d => d.ruleId !== FLOATING_PROMISES || !suppressed(d.line));
+        diagnostics.push(...reports.map(_fromNativeDiag));
+        diagnostics.sort((a, b) => (a.line - b.line) || (a.column - b.column));
+      }
       if (diagnostics.length > 0 || config.includeClean) {
         results.push({ file, diagnostics });
       }
-    } catch (e) {
-      results.push({ file, diagnostics: [{ ruleId: null, message: `Parse error: ${e.message}`, severity: 2, line: 0, column: 0 }] });
     }
+  } finally {
+    project?.close();
   }
   return results;
 }
