@@ -3797,17 +3797,22 @@ function extractReportShape(expr, nodeParam) {
   if (expr.arguments.length !== 1 || expr.arguments[0].type !== "ObjectExpression") return null;
   let messageId = null;
   let nodeOk = false;
+  let data;
   for (const p of expr.arguments[0].properties) {
     if (p.type !== "Property") continue;
     const k = p.key?.type === "Identifier" ? p.key.name : p.key?.value;
     if (k === "messageId") {
       if (p.value?.type === "Literal" && typeof p.value.value === "string") messageId = p.value.value;
+    } else if (k === "data") {
+      const scope = { nodeParamName: nodeParam, locals: new Map(), helpers: {}, constants: {} };
+      const extracted = extractMessageData(p.value, scope);
+      if (extracted.ok) data = extracted.data;
     } else if (k === "node") {
       if (p.value?.type === "Identifier" && p.value.name === nodeParam) nodeOk = true;
     }
   }
   if (!messageId || !nodeOk) return null;
-  return { messageId };
+  return { messageId, ...(data && { data }) };
 }
 
 function arraysEqual(a, b) {
@@ -3859,7 +3864,7 @@ function extractReportIfHelper(fn) {
   const scope = { ctxName: null, nodeParamName: paramName, locals: new Map(), helpers: {}, constants: {} };
   const condR = extractExpr(ifStmt.test, scope);
   if (!condR.ok) return null;
-  return { kind: "report-if", param: paramName, cond: condR.expr, messageId: info.messageId };
+  return { kind: "report-if", param: paramName, cond: condR.expr, ...info };
 }
 
 // Recognize a local helper of shape:
@@ -3927,7 +3932,7 @@ function extractDirectReportHelper(fn) {
   if (!body || body.length !== 1 || body[0].type !== "ExpressionStatement") return null;
   const info = extractReportShape(body[0].expression, paramName);
   if (!info) return null;
-  return { kind: "direct-report", param: paramName, messageId: info.messageId };
+  return { kind: "direct-report", param: paramName, ...info };
 }
 
 // Recognize the "source slice between a call's parentheses" helper used by
@@ -5396,26 +5401,21 @@ function extractStatement(stmt, scope) {
     }
     if (e.type !== "CallExpression") return { ok: false, reason: `unsupported ExpressionStatement: ${e.type}` };
     const callee = e.callee;
-    // Inline a user-local direct-report helper: `<NAME>(ARG)` → report(ARG, msg)
-    if (callee.type === "Identifier" && scope.helpers?.[callee.name]?.kind === "direct-report") {
-      if (e.arguments.length !== 1) return { ok: false, reason: "direct-report helper call must have 1 arg" };
+    // Inline a single-node report helper, including any template data.
+    const helper = callee.type === "Identifier" && scope.helpers?.[callee.name];
+    if (helper?.kind === "direct-report" || helper?.kind === "report-if") {
+      if (e.arguments.length !== 1) return { ok: false, reason: `${helper.kind} helper call must have 1 arg` };
       const argR = extractExpr(e.arguments[0], scope);
       if (!argR.ok) return argR;
-      const h = scope.helpers[callee.name];
-      return { ok: true, stmts: [{ op: "report", node: argR.expr, messageId: h.messageId }] };
-    }
-    // Inline a user-local report-if helper: `<NAME>(ARG)` → if (COND[node←ARG]) { report(ARG, msg) }
-    if (callee.type === "Identifier" && scope.helpers?.[callee.name]?.kind === "report-if") {
-      if (e.arguments.length !== 1) return { ok: false, reason: "report-if helper call must have 1 arg" };
-      const argR = extractExpr(e.arguments[0], scope);
-      if (!argR.ok) return argR;
-      const h = scope.helpers[callee.name];
-      const cond = substituteNodeRef(h.cond, argR.expr);
-      return { ok: true, stmts: [{
-        op: "if",
-        cond,
-        then: [{ op: "report", node: argR.expr, messageId: h.messageId }],
-      }] };
+      const report = { op: "report", node: argR.expr, messageId: helper.messageId };
+      if (helper.data) {
+        report.data = helper.data.map(({ key, value }) => ({
+          key, value: substituteNodeRef(value, argR.expr),
+        }));
+      }
+      if (helper.kind === "direct-report") return { ok: true, stmts: [report] };
+      const cond = substituteNodeRef(helper.cond, argR.expr);
+      return { ok: true, stmts: [{ op: "if", cond, then: [report] }] };
     }
     // Inline a generic helper: substitute each param marker with the
     // corresponding call arg throughout the helper's pre-extracted IR stmts.

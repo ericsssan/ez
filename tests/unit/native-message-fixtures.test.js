@@ -34,8 +34,8 @@ function checkHydration(native, hydrated, filename) {
 // binding registry, but exercises only reports reached with default options
 // in these files. The public API currently hydrates core templates, so
 // diagnostics using fallback labels and suggestion messages are outside the
-// placeholder check. This is a regression test, not the full audit in #19.
-for (const fixture of ["react-dom.js", "app-render.tsx"]) {
+// placeholder check. A template can interpolate literal braces from the source.
+for (const fixture of ["react-dom.js", "app-render.tsx", "jquery.js"]) {
   test(`registered native rules hydrate messages on ${fixture}`, async () => {
     const names = [...getNativeRules().keys()];
     assert.ok(names.length > 0, "native rule registry is empty");
@@ -69,3 +69,58 @@ test("hydration preserves placeholder-shaped text in native message data", async
   assert.ok(checkHydration(native[0], hydrated[0], "<input>"));
   assert.equal(hydrated[0].message, "Expected object keys to be in ascending order. 'z' should be before '{{prevName}}'.");
 });
+
+const publicCases = [
+  ["logical-assignment-operators", "let x; x = x || a; x && (x = b); x = x ?? c;", [
+    ["assignment", "Assignment (=) can be replaced with operator assignment (||=)."],
+    ["logical", "Logical expression can be replaced with an assignment (&&=)."],
+    ["assignment", "Assignment (=) can be replaced with operator assignment (??=)."],
+  ]],
+  ["logical-assignment-operators", "let x; if (x) x = a; if (!x) x = b; if (x == null) x = c;", [
+    ["if", "'if' statement can be replaced with a logical operator assignment with operator &&=."],
+    ["if", "'if' statement can be replaced with a logical operator assignment with operator ||=."],
+    ["if", "'if' statement can be replaced with a logical operator assignment with operator ??=."],
+  ], ["always", { enforceForIfStatements: true }]],
+  ["logical-assignment-operators", "let x; x ??= y;", [
+    ["unexpected", "Unexpected logical operator assignment (??=) shorthand."],
+  ], ["never"]],
+  ["consistent-this", "let self; let that = this; let alias; alias = this; alias = 1;", [
+    ["aliasNotAssignedToThis", "Designated alias 'self' is not assigned to 'this'."],
+    ["unexpectedAlias", "Unexpected alias 'that' for 'this'."],
+    ["aliasNotAssignedToThis", "Designated alias 'alias' is not assigned to 'this'."],
+  ], ["self", "alias"]],
+  ["consistent-this", String.raw`const \u0078 = this;`, [
+    ["unexpectedAlias", "Unexpected alias 'x' for 'this'."],
+  ]],
+  ["no-bitwise", "let value = ~mask; value >>>= 2; value = value & mask;", [
+    ["unexpected", "Unexpected use of '~'."],
+    ["unexpected", "Unexpected use of '>>>='."],
+    ["unexpected", "Unexpected use of '&'."],
+  ]],
+  ["array-callback-return", "xs.filter(function keep(x) { if (x) return true; }); xs.map(() => {});", [
+    ["expectedAtEnd", "Array.prototype.filter() expects a value to be returned at the end of function 'keep'."],
+    ["expectedInside", "Array.prototype.map() expects a return value from arrow function."],
+  ]],
+  ["array-callback-return", String.raw`xs.filter(function \u0066(x) { if (x) return true; });`, [
+    ["expectedAtEnd", "Array.prototype.filter() expects a value to be returned at the end of function 'f'."],
+  ]],
+  ["array-callback-return", "Array.from(xs, function pick() { return; }); Array.fromAsync(xs, async () => {});", [
+    ["expectedReturnValue", "Array.from() expects a return value from function 'pick'."],
+    ["expectedInside", "Array.fromAsync() expects a return value from async arrow function."],
+  ]],
+  ["array-callback-return", "xs.forEach(x => x); xs.forEach(function visit(x) { return x; });", [
+    ["expectedNoReturnValue", "Array.prototype.forEach() expects no useless return value from arrow function."],
+    ["expectedNoReturnValue", "Array.prototype.forEach() expects no useless return value from function 'visit'."],
+  ], [{ checkForEach: true }]],
+  ["no-loop-func", String.raw`for (var \u0069 = 0, j = 0; \u0069 < 5; \u0069++, j++) callbacks.push(() => j + \u0069 + j);`, [
+    ["unsafeRefs", "Function declared in a loop contains unsafe references to variable(s) 'j', 'i'."],
+  ]],
+];
+
+for (const [rule, source, expected, options = []] of publicCases) {
+  test(`public hydration renders ${rule} data from ${source}`, async () => {
+    const diagnostics = await lintSource(source, { rules: { [rule]: ["error", ...options] }, noConfigLookup: true });
+    assert.deepEqual(diagnostics.map(({ ruleId, messageId, message }) => [ruleId, messageId, message]),
+      expected.map(([messageId, message]) => [rule, messageId, message]));
+  });
+}

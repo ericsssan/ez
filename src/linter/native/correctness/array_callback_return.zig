@@ -2,10 +2,7 @@
 // Rule: array-callback-return
 // Source rule: tests/conformance/eslint/lib/rules/array-callback-return.js
 //
-// The JS runner misses arrow cases because arrow_fn never emits CODEPATH_START.
-// This native port handles arrows directly, and also covers the simple fn_expr
-// patterns (empty block / bare return) to avoid regression when taking over the rule.
-// "expectedAtEnd" for fn_expr (partial returns, needs CFG reachability) is skipped.
+// The native port checks arrow functions and function expressions using AST return analysis.
 
 const std = @import("std");
 const ast = @import("es_parser").ast;
@@ -362,6 +359,22 @@ fn functionBody(node: NodeIndex, tag: Node.Tag, ctx: *const LintContext) NodeInd
     };
 }
 
+fn reportCallback(ctx: *const LintContext, span: Span, message_id: []const u8, callback: NodeIndex, method: []const u8) void {
+    const is_static = std.mem.eql(u8, method, "from") or std.mem.eql(u8, method, "fromAsync");
+    const prefix = if (is_static) "Array." else "Array.prototype.";
+    const full_method = std.fmt.allocPrint(ctx.allocator, "{s}{s}", .{ prefix, method }) catch {
+        ctx.reportSpanWithMessageId(span, message_id);
+        return;
+    };
+    defer ctx.allocator.free(full_method);
+    const description = ctx.functionDescription(callback, false);
+    defer if (description.owned) ctx.allocator.free(description.text);
+    ctx.reportSpanWithMessageIdAndData(span, message_id, &.{
+        .{ .key = "arrayMethodName", .val = full_method },
+        .{ .key = "name", .val = description.text },
+    });
+}
+
 pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     const tag = ctx.nodeTag(node);
 
@@ -389,7 +402,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         if (is_foreach) {
             if (!(allow_void and isVoidExpr(body, ctx))) {
                 const head = arrowHeadSpan(node, ctx);
-                ctx.reportSpanWithMessageId(head, "expectedNoReturnValue");
+                reportCallback(ctx, head, "expectedNoReturnValue", node, method_name);
             }
         }
         // Non-forEach expression body always returns — no violation.
@@ -414,13 +427,13 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
             // forEach with checkForEach=true: any return with a value is a violation.
             if (arg != .none) {
                 if (!(allow_void and isVoidExpr(arg, ctx))) {
-                    ctx.reportWithMessageId(ni, "expectedNoReturnValue");
+                    reportCallback(ctx, ctx.nodeSpan(ni), "expectedNoReturnValue", node, method_name);
                 }
             }
         } else {
             // Non-forEach: bare return without value is a violation (unless allowImplicit).
             if (arg == .none and !allow_implicit) {
-                ctx.reportWithMessageId(ni, "expectedReturnValue");
+                reportCallback(ctx, ctx.nodeSpan(ni), "expectedReturnValue", node, method_name);
             }
         }
     }
@@ -431,7 +444,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         if (!statementAlwaysReturns(last, ctx)) {
             const head = functionHeadSpan(node, tag, ctx);
             const msg = if (has_any_return) "expectedAtEnd" else "expectedInside";
-            ctx.reportSpanWithMessageId(head, msg);
+            reportCallback(ctx, head, msg, node, method_name);
         }
     }
 }
