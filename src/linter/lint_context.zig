@@ -9553,7 +9553,14 @@ pub const LintContext = struct {
             if (!allow_keywords and dotNotationIsKeyword(value)) return;
             const allow_pattern = self.getOptionString("allowPattern") orelse "";
             if (allow_pattern.len > 0 and self.regexPatternMatches(allow_pattern, "u", value)) return;
-            self.reportWithMessageId(key, "useDot");
+            // The accepted identifier characters need no escaping in JSON.
+            const quoted = if (ktag == .string_literal)
+                std.fmt.allocPrint(self.allocator, "\"{s}\"", .{value}) catch null
+            else
+                null;
+            defer if (quoted) |buf| self.allocator.free(buf);
+            const formatted = quoted orelse self.ast.tokenText(main);
+            self.reportWithMessageIdAndData(key, "useDot", &.{.{ .key = "key", .val = formatted }});
             return;
         }
         // Non-computed `a.kw`: only an issue when keywords are disallowed.
@@ -9562,7 +9569,8 @@ pub const LintContext = struct {
         const prop = data.rhs;
         if (prop == .none) return;
         const name = self.ast.tokenText(self.ast.nodeMainToken(prop));
-        if (dotNotationIsKeyword(name)) self.reportWithMessageId(prop, "useBrackets");
+        if (dotNotationIsKeyword(name))
+            self.reportWithMessageIdAndData(prop, "useBrackets", &.{.{ .key = "key", .val = name }});
     }
 
     /// id-match: every Identifier / PrivateIdentifier must match the configured
@@ -10071,11 +10079,11 @@ pub const LintContext = struct {
             _ = former;
             const diff = if (gidx > sidx) gidx - sidx else sidx - gidx;
             if (diff > 1) {
-                self.gapReport(latter, "notGrouped");
+                self.reportSpanWithMessageId(self.gapHeadSpan(latter), "notGrouped");
             } else if ((std.mem.eql(u8, order, "getBeforeSet") and gidx > sidx) or
                 (std.mem.eql(u8, order, "setBeforeGet") and gidx < sidx))
             {
-                self.gapReport(latter, "invalidOrder");
+                self.reportSpanWithMessageId(self.gapHeadSpan(latter), "invalidOrder");
             }
         }
     }
@@ -10114,7 +10122,7 @@ pub const LintContext = struct {
         }
         return null;
     }
-    fn gapReport(self: *const LintContext, latter: NodeIndex, message_id: []const u8) void {
+    fn gapHeadSpan(self: *const LintContext, latter: NodeIndex) Span {
         // loc = getFunctionHeadLoc: [accessor start (incl static/get/set), params `(`).
         const main = self.ast.nodeMainToken(latter);
         var start_tok = main;
@@ -10128,8 +10136,7 @@ pub const LintContext = struct {
         // `]` and any parens within the key, e.g. `get [f(a)]()`).
         const key_last = self.nodeLastToken(self.gapKeyNode(latter));
         const open_paren = self.tokenAfterMatchingPunct(key_last, "(");
-        const head = Span{ .start = self.ast.tokenStart(start_tok), .end = self.ast.tokenStart(open_paren) };
-        self.reportSpanWithMessageId(head, message_id);
+        return .{ .start = self.ast.tokenStart(start_tok), .end = self.ast.tokenStart(open_paren) };
     }
 
     /// no-setter-return: a `return <value>;` inside a setter (accessor or
@@ -10298,7 +10305,7 @@ pub const LintContext = struct {
                     if (mode == 1 and self.classMemberIsStatic(mj)) continue;
                     if (mode == 2 and !self.classMemberIsStatic(mj)) continue;
                     if (!self.gapKeysEqual(mi, mj)) continue;
-                    self.gapReport(mj, msg_no_getter);
+                    self.apReport(mj, msg_no_getter, "setter");
                 }
             }
             // Report getters without a setter.
@@ -10310,10 +10317,51 @@ pub const LintContext = struct {
                     if (mode == 1 and self.classMemberIsStatic(mj)) continue;
                     if (mode == 2 and !self.classMemberIsStatic(mj)) continue;
                     if (!self.gapKeysEqual(mi, mj)) continue;
-                    self.gapReport(mj, msg_no_setter);
+                    self.apReport(mj, msg_no_setter, "getter");
                 }
             }
         }
+    }
+    fn apReport(self: *const LintContext, member: NodeIndex, message_id: []const u8, kind: []const u8) void {
+        const head = self.gapHeadSpan(member);
+        const key_node = self.gapKeyNode(member);
+        const key = self.nodeSkipGrouping(key_node);
+        const key_tag = self.nodeTag(key);
+        const tag = self.nodeTag(member);
+        const raw = self.sourceText(key);
+        const computed = tag == .computed_getter_def or tag == .computed_setter_def or
+            (tag == .ts_method_signature and std.mem.eql(u8, self.ast.tokenText(self.ast.nodeMainToken(key_node) -| 1), "["));
+        const is_identifier = !computed and (key_tag == .identifier or key_tag == .property_ident);
+        const is_private = is_identifier and std.mem.startsWith(u8, raw, "#");
+        const prefix = if (self.classMemberIsStatic(member)) "static " else "";
+
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
+        const identifier = if (is_private)
+            self.tokenText(self.nodeMainToken(key) + 1)
+        else if (is_identifier)
+            raw
+        else
+            "";
+        const display = self.identifierForDisplay(identifier);
+        defer if (display.storage) |storage| self.allocator.free(storage);
+        const name = if (is_identifier) display.text else switch (key_tag) {
+            .string_literal, .template_literal => blk: {
+                const inner = self.nodeStaticKeyValue(key) orelse break :blk null;
+                break :blk decodeJsStringLiteral(alloc, inner) catch inner;
+            },
+            .bigint_literal => raw[0 .. raw.len - 1],
+            .boolean_literal => raw,
+            else => self.nodeStaticKeyValue(key),
+        };
+        const description = if (is_private)
+            std.fmt.allocPrint(alloc, "{s}private {s} #{s}", .{ prefix, kind, display.text })
+        else if (name != null or tag == .ts_method_signature)
+            std.fmt.allocPrint(alloc, "{s}{s} '{s}'", .{ prefix, kind, name orelse "null" })
+        else
+            std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, kind });
+        self.reportSpanWithMessageIdAndData(head, message_id, &.{.{ .key = "name", .val = description catch kind }});
     }
     fn apCheckDescriptor(
         self: *const LintContext,

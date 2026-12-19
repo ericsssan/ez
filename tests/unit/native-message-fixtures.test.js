@@ -14,6 +14,8 @@ function checkHydration(native, hydrated, filename) {
   assert.equal(hydrated.messageId, native.messageId, location);
   assert.equal(hydrated.line, native.line, location);
   assert.equal(hydrated.column, native.col + 1, location);
+  assert.equal(hydrated.endLine, native.endLine, location);
+  assert.equal(hydrated.endColumn, native.endCol + 1, location);
   assert.deepEqual(hydrated.fix, native.fix, location);
 
   const template = getNativeMessageTemplate(native.ruleName, native.messageId);
@@ -35,7 +37,7 @@ function checkHydration(native, hydrated, filename) {
 // in these files. The public API currently hydrates core templates, so
 // diagnostics using fallback labels and suggestion messages are outside the
 // placeholder check. A template can interpolate literal braces from the source.
-for (const fixture of ["react-dom.js", "app-render.tsx", "jquery.js"]) {
+for (const fixture of ["react-dom.js", "app-render.tsx", "jquery.js", "lodash.js"]) {
   test(`registered native rules hydrate messages on ${fixture}`, async () => {
     const names = [...getNativeRules().keys()];
     assert.ok(names.length > 0, "native rule registry is empty");
@@ -115,11 +117,43 @@ const publicCases = [
   ["no-loop-func", String.raw`for (var \u0069 = 0, j = 0; \u0069 < 5; \u0069++, j++) callbacks.push(() => j + \u0069 + j);`, [
     ["unsafeRefs", "Function declared in a loop contains unsafe references to variable(s) 'j', 'i'."],
   ]],
+  ["dot-notation", "item['value']; item?.[`other`]; item[true]; item[null];", [
+    ["useDot", '["value"] is better written in dot notation.'],
+    ["useDot", "[`other`] is better written in dot notation."],
+    ["useDot", "[true] is better written in dot notation."],
+    ["useDot", "[null] is better written in dot notation."],
+  ]],
+  ["dot-notation", "item.class; item['class'];", [
+    ["useBrackets", ".class is a syntax error."],
+  ], [{ allowKeywords: false }]],
+  ["accessor-pairs", String.raw`class C {
+    set ngIf(value) {}
+    static set ["{{name}}"](value) {}
+    set [symbol](value) {}
+    set #hidden(value) {}
+    get \u006Eame() {}
+  }`, [
+    ["missingGetterInClass", "Getter is not present for class setter 'ngIf'."],
+    ["missingGetterInClass", "Getter is not present for class static setter '{{name}}'."],
+    ["missingGetterInClass", "Getter is not present for class setter."],
+    ["missingGetterInClass", "Getter is not present for class private setter #hidden."],
+    ["missingSetterInClass", "Setter is not present for class getter 'name'."],
+  ], [{ getWithoutSet: true }]],
+  ["accessor-pairs", String.raw`const o = { set ["a\u0062"](value) {} };`, [
+    ["missingGetterInObjectLiteral", "Getter is not present for setter 'ab'."],
+  ]],
+  ["accessor-pairs", "interface Input { set value(v: string); }", [
+    ["missingGetterInType", "Getter is not present for type setter 'value'."],
+  ], [{ enforceForTSTypes: true }], "input.ts"],
+  ["no-redeclare", String.raw`var x; var x; var \u0079; var \u0079;`, [
+    ["redeclared", "'x' is already defined."],
+    ["redeclared", "'y' is already defined."],
+  ]],
 ];
 
-for (const [rule, source, expected, options = []] of publicCases) {
+for (const [rule, source, expected, options = [], filename] of publicCases) {
   test(`public hydration renders ${rule} data from ${source}`, async () => {
-    const diagnostics = await lintSource(source, { rules: { [rule]: ["error", ...options] }, noConfigLookup: true });
+    const diagnostics = await lintSource(source, { filename, rules: { [rule]: ["error", ...options] }, noConfigLookup: true });
     assert.deepEqual(diagnostics.map(({ ruleId, messageId, message }) => [ruleId, messageId, message]),
       expected.map(([messageId, message]) => [rule, messageId, message]));
   });
