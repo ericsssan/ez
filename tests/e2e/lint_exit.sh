@@ -55,6 +55,32 @@ for target in "$TMP/decorators/class.ts" "$TMP/decorators"; do
     exit 1
   fi
 done
+mkdir "$TMP/modules"
+printf 'export const count: number = 1;\n' > "$TMP/modules/count.module.ts"
+printf 'import { count } from "./count.module.ts";\nexport const next = count + 1;\n' > "$TMP/modules/next.module.ts"
+printf 'export const label: string = "module";\n' > "$TMP/modules/label.mts"
+printf '<!-- script comment\nconsole.log("script");\n' > "$TMP/modules/script.js"
+module_files=("$TMP/modules/"*)
+check_clean() {
+  check 0 --rule=no-debugger --format=json "$@"
+  if [ "$(cat "$TMP/output")" != '[]' ]; then
+    cat "$TMP/output"
+    echo "Expected no diagnostics for: $*"
+    exit 1
+  fi
+}
+for file in "${module_files[@]}"; do
+  check_clean "$file"
+done
+for strategy in '' pool pool2; do
+  EZ_STRATEGY="$strategy" check_clean "${module_files[@]}"
+  EZ_STRATEGY="$strategy" check_clean "$TMP/modules"
+done
+# Cross the 500 KiB cutoff so both pools also exercise staged parsing.
+printf '/*%524288s*/\nexport const size: number = 1;\n' '' > "$TMP/large.module.ts"
+for strategy in pool pool2; do
+  EZ_STRATEGY="$strategy" check_clean "$TMP/large.module.ts" "$TMP/modules/count.module.ts"
+done
 "$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
 test "$(tr -d '[:space:]' < "$TMP/output")" = "[]"
 actual=0

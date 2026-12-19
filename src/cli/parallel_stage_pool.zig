@@ -46,6 +46,7 @@
 //! per-stage CPU sharing.
 
 const std = @import("std");
+const isModuleFile = @import("file_discovery.zig").isModuleFile;
 const ParallelRunner = @import("parallel.zig").ParallelRunner;
 const FileResult = @import("parallel.zig").FileResult;
 const Io = std.Io;
@@ -226,15 +227,14 @@ fn handlePhase2Parse(ctx: *PoolCtx, file_idx: u32) void {
     const state = &ctx.states[file_idx];
     const arena = state.arena.?.allocator();
     const lang = Language.fromExtension(state.file_path) orelse .js;
+    const is_module = isModuleFile(state.file_path);
 
-    state.lex_result = Lexer.tokenizeWithLanguage(arena, state.source, lang) catch {
+    state.lex_result = Lexer.tokenizeWithOptions(arena, state.source, lang, is_module) catch {
         state.failure_msg = "tokenization failed";
         ctx.queue.push(.sem_and_rules, file_idx);
         return;
     };
 
-    const is_module = std.mem.endsWith(u8, state.file_path, ".mjs") or
-                      std.mem.endsWith(u8, state.file_path, ".mts");
     state.tree = Parser.parseWithOptions(arena, state.source, state.lex_result.?.tokens.slice(), .{
         .language = lang,
         .is_module = is_module,

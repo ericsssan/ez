@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const stat_size = @import("stat_size.zig");
+const isModuleFile = @import("file_discovery.zig").isModuleFile;
 const Io = std.Io;
 
 const ParallelRunner = @import("parallel.zig").ParallelRunner;
@@ -463,8 +464,8 @@ fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     // that spin on `published` then proceed once tokens are ready (this loses the
     // lex↔parse overlap of the old streaming path, an experimental big-file
     // pipeline not on the production NAPI/LSP path).
-    var result = Lexer.tokenizeWithLanguage(
-        state.arena_parse.allocator(), state.source, lang,
+    var result = Lexer.tokenizeWithOptions(
+        state.arena_parse.allocator(), state.source, lang, isModuleFile(state.file_path),
     ) catch {
         state.lex_failed.store(true, .release);
         state.lex_done.store(true, .release);
@@ -493,13 +494,10 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
     }
 
     const lang      = Language.fromExtension(state.file_path) orelse .js;
-    const is_module = std.mem.endsWith(u8, state.file_path, ".mjs") or
-                      std.mem.endsWith(u8, state.file_path, ".mts");
-
     const tree = Parser.parseWithOptions(
         state.arena_parse.allocator(), state.source, state.tokens_buf.slice(), .{
             .language    = lang,
-            .is_module   = is_module,
+            .is_module   = isModuleFile(state.file_path),
             .experimental_decorators = ctx.runner.experimental_decorators,
             .emit_events = true,
         },
