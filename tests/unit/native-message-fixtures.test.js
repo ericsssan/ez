@@ -61,6 +61,47 @@ for (const fixture of ["react-dom.js", "app-render.tsx", "jquery.js", "lodash.js
   });
 }
 
+test("public hydration renders native messages on angular-classes.ts with legacy decorators", async () => {
+  const fixture = "angular-classes.ts";
+  const filename = join(__dirname, "../../bench/fixtures", fixture);
+  const source = readFileSync(filename, "utf8");
+  const rules = { "accessor-pairs": "error", "no-redeclare": "error" };
+  const parserOptions = { experimentalDecorators: true };
+  const hydrated = await lintSource(source, {
+    filename, rules, languageOptions: { parserOptions }, noConfigLookup: true,
+  });
+  const fatal = hydrated.find(d => d.fatal);
+  assert.ok(!fatal, fatal?.message);
+  const native = lintSourceNative(source, { filename, rules, sourceType: sourceTypeForFile(filename), parserOptions })
+    .sort((a, b) => a.line - b.line || a.col - b.col);
+
+  assert.equal(native.length, 27);
+  assert.equal(hydrated.length, native.length);
+  for (const [i, diagnostic] of native.entries()) {
+    assert.ok(checkHydration(diagnostic, hydrated[i], fixture));
+    assert.equal(hydrated[i].fix, undefined);
+  }
+
+  assert.deepEqual(hydrated.filter(d => d.ruleId === "accessor-pairs").map(d => d.message), [
+    "Getter is not present for class setter 'ngIf'.",
+    "Getter is not present for class setter 'ngIfThen'.",
+    "Getter is not present for class setter 'ngIfElse'.",
+    "Getter is not present for class setter 'ngForOf'.",
+    "Getter is not present for class setter 'ngForTemplate'.",
+    "Getter is not present for class setter 'ngSwitch'.",
+  ]);
+  assert.deepEqual(hydrated[0], {
+    ruleId: "accessor-pairs", messageId: "missingGetterInClass", severity: 2,
+    message: "Getter is not present for class setter 'ngIf'.",
+    line: 12011, column: 3, endLine: 12011, endColumn: 11, fix: undefined,
+  });
+  assert.deepEqual(hydrated.find(d => d.ruleId === "no-redeclare"), {
+    ruleId: "no-redeclare", messageId: "redeclared", severity: 2,
+    message: "'UploadedFile' is already defined.",
+    line: 17653, column: 17, endLine: 17653, endColumn: 29, fix: undefined,
+  });
+});
+
 test("hydration preserves placeholder-shaped text in native message data", async () => {
   const source = 'const value = { "{{prevName}}": 1, z: 2 };';
   const rules = { "sort-keys": "error" };
