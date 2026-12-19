@@ -163,6 +163,12 @@ function setNativeMessageSource(descriptors) {
 function getNativeMessageTemplate(ruleName, messageId) {
   if (!ruleName) return null;
   const map = _ensureNativeMessageMap();
+  if (ruleName === "no-floating-promises" && !map.has(ruleName)) {
+    // Both the Zig rule and the project checker report this rule's message IDs.
+    const bundled = bundleRulesFor("@typescript-eslint/eslint-plugin");
+    const rule = bundled?.[ruleName] ?? require("@typescript-eslint/eslint-plugin").rules[ruleName];
+    map.set(ruleName, rule.meta.messages);
+  }
   const msgs = map.get(ruleName);
   if (!msgs) return null;
   if (messageId) return msgs[messageId] ?? null;

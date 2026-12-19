@@ -68,6 +68,22 @@ jobs:
       - name: Node lint exit regressions
         run: bash tests/e2e/node_lint_exit.sh
 
+      - name: Install TypeScript project test runtime
+        working-directory: tests/e2e/ts-project-runtime
+        run: npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
+
+      - name: TypeScript project adapter regressions
+        shell: bash
+        env:
+          EZ_TEST_TS_PROJECT_NODE_MODULES: ${{ github.workspace }}/tests/e2e/ts-project-runtime/node_modules
+        run: |
+          report="$RUNNER_TEMP/ez-ts-project-tests.tap"
+          node --test --test-reporter=tap tests/e2e/ts-project-cli.test.js | tee "$report"
+          if ! grep -Fxq '# skipped 0' "$report"; then
+            echo '::error::All TypeScript project adapter tests must run without skips.'
+            exit 1
+          fi
+
       # Loads zig-out/lib/ez.node from the Build step. Runs from tests/unit:
       # `bun test` scans its cwd tree for test files, and from the repo root
       # that includes the corpora and setup-zig's in-repo cache, where on the
