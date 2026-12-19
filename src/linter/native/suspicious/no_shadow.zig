@@ -472,9 +472,19 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
 
         // Report.
         if (outer_is_global) {
-            ctx.reportWithMessageId(inner_decl, "noShadowGlobal");
+            ctx.reportWithMessageIdAndData(inner_decl, "noShadowGlobal", &.{.{ .key = "name", .val = inner_name }});
         } else {
-            ctx.reportWithMessageId(inner_decl, "noShadow");
+            const start = ctx.nodeSpan(outer_decl).start;
+            const prefix = ctx.ast.source[0..start];
+            const line = std.mem.count(u8, prefix, "\n") + 1;
+            const column = start - (if (std.mem.lastIndexOfScalar(u8, prefix, 10)) |i| i + 1 else 0) + 1;
+            const line_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{line}) catch return;
+            const column_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{column}) catch return;
+            ctx.reportWithMessageIdAndData(inner_decl, "noShadow", &.{
+                .{ .key = "name", .val = inner_name },
+                .{ .key = "shadowedLine", .val = line_text },
+                .{ .key = "shadowedColumn", .val = column_text },
+            });
         }
     }
 }

@@ -60,16 +60,16 @@ pub fn runImpl(node: NodeIndex, ctx: *const LintContext, short_span: bool) void 
         if (rhs != .none) {
             const start = ctx.tokenStart(ctx.nodeMainToken(binding));
             const end = ctx.nodeSpan(rhs).end;
-            ctx.reportSpanWithMessageId(.{ .start = start, .end = end }, "notInitialized");
+            ctx.reportSpanWithMessageIdAndData(.{ .start = start, .end = end }, "notInitialized", &.{.{ .key = "idName", .val = ctx.sourceText(binding) }});
         } else {
-            ctx.reportSpanWithMessageId(ctx.nodeSpan(node), "notInitialized");
+            ctx.reportSpanWithMessageIdAndData(ctx.nodeSpan(node), "notInitialized", &.{.{ .key = "idName", .val = ctx.sourceText(binding) }});
         }
     } else {
         // always mode (default)
         if (initialized) return;
         if (isAmbient(var_decl, ctx)) return;
         const span = if (short_span) identifierSpan(binding, ctx) else ctx.nodeSpan(node);
-        ctx.reportSpanWithMessageId(span, "initialized");
+        ctx.reportSpanWithMessageIdAndData(span, "initialized", &.{.{ .key = "idName", .val = ctx.sourceText(binding) }});
     }
 }
 

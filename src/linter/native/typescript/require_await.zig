@@ -77,7 +77,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     // typed value (or the body is an expression-arrow returning one).
     if (bodyReturnsArePromiseAware(body, ctx)) return;
     const head_span = functionHeadSpan(node, ctx);
-    ctx.reportSpanWithMessageId(head_span, "missingAwait");
+    ctx.reportSpanWithMessageIdAndData(head_span, "missingAwait", &.{.{ .key = "name", .val = ctx.functionDescription(node, true) }});
 }
 
 /// Compute the "function head" span (matches ESLint core's

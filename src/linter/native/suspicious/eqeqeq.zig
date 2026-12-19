@@ -77,6 +77,17 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         std.mem.eql(u8, null_opt_str, "ignore");
 
     const tag = ctx.nodeTag(node);
+    const actual = ctx.tokenText(ctx.nodeMainToken(node));
+    const expected: []const u8 = switch (tag) {
+        .equal => "===",
+        .not_equal => "!==",
+        .strict_equal => "==",
+        else => "!=",
+    };
+    const data = [_]@import("../../lint_context.zig").MessageDataEntry{
+        .{ .key = "actualOperator", .val = actual },
+        .{ .key = "expectedOperator", .val = expected },
+    };
     const is_strict = (tag == .strict_equal or tag == .strict_not_equal);
 
     const is_null_check = isNullLiteral(ctx, lhs) or isNullLiteral(ctx, rhs);
@@ -92,7 +103,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
             const op_tok = ctx.nodeMainToken(node);
             const op_span = Span{ .start = ctx.ast.tokenStart(op_tok), .end = ctx.tokenEnd(op_tok) };
             const fix_text: []const u8 = if (tag == .strict_equal) "==" else "!=";
-            ctx.reportSpanWithFixAndMessageId(op_span, op_span, fix_text, "unexpected");
+            ctx.reportSpanWithFixAndMessageIdAndData(op_span, op_span, fix_text, "unexpected", &data);
         }
         return;
     }
@@ -104,7 +115,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         // Flag (no fix in smart mode for non-typeof/non-literal violations)
         const op_tok = ctx.nodeMainToken(node);
         const op_span = Span{ .start = ctx.ast.tokenStart(op_tok), .end = ctx.tokenEnd(op_tok) };
-        ctx.reportSpanWithMessageId(op_span, "unexpected");
+        ctx.reportSpanWithMessageIdAndData(op_span, "unexpected", &data);
         return;
     }
 
@@ -115,9 +126,9 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         const op_span = Span{ .start = ctx.ast.tokenStart(op_tok), .end = ctx.tokenEnd(op_tok) };
         if (is_typeof_binary or same_literal_type) {
             const fix_text = if (tag == .equal) "===" else "!==";
-            ctx.reportSpanWithFixAndMessageId(op_span, op_span, fix_text, "unexpected");
+            ctx.reportSpanWithFixAndMessageIdAndData(op_span, op_span, fix_text, "unexpected", &data);
         } else {
-            ctx.reportSpanWithMessageId(op_span, "unexpected");
+            ctx.reportSpanWithMessageIdAndData(op_span, "unexpected", &data);
         }
         return;
     }
@@ -132,8 +143,8 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     const fix_text = if (tag == .equal) "===" else "!==";
 
     if (is_typeof_binary or same_literal_type) {
-        ctx.reportSpanWithFixAndMessageId(op_span, op_span, fix_text, "unexpected");
+        ctx.reportSpanWithFixAndMessageIdAndData(op_span, op_span, fix_text, "unexpected", &data);
     } else {
-        ctx.reportSpanWithMessageId(op_span, "unexpected");
+        ctx.reportSpanWithMessageIdAndData(op_span, "unexpected", &data);
     }
 }

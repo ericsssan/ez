@@ -7767,7 +7767,7 @@ pub const LintContext = struct {
             .logical_not => { // !!x
                 if (opt_bool and !self.coercionAllowed("!!") and
                     self.ast.nodeTag(self.ast.nodeData(node).lhs) == .logical_not)
-                    self.reportWithMessageId(node, "implicitCoercion");
+                    self.reportImplicitCoercion(node);
             },
             .bitwise_not => { // ~x.indexOf(y)
                 if (opt_bool and !self.coercionAllowed("~")) {
@@ -7777,40 +7777,40 @@ pub const LintContext = struct {
                         const callee = self.calleeOf(call);
                         if (isMemberLike(self.ast.nodeTag(callee)) and
                             self.nodePropNameInSet(callee, &[_][]const u8{ "indexOf", "lastIndexOf" }))
-                            self.reportWithMessageId(node, "implicitCoercion");
+                            self.reportImplicitCoercion(node);
                     }
                 }
             },
             .unary_plus => { // +x
                 if (opt_num and !self.coercionAllowed("+") and !self.isNumericCoercionNode(self.ast.nodeData(node).lhs))
-                    self.reportWithMessageId(node, "implicitCoercion");
+                    self.reportImplicitCoercion(node);
             },
             .unary_minus => { // - -x  (also -(-x))
                 if (opt_num and !self.coercionAllowed("- -")) {
                     const arg = self.nodeSkipGrouping(self.ast.nodeData(node).lhs);
                     if (self.ast.nodeTag(arg) == .unary_minus and !self.isNumericCoercionNode(self.ast.nodeData(arg).lhs))
-                        self.reportWithMessageId(node, "implicitCoercion");
+                        self.reportImplicitCoercion(node);
                 }
             },
             .multiply => { // 1*x
                 if (opt_num and !self.coercionAllowed("*") and self.isMultiplyByOne(node) and
                     !self.isMultiplyByFractionOfOne(node) and self.multiplyNonNumericOperand(node) != .none)
-                    self.reportWithMessageId(node, "implicitCoercion");
+                    self.reportImplicitCoercion(node);
             },
             .subtract => { // x-0
                 if (opt_num and !self.coercionAllowed("-")) {
                     const d = self.nodeData(node);
                     if (self.numIsZero(d.rhs) and !self.isNumericCoercionNode(d.lhs))
-                        self.reportWithMessageId(node, "implicitCoercion");
+                        self.reportImplicitCoercion(node);
                 }
             },
             .add => { // ''+x
                 if (opt_str and !self.coercionAllowed("+") and self.isConcatWithEmptyString(node))
-                    self.reportWithMessageId(node, "implicitCoercion");
+                    self.reportImplicitCoercion(node);
             },
             .add_assign => { // x+=''
                 if (opt_str and !self.coercionAllowed("+") and self.isEmptyStringNode(self.ast.nodeData(node).rhs))
-                    self.reportWithMessageId(node, "implicitCoercion");
+                    self.reportImplicitCoercion(node);
             },
             .template_literal => {
                 if (self.getOptionBool("disallowTemplateShorthand", false))
@@ -7947,7 +7947,38 @@ pub const LintContext = struct {
         const suffix = src[esp.end + 1 .. sp.end - 1]; // between } and `
         if (!isLineContinuationOnly(prefix) or !isLineContinuationOnly(suffix)) return;
         if (self.isStringTypeNode(expr)) return; // already a string
-        self.reportWithMessageId(node, "implicitCoercion");
+        self.reportImplicitCoercion(node);
+    }
+
+    fn reportImplicitCoercion(self: *const LintContext, node: NodeIndex) void {
+        const d = self.nodeData(node);
+        const tag = self.nodeTag(node);
+        var operand = d.lhs;
+        const conversion: []const u8 = switch (tag) {
+            .logical_not, .bitwise_not => "Boolean",
+            .add, .add_assign, .template_literal => "String",
+            else => "Number",
+        };
+        if (tag == .logical_not or tag == .unary_minus) operand = self.nodeData(self.nodeSkipGrouping(d.lhs)).lhs;
+        if (tag == .template_literal) {
+            const children = self.extraSlice(.{ .start = @intFromEnum(d.lhs), .end = @intFromEnum(d.rhs) });
+            for (children) |raw| {
+                const child: NodeIndex = @enumFromInt(raw);
+                if (self.nodeTag(child) != .template_element) {
+                    operand = child;
+                    break;
+                }
+            }
+        }
+        if (tag == .multiply) operand = self.multiplyNonNumericOperand(node);
+        if (tag == .add and self.isEmptyStringNode(d.lhs)) operand = d.rhs;
+        const recommendation = if (tag == .bitwise_not)
+            std.fmt.allocPrint(self.allocator, "{s} !== -1", .{self.sourceText(operand)}) catch return
+        else if (tag == .add_assign)
+            std.fmt.allocPrint(self.allocator, "{s} = String({s})", .{ self.sourceText(operand), self.sourceText(operand) }) catch return
+        else
+            std.fmt.allocPrint(self.allocator, "{s}({s})", .{ conversion, self.sourceText(operand) }) catch return;
+        self.reportWithMessageIdAndData(node, "implicitCoercion", &.{.{ .key = "recommendation", .val = recommendation }});
     }
 
     /// True when `s` is empty or consists only of `\`-newline line continuations.
@@ -8002,6 +8033,44 @@ pub const LintContext = struct {
         }
     }
 
+    /// ESLint-style function description used by diagnostic templates.
+    pub fn functionDescription(self: *const LintContext, node: NodeIndex, capitalize: bool) []const u8 {
+        const tag = self.nodeTag(node);
+        var name: ?[]const u8 = null;
+        const kind: []const u8 = switch (tag) {
+            .arrow_fn, .async_arrow_fn => "arrow function",
+            .getter_def, .computed_getter_def => "getter",
+            .setter_def, .computed_setter_def => "setter",
+            .constructor_def => "constructor",
+            .method_def, .computed_method_def => "method",
+            else => "function",
+        };
+        switch (tag) {
+            .fn_decl, .fn_expr, .async_fn_decl, .async_fn_expr, .generator_fn_decl, .generator_fn_expr, .async_generator_fn_decl, .async_generator_fn_expr => {
+                const fd = self.extraData(ast_mod.FnData, @intFromEnum(self.nodeData(node).lhs));
+                if (fd.name != .none) name = self.sourceText(fd.name);
+            },
+            .method_def, .getter_def, .setter_def => name = self.sourceText(self.nodeData(node).lhs),
+            else => {},
+        }
+        var is_async = tag == .async_fn_decl or tag == .async_fn_expr or tag == .async_arrow_fn or tag == .async_generator_fn_decl or tag == .async_generator_fn_expr;
+        var is_generator = tag == .generator_fn_decl or tag == .generator_fn_expr or tag == .async_generator_fn_decl or tag == .async_generator_fn_expr;
+        if (tag == .method_def or tag == .computed_method_def or tag == .getter_def or tag == .setter_def or tag == .computed_getter_def or tag == .computed_setter_def) {
+            const md = self.extraData(ast_mod.MethodData, @intFromEnum(self.nodeData(node).rhs));
+            is_async = md.modifiers & ast_mod.ModifierBit.@"async" != 0;
+            is_generator = md.modifiers & ast_mod.ModifierBit.generator != 0;
+            name = self.propertyEntryStaticName(node);
+        }
+        const prefix = if (is_async) "async " else "";
+        const generator = if (is_generator) "generator " else "";
+        const result = if (name) |n|
+            std.fmt.allocPrint(self.allocator, "{s}{s}{s} {c}{s}{c}", .{ prefix, generator, kind, @as(u8, 39), n, @as(u8, 39) }) catch return kind
+        else
+            std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ prefix, generator, kind }) catch return kind;
+        if (capitalize and result.len > 0) result[0] = std.ascii.toUpper(result[0]);
+        return result;
+    }
+
     fn reportFuncHead(self: *const LintContext, node: NodeIndex, msg: []const u8) void {
         const sp = self.nodeSpan(node);
         const src = self.ast.source;
@@ -8019,7 +8088,7 @@ pub const LintContext = struct {
                 else => {},
             }
         }
-        self.reportSpanWithMessageId(.{ .start = start, .end = @intCast(p) }, msg);
+        self.reportSpanWithMessageIdAndData(.{ .start = start, .end = @intCast(p) }, msg, &.{.{ .key = "name", .val = self.functionDescription(node, false) }});
     }
 
     /// True when a function expression's name is inferred from its context
@@ -9723,7 +9792,13 @@ pub const LintContext = struct {
             }
             if (old_prev == null or this_name == null or num_keys < min_keys) continue;
             if (!sortKeyValidOrder(order, insensitive, natural, old_prev.?, this_name.?)) {
-                self.reportSpanWithMessageId(self.nodeSpan(self.propertyEntryKeyNode(member)), "sortKeys");
+                self.reportSpanWithMessageIdAndData(self.nodeSpan(self.propertyEntryKeyNode(member)), "sortKeys", &[_]MessageDataEntry{
+                    .{ .key = "natural", .val = if (natural) "natural " else "" },
+                    .{ .key = "insensitive", .val = if (insensitive) "insensitive " else "" },
+                    .{ .key = "order", .val = order },
+                    .{ .key = "thisName", .val = this_name.? },
+                    .{ .key = "prevName", .val = old_prev.? },
+                });
             }
         }
     }
@@ -13902,6 +13977,12 @@ pub const LintContext = struct {
             .fix = .{ .span = fix_span, .text = text_copy },
             .message_id = message_id,
         }) catch {};
+    }
+
+    pub fn reportSpanWithFixAndMessageIdAndData(self: *const LintContext, span: Span, fix_span: Span, text: []const u8, id: []const u8, data: []const MessageDataEntry) void {
+        const before = self.diagnostics.items.len;
+        self.reportSpanWithFixAndMessageId(span, fix_span, text, id);
+        if (self.diagnostics.items.len > before) self.diagnostics.items[before].message_data = self.dupeMessageData(data);
     }
 
     /// One entry for `reportWithSuggestions` — codegen-friendly shape that
