@@ -52,7 +52,7 @@ async function _loadFlatConfig(configFile, cwd) {
       // ESM config: use dynamic import
       if (p.endsWith(".mjs") || p.endsWith(".js")) {
         const mod = await import(p);
-        return { config: mod.default || mod, path: p };
+        return { config: Object.hasOwn(mod, "default") ? mod.default : mod, path: p };
       }
       // CJS config
       return { config: require(p), path: p };
@@ -94,14 +94,14 @@ async function _resolveConfigImpl(config = {}) {
   const loaded = config.noConfigLookup ? null : await _loadFlatConfig(config.configFile, cwd);
   const flatConfig = loaded && loaded.config;
   let languageSettings = { baseDir: cwd, entries: [] };
-  if (flatConfig) {
+  if (loaded !== null) {
     const configs = Array.isArray(flatConfig) ? flatConfig : [flatConfig];
     // ESLint matches `files` relative to the config file's folder, or to cwd
     // when the config file was given explicitly (-c).
     languageSettings = extractLanguageSettings(configs, config.configFile ? cwd : path.dirname(loaded.path));
     for (const cfg of configs) {
       if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Invalid config: expected an object");
-      if (cfg.rules && (typeof cfg.rules !== "object" || Array.isArray(cfg.rules))) throw new Error("Invalid config rules");
+      if (Object.hasOwn(cfg, "rules") && (!cfg.rules || typeof cfg.rules !== "object" || Array.isArray(cfg.rules))) throw new Error("Invalid config rules");
       if (cfg.rules) Object.assign(rules, cfg.rules);
       if (cfg.plugins) {
         for (const [prefix, rawPlugin] of Object.entries(cfg.plugins)) {
@@ -204,8 +204,11 @@ async function _resolveConfigImpl(config = {}) {
   for (const name of Object.keys(rules)) {
     if (!knownRules.has(name)) throw new Error(`Unknown rule: ${name}`);
   }
+  // Validation includes disabled rules; execution includes only enabled rules.
+  const executionDescs = allPluginDescs.filter(d =>
+    !Object.hasOwn(rules, d.meta?.name) || Object.hasOwn(ruleSeverities, d.meta?.name));
   const nativeRuleObj = {};
-  for (const desc of allPluginDescs) {
+  for (const desc of executionDescs) {
     const name = desc.meta?.name;
     if (!name) continue;
     const info = nativeRules.get(name);
@@ -218,7 +221,7 @@ async function _resolveConfigImpl(config = {}) {
   const nativeConfig = Object.keys(nativeRuleObj).length > 0
     ? buildNativeConfig({ rules: nativeRuleObj })
     : null;
-  const jsPlugins = allPluginDescs.filter(p => !nativeRules.has(p.meta?.name));
+  const jsPlugins = executionDescs.filter(p => !nativeRules.has(p.meta?.name));
 
   // Pre-compute the per-plugin ruleConfig lookup table used by runPlugins.
   // It's derived entirely from stable resolved config, so compute once here
