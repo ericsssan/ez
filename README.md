@@ -106,9 +106,10 @@ node bin/ez.js lint --config eslint.config.mjs --json src/
 node bin/ez.js lsp
 ```
 
-`bin/ez.js` exits 1 when errors are reported or on a usage error (an unknown
-option, no paths, or a command that is not implemented yet), and 2 when the run
-fails. The native `--lint` CLI exits 0 for clean or warning-only results,
+`bin/ez.js lint` exits 0 for clean or warning-only results, 1 for lint
+errors, and 2 for invalid input or run failures, including missing paths,
+bad configs, unknown configured rules, and invalid rule severities. Other
+commands retain exit 1 for usage errors. The native `--lint` CLI exits 0 for clean or warning-only results,
 1 for lint errors, and 2 for invalid input (unknown rules, missing paths,
 unreadable or invalid explicit configs, and missing flag arguments).
 `--config` cannot be combined with `--rule` or `--no-config`.

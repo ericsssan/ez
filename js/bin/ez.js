@@ -13,6 +13,7 @@
  *   ez migrate               Not implemented yet
  */
 
+const fs = require("fs");
 const { lint, fix } = require("../api");
 
 // ── Route subcommand ────────────────────────────────────────────
@@ -82,7 +83,7 @@ Examples:
 
 // ── Shared arg parser ───────────────────────────────────────────
 
-function parseArgs(cmdArgs) {
+function parseArgs(cmdArgs, usageExit = 1) {
   const targets = [];
   let applyFix = false;
   let checkOnly = false;
@@ -93,12 +94,21 @@ function parseArgs(cmdArgs) {
     const arg = cmdArgs[i];
     if (arg === "--fix") applyFix = true;
     else if (arg === "--check") checkOnly = true;
-    else if (arg === "--config" || arg === "-c") configFile = cmdArgs[++i];
-    else if (arg.startsWith("--config=")) configFile = arg.slice(9);
+    else if (arg === "--config" || arg === "-c") {
+      configFile = cmdArgs[++i];
+      if (!configFile || configFile.startsWith("-")) {
+        console.error(`${arg}: expected config path`);
+        process.exit(usageExit);
+      }
+    }
+    else if (arg.startsWith("--config=")) {
+      configFile = arg.slice(9);
+      if (!configFile) { console.error("--config: expected config path"); process.exit(usageExit); }
+    }
     else if (arg === "--json" || arg === "--format=json") formatJson = true;
     else if (arg === "--help" || arg === "-h") return { help: true };
     else if (!arg.startsWith("-")) targets.push(arg);
-    else { console.error(`Unknown option: ${arg}`); process.exit(1); }
+    else { console.error(`Unknown option: ${arg}`); process.exit(usageExit); }
   }
   return { targets, applyFix, checkOnly, configFile, formatJson };
 }
@@ -106,7 +116,7 @@ function parseArgs(cmdArgs) {
 // ── ez lint ─────────────────────────────────────────────────────
 
 function runLint(cmdArgs) {
-  const opts = parseArgs(cmdArgs);
+  const opts = parseArgs(cmdArgs, 2);
   if (opts.help) {
     console.log(`Usage: ez lint [options] <paths...>
 
@@ -119,7 +129,7 @@ Options:
   }
   if (opts.targets.length === 0) {
     console.error("ez lint: no files or directories specified");
-    process.exit(1);
+    process.exit(2);
   }
 
   const config = {};
@@ -127,6 +137,9 @@ Options:
 
   (async () => {
     try {
+      for (const target of opts.targets) {
+        if (!/[?*{[]/.test(target) && !fs.existsSync(target)) throw new Error(`Path not found: ${target}`);
+      }
       if (opts.applyFix) {
         const { results, fixedFiles } = await fix(opts.targets, config);
         if (fixedFiles.length > 0) console.error(`Fixed ${fixedFiles.length} file(s)`);

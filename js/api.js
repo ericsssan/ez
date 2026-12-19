@@ -100,6 +100,8 @@ async function _resolveConfigImpl(config = {}) {
     // when the config file was given explicitly (-c).
     languageSettings = extractLanguageSettings(configs, config.configFile ? cwd : path.dirname(loaded.path));
     for (const cfg of configs) {
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Invalid config: expected an object");
+      if (cfg.rules && (typeof cfg.rules !== "object" || Array.isArray(cfg.rules))) throw new Error("Invalid config rules");
       if (cfg.rules) Object.assign(rules, cfg.rules);
       if (cfg.plugins) {
         for (const [prefix, rawPlugin] of Object.entries(cfg.plugins)) {
@@ -154,7 +156,7 @@ async function _resolveConfigImpl(config = {}) {
   }
 
   // Load plugin descriptors
-  const ruleFilters = new Set(Object.keys(ruleSeverities));
+  const ruleFilters = new Set(Object.keys(rules));
   const allPluginDescs = [];
 
   // Always load core rules that are referenced in the config (or all if no config)
@@ -198,6 +200,10 @@ async function _resolveConfigImpl(config = {}) {
 
   // Split into native vs JS-only
   const nativeRules = getNativeRules();
+  const knownRules = new Set([...nativeRules.keys(), ...allPluginDescs.map(d => d.meta?.name)]);
+  for (const name of Object.keys(rules)) {
+    if (!knownRules.has(name)) throw new Error(`Unknown rule: ${name}`);
+  }
   const nativeRuleObj = {};
   for (const desc of allPluginDescs) {
     const name = desc.meta?.name;
@@ -403,7 +409,7 @@ function _normalizeSeverity(val) {
   if (val === "off" || val === 0) return 0;
   if (val === "warn" || val === "warning" || val === 1) return 1;
   if (val === "error" || val === 2) return 2;
-  return typeof val === "number" ? Math.min(2, Math.max(0, val)) : 2;
+  throw new Error(`Invalid rule severity: ${JSON.stringify(val)}`);
 }
 
 // ── Diagnostic format ───────────────────────────────────────────
