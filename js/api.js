@@ -86,6 +86,7 @@ async function _resolveConfig(config = {}) {
 
 async function _resolveConfigImpl(config = {}) {
   const cwd = config.cwd || process.cwd();
+  let hasConfiguredRules = Object.hasOwn(config, "rules");
   let rules = {};       // ruleId → severity or [severity, ...options]
   let pluginPkgs = [];  // plugin package names to load
 
@@ -102,6 +103,7 @@ async function _resolveConfigImpl(config = {}) {
     for (const cfg of configs) {
       if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Invalid config: expected an object");
       if (Object.hasOwn(cfg, "rules") && (!cfg.rules || typeof cfg.rules !== "object" || Array.isArray(cfg.rules))) throw new Error("Invalid config rules");
+      if (Object.hasOwn(cfg, "rules")) hasConfiguredRules = true;
       if (cfg.rules) Object.assign(rules, cfg.rules);
       if (cfg.plugins) {
         for (const [prefix, rawPlugin] of Object.entries(cfg.plugins)) {
@@ -206,7 +208,7 @@ async function _resolveConfigImpl(config = {}) {
   }
   // Validation includes disabled rules; execution includes only enabled rules.
   const executionDescs = allPluginDescs.filter(d =>
-    !Object.hasOwn(rules, d.meta?.name) || Object.hasOwn(ruleSeverities, d.meta?.name));
+    !hasConfiguredRules || Object.hasOwn(ruleSeverities, d.meta?.name));
   const nativeRuleObj = {};
   for (const desc of executionDescs) {
     const name = desc.meta?.name;
