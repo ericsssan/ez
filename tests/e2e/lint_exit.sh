@@ -28,8 +28,10 @@ check 2 "$TMP/missing/"
 check 2 "$TMP/missing.js"
 check 2 --config="$TMP/missing.json" "$TMP/valid.js"
 check 2 --config="$TMP/bad.json" "$TMP/valid.js"
-check 2 --config="$TMP/bad.json" --rule=no-debugger "$TMP/valid.js"
-check 2 --config="$TMP/missing.json" --no-config "$TMP/valid.js"
+check 2 --config="$TMP/error.json" --rule=no-debugger "$TMP/valid.js"
+grep -q 'cannot be combined' "$TMP/output"
+check 2 --config="$TMP/error.json" --no-config "$TMP/valid.js"
+grep -q 'cannot be combined' "$TMP/output"
 check 2 --rule
 check 2 --config
 check 2 --rule= "$TMP/valid.js"
@@ -41,4 +43,8 @@ grep -q 'warning(no-debugger)' "$TMP/output"
 check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
+actual=0
+"$BIN" --dump-ast --bogus > "$TMP/output" 2>&1 || actual=$?
+test "$actual" -eq 1
+grep -q 'Unknown option' "$TMP/output"
 echo 'Native lint exit tests passed'

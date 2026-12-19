@@ -34,7 +34,6 @@ that runs ESLint plugin rules on ez's AST.
 - No prebuilt binaries, and the npm packaging is not ready: `js/package.json` is
   private, its `bin` entries point outside the package, its `files` list is
   incomplete, and it does not include `ez.node`. Build from source.
-- Unknown `--rule` names are not rejected.
 - CI builds and tests on Linux and macOS only. Windows is not tested.
 
 ## Build

@@ -38,6 +38,12 @@ pub fn main(init: std.process.Init) !void {
     var profile_phases = false;
     var rule_filter: ?[]const u8 = null;
 
+    const usage_exit: u8 = blk: {
+        for (args[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "--lint")) break :blk 2;
+        }
+        break :blk 1;
+    };
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
         const arg = args[arg_i];
@@ -61,14 +67,14 @@ pub fn main(init: std.process.Init) !void {
             config_path = arg["--config=".len..];
         } else if (std.mem.eql(u8, arg, "--config")) {
             std.debug.print("Use --config=<path> (with =)\n", .{});
-            std.process.exit(2);
+            std.process.exit(usage_exit);
         } else if (std.mem.startsWith(u8, arg, "--rule=")) {
             rule_filter = arg["--rule=".len..];
         } else if (std.mem.eql(u8, arg, "--rule")) {
             arg_i += 1;
             if (arg_i >= args.len) {
                 std.debug.print("--rule: expected rule name\n", .{});
-                std.process.exit(2);
+                std.process.exit(usage_exit);
             }
             rule_filter = args[arg_i];
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -81,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout.print("Unknown option: {s}\n", .{arg});
             try stdout.print(usage_text, .{});
             try stdout.flush();
-            std.process.exit(2);
+            std.process.exit(usage_exit);
         }
     }
 
