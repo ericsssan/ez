@@ -55,6 +55,8 @@ cat > "$FIXTURES/project/b.js" << 'EOF'
 debugger;
 EOF
 
+bash "$SCRIPT_DIR/lint_exit.sh"
+
 echo "E2E CLI tests"
 echo ""
 

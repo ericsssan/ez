@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BIN="$ROOT/zig-out/bin/ez"
+CAP=/Users/ericsan/.orca/bots/system-manager/tools/memcap.sh
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+printf 'debugger;\n' > "$TMP/warning.js"
+printf 'const x = 1; console.log(x);\n' > "$TMP/valid.js"
+printf '{ not json' > "$TMP/bad.json"
+check() {
+  local expected=$1
+  shift
+  local actual=0
+  "$CAP" 4 120 "$BIN" --lint "$@" > "$TMP/output" 2>&1 || actual=$?
+  if [ "$actual" -ne "$expected" ]; then
+    cat "$TMP/output"
+    echo "Expected $expected, got $actual: $*"
+    exit 1
+  fi
+  if [ "$expected" -eq 2 ]; then test -s "$TMP/output"; fi
+}
+check 2 --rule=no-such-rule "$TMP/valid.js"
+check 2 "$TMP/missing/"
+check 2 "$TMP/missing.js"
+check 2 --config="$TMP/missing.json" "$TMP/valid.js"
+check 2 --config="$TMP/bad.json" "$TMP/valid.js"
+check 0 --rule=no-debugger "$TMP/warning.js"
+check 0 --no-config "$TMP/valid.js"
+echo 'Native lint exit tests passed'

@@ -105,10 +105,16 @@ pub fn main(init: std.process.Init) !void {
         if (rule_filter) |name| {
             var cfg = Config.initAllOff(allocator);
             const linter_mod = @import("linter/linter.zig");
+            var found = false;
             for (0..linter_root.rules.count) |i| {
                 if (std.mem.eql(u8, linter_mod.rule_names[i], name)) {
+                    found = true;
                     cfg.rule_severity_table[i] = linter_mod.default_severities[i];
                 }
+            }
+            if (!found) {
+                std.debug.print("ez: unknown rule '{s}'\n", .{name});
+                std.process.exit(2);
             }
             single_rule_config = cfg;
             resolved_config = &single_rule_config.?;
@@ -116,7 +122,10 @@ pub fn main(init: std.process.Init) !void {
 
         if (!no_config and rule_filter == null) {
             if (config_path) |cp| {
-                resolved_config = config_resolver.resolveFromPath(io, cp) catch null;
+                resolved_config = config_resolver.resolveFromPath(io, cp) catch |err| {
+                    std.debug.print("ez: cannot load config '{s}': {}\n", .{ cp, err });
+                    std.process.exit(2);
+                };
             } else if (eslint_compat_mode) {
                 if (Io.Dir.cwd().readFileAlloc(io, ".eslintrc.json", allocator, Io.Limit.limited(1 * 1024 * 1024))) |content| {
                     defer allocator.free(content);
@@ -136,6 +145,12 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const paths = file_paths.items;
+        for (paths) |path| {
+            _ = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+                std.debug.print("ez: cannot access path '{s}': {}\n", .{ path, err });
+                std.process.exit(2);
+            };
+        }
 
         // For a single explicit file, use the fast path.
         if (paths.len == 1 and hasJsExtension(paths[0])) {
@@ -220,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
         );
         try stdout.flush();
 
-        if (total_errors > 0 or total_warnings > 0) {
+        if (total_errors > 0) {
             std.process.exit(1);
         }
         return;
@@ -387,7 +402,6 @@ fn lintSingleFile(
     defer sem_result.deinit(allocator);
 
     const raw_diagnostics = try linter.lint(allocator, &tree, &sem_result, config, lang);
-    defer allocator.free(raw_diagnostics);
 
     // Apply inline disable filtering.  Reuse the lexer's comment list instead
     // of re-scanning the source.
@@ -414,8 +428,8 @@ fn lintSingleFile(
     if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
 
-    if (lint_diagnostics.len > 0) {
-        std.process.exit(1);
+    for (lint_diagnostics) |diag| {
+        if (diag.severity == .@"error") std.process.exit(1);
     }
 }
 
