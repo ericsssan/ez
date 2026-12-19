@@ -67,15 +67,27 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
 fn readMax(ctx: *const LintContext) u32 {
     const opts = ctx.rule_options orelse return 3;
     if (opts.* == .object) {
-        if (opts.object.get("max")) |v| {
-            if (v == .integer) return @intCast(@max(0, v.integer));
+        const max = readLimit(opts.object.get("max"));
+        if (readLimit(opts.object.get("maximum"))) |maximum| {
+            // ESLint uses maximum || max. Zero without max leaves the limit unset.
+            return if (maximum != 0) maximum else max orelse std.math.maxInt(u32);
         }
-        if (opts.object.get("maximum")) |v| {
-            if (v == .integer) return @intCast(@max(0, v.integer));
-        }
+        return max orelse 3;
     }
-    if (opts.* == .integer) return @intCast(@max(0, opts.integer));
-    return 3;
+    return readLimit(opts.*) orelse 3;
+}
+
+fn readLimit(value: ?std.json.Value) ?u32 {
+    const limit = value orelse return null;
+    const max_count = std.math.maxInt(u32);
+    // Parameter counts cannot exceed u32. Saturate limits beyond that range.
+    if (limit == .integer) return std.math.cast(u32, @max(0, limit.integer)) orelse max_count;
+    const number = switch (limit) {
+        .float => limit.float,
+        .number_string => std.fmt.parseFloat(f64, limit.number_string) catch return null,
+        else => return null,
+    };
+    return if (number > max_count and @trunc(number) == number) max_count else null;
 }
 
 fn paramsOf(node: NodeIndex, ctx: *const LintContext) ?[]const u32 {
@@ -137,8 +149,8 @@ fn computeHeadSpan(node: NodeIndex, ctx: *const LintContext) Span {
     const main = ctx.nodeMainToken(node);
     return switch (tag) {
         .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => fnHead(node, ctx, false),
-        .ts_declare_function => fnHead(node, ctx, true),
+        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
+        .ts_declare_function => fnHead(node, ctx),
         .arrow_fn, .async_arrow_fn => arrowHead(node, ctx),
         .method_def, .computed_method_def => methodHead(node, ctx),
         .ts_function_type => zeroAt(main, ctx),
@@ -146,18 +158,17 @@ fn computeHeadSpan(node: NodeIndex, ctx: *const LintContext) Span {
     };
 }
 
-fn fnHead(node: NodeIndex, ctx: *const LintContext, is_declare: bool) Span {
-    _ = is_declare;
+fn fnHead(node: NodeIndex, ctx: *const LintContext) Span {
     const data = ctx.nodeData(node);
     const start_tok = ctx.nodeMainToken(node);
     const start = ctx.ast.tokenStart(start_tok);
     if (data.lhs == .none) return ctx.nodeSpan(node);
     const fd = ctx.extraData(ast.FnData, @intFromEnum(data.lhs));
-    if (fd.name != .none) {
+    if (ctx.language.isTs() and fd.name != .none) {
         const sp = ctx.nodeSpan(fd.name);
         return .{ .start = start, .end = sp.end };
     }
-    // Anonymous: end at the open paren of the params.
+    // The JavaScript head includes the space before the parameter list.
     const paren = findOpenParen(start_tok, ctx) orelse {
         return ctx.nodeSpan(node);
     };

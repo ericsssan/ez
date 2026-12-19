@@ -30,6 +30,43 @@ test("max-params reports the JavaScript function head without editing the source
   expect(await lintSource(source, { ...config, rules: { [rule]: ["error", { max: 4 }] } })).toEqual([]);
 });
 
+test("max-params includes whitespace before the JavaScript parameter list in the span", async () => {
+  const source = "function take  (a,b,c,d) { return d; }";
+  const config = { filename: "input.js", noConfigLookup: true, rules: { "max-params": "error" } };
+  expect(await lintSource(source, config)).toEqual([{ ...maxParamsDiagnostic, endColumn: 16 }]);
+});
+
+test("max-params handles large integer limits in all option forms", async () => {
+  const source = "function take(a,b,c,d) { return d; }";
+  const config = { filename: "input.js", noConfigLookup: true };
+  for (const limit of [2 ** 32 - 1, 2 ** 32, Number.MAX_SAFE_INTEGER, 1e20, 1e21]) {
+    for (const options of [limit, { max: limit }, { maximum: limit }]) {
+      const rules = { "max-params": ["error", options] };
+      expect(await lintSource(source, { ...config, rules })).toEqual([]);
+    }
+  }
+});
+
+test("max-params follows ESLint maximum and max precedence", async () => {
+  const source = "function take(a,b,c,d) { return d; }";
+  const config = { filename: "input.js", noConfigLookup: true };
+  for (const options of [3, { max: 3 }, { maximum: 3 }, { maximum: 3, max: 4 }, { maximum: 0, max: 3 }]) {
+    const rules = { "max-params": ["error", options] };
+    expect(await lintSource(source, { ...config, rules })).toEqual([maxParamsDiagnostic]);
+  }
+  for (const options of [4, { maximum: 4, max: 3 }, { maximum: 0 }]) {
+    const rules = { "max-params": ["error", options] };
+    expect(await lintSource(source, { ...config, rules })).toEqual([]);
+  }
+  for (const options of [0, { max: 0 }, { maximum: 0, max: 0 }]) {
+    const rules = { "max-params": ["error", options] };
+    expect(await lintSource(source, { ...config, rules })).toEqual([{
+      ...maxParamsDiagnostic,
+      message: "Function 'take' has too many parameters (4). Maximum allowed is 0.",
+    }]);
+  }
+});
+
 test("max-params preserves TypeScript this-parameter counting", async () => {
   const source = "function take(this: void,a:number,b:number,c:number) {}";
   const config = { filename: "input.ts", noConfigLookup: true };
