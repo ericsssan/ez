@@ -317,8 +317,13 @@ function _getNativeRuleNames() {
  * lets the JS side hydrate `messageId` and look up the human-readable
  * `message` template from rule.meta.messages.
  */
-function _parseDiags(bytesWritten, srcBytes) {
+function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   if (bytesWritten < 4) return [];
+  // Native diagnostic offsets are relative to the source after stripping its
+  // BOM. File parsing already reflects that in the header's source slice.
+  const hasRawBOM = !hasStrippedBOM && srcBytes?.[0] === 0xEF
+    && srcBytes[1] === 0xBB && srcBytes[2] === 0xBF;
+  if (hasRawBOM) srcBytes = srcBytes.subarray(3);
   const dv = new DataView(_lintOutBuf);
   const count = dv.getUint32(0, true);
   const ruleNames = _getNativeRuleNames();
@@ -413,7 +418,8 @@ function _parseDiags(bytesWritten, srcBytes) {
       offsets.set(end, 0);
     }
     let previous = 0;
-    let units = 0;
+    // Suggestions are edits against the original input, including its BOM.
+    let units = hasRawBOM || hasStrippedBOM ? 1 : 0;
     for (const offset of [...offsets.keys()].sort((a, b) => a - b)) {
       units += _utf16Length(srcBytes, previous, offset);
       offsets.set(offset, units);
@@ -927,7 +933,7 @@ function parseAndLintNative(filePath, options = {}) {
 
   const ast = _newAstView(buf);
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
-  const diags = _parseDiags(bytesUsed, srcBytes);
+  const diags = _parseDiags(bytesUsed, srcBytes, ast.hasBOM);
   return { ast, diags };
 }
 
