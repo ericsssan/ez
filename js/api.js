@@ -53,7 +53,7 @@ async function _loadFlatConfig(configFile, cwd) {
       // ESM config: use dynamic import
       if (p.endsWith(".mjs") || p.endsWith(".js")) {
         const mod = await import(p);
-        return { config: mod.default || mod, path: p };
+        return { config: Object.hasOwn(mod, "default") ? mod.default : mod, path: p };
       }
       // CJS config
       return { config: require(p), path: p };
@@ -87,6 +87,7 @@ async function _resolveConfig(config = {}) {
 
 async function _resolveConfigImpl(config = {}) {
   const cwd = config.cwd || process.cwd();
+  let hasConfiguredRules = Object.hasOwn(config, "rules");
   let rules = {};       // ruleId → severity or [severity, ...options]
   let pluginPkgs = [];  // plugin package names to load
 
@@ -95,12 +96,15 @@ async function _resolveConfigImpl(config = {}) {
   const loaded = config.noConfigLookup ? null : await _loadFlatConfig(config.configFile, cwd);
   const flatConfig = loaded && loaded.config;
   let languageSettings = { baseDir: cwd, entries: [] };
-  if (flatConfig) {
+  if (loaded !== null) {
     const configs = Array.isArray(flatConfig) ? flatConfig : [flatConfig];
     // ESLint matches `files` relative to the config file's folder, or to cwd
     // when the config file was given explicitly (-c).
     languageSettings = extractLanguageSettings(configs, config.configFile ? cwd : path.dirname(loaded.path));
     for (const cfg of configs) {
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Invalid config: expected an object");
+      if (Object.hasOwn(cfg, "rules") && (!cfg.rules || typeof cfg.rules !== "object" || Array.isArray(cfg.rules))) throw new Error("Invalid config rules");
+      if (Object.hasOwn(cfg, "rules")) hasConfiguredRules = true;
       if (cfg.rules) Object.assign(rules, cfg.rules);
       if (cfg.plugins) {
         for (const [prefix, rawPlugin] of Object.entries(cfg.plugins)) {
@@ -155,7 +159,7 @@ async function _resolveConfigImpl(config = {}) {
   }
 
   // Load plugin descriptors
-  const ruleFilters = new Set(Object.keys(ruleSeverities));
+  const ruleFilters = new Set(Object.keys(rules));
   const allPluginDescs = [];
 
   // Always load core rules that are referenced in the config (or all if no config)
@@ -199,8 +203,15 @@ async function _resolveConfigImpl(config = {}) {
 
   // Split into native vs JS-only
   const nativeRules = getNativeRules();
+  const knownRules = new Set([...nativeRules.keys(), ...allPluginDescs.map(d => d.meta?.name)]);
+  for (const name of Object.keys(rules)) {
+    if (!knownRules.has(name)) throw new Error(`Unknown rule: ${name}`);
+  }
+  // Validation includes disabled rules; execution includes only enabled rules.
+  const executionDescs = allPluginDescs.filter(d =>
+    !hasConfiguredRules || Object.hasOwn(ruleSeverities, d.meta?.name));
   const nativeRuleObj = {};
-  for (const desc of allPluginDescs) {
+  for (const desc of executionDescs) {
     const name = desc.meta?.name;
     if (!name) continue;
     const info = nativeRules.get(name);
@@ -213,7 +224,7 @@ async function _resolveConfigImpl(config = {}) {
   const nativeConfig = Object.keys(nativeRuleObj).length > 0
     ? buildNativeConfig({ rules: nativeRuleObj })
     : null;
-  const jsPlugins = allPluginDescs.filter(p => !nativeRules.has(p.meta?.name));
+  const jsPlugins = executionDescs.filter(p => !nativeRules.has(p.meta?.name));
 
   // Pre-compute the per-plugin ruleConfig lookup table used by runPlugins.
   // It's derived entirely from stable resolved config, so compute once here
@@ -404,7 +415,7 @@ function _normalizeSeverity(val) {
   if (val === "off" || val === 0) return 0;
   if (val === "warn" || val === "warning" || val === 1) return 1;
   if (val === "error" || val === 2) return 2;
-  return typeof val === "number" ? Math.min(2, Math.max(0, val)) : 2;
+  throw new Error(`Invalid rule severity: ${JSON.stringify(val)}`);
 }
 
 // ── Diagnostic format ───────────────────────────────────────────

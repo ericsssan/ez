@@ -65,6 +65,9 @@ jobs:
       - name: Packed CLI smoke test
         run: node scripts/test-npm-pack.cjs
 
+      - name: Node lint exit regressions
+        run: bash tests/e2e/node_lint_exit.sh
+
       # Loads zig-out/lib/ez.node from the Build step. Runs from tests/unit:
       # `bun test` scans its cwd tree for test files, and from the repo root
       # that includes the corpora and setup-zig's in-repo cache, where on the
