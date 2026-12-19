@@ -92,7 +92,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const first = entries.items[first_in_group];
         const cur = entries.items[idx];
         if (cur.var_scope == first.var_scope and std.mem.eql(u8, cur.name, first.name)) {
-            ctx.reportWithMessageId(cur.decl_node, "redeclared");
+            const display = ctx.identifierForDisplay(cur.name);
+            defer if (display.storage) |storage| alloc.free(storage);
+            ctx.reportWithMessageIdAndData(cur.decl_node, "redeclared", &.{.{ .key = "id", .val = display.text }});
         } else {
             first_in_group = idx;
         }
