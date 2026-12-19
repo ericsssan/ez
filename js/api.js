@@ -262,9 +262,8 @@ async function loadLanguageSettings(configPath, baseDir) {
  * The parser-relevant part of one config entry, or null when the entry sets
  * none of it. `files` / `ignores` are kept as given (strings, nested arrays,
  * functions). Reads
- * languageOptions.sourceType, languageOptions.parserOptions.ecmaFeatures.jsx,
- * languageOptions.parser, and top-level parserOptions.ecmaFeatures.jsx /
- * parser of legacy-shaped entries.
+ * languageOptions.sourceType, languageOptions.parser, and parserOptions
+ * (ecmaFeatures.jsx and experimentalDecorators) from flat or legacy entries.
  */
 function _languageEntry(cfg, baseDir) {
   if (!cfg || typeof cfg !== "object") return null;
@@ -272,12 +271,15 @@ function _languageEntry(cfg, baseDir) {
   const legacyPO = cfg.parserOptions && typeof cfg.parserOptions === "object" ? cfg.parserOptions : {};
   const po = lo.parserOptions && typeof lo.parserOptions === "object" ? lo.parserOptions : {};
   const jsxOf = (o) => (o.ecmaFeatures && typeof o.ecmaFeatures.jsx === "boolean" ? o.ecmaFeatures.jsx : undefined);
+  const decoratorsOf = (o) => typeof o.experimentalDecorators === "boolean" ? o.experimentalDecorators : undefined;
   const entry = {
     sourceType: ["module", "commonjs", "script"].includes(lo.sourceType) ? lo.sourceType : undefined,
     jsx: jsxOf(po) ?? jsxOf(legacyPO),
+    experimentalDecorators: decoratorsOf(po) ?? decoratorsOf(legacyPO),
     parser: _parserName(lo.parser ?? cfg.parser),
   };
-  if (entry.sourceType === undefined && entry.jsx === undefined && entry.parser === undefined) return null;
+  if (entry.sourceType === undefined && entry.jsx === undefined &&
+      entry.experimentalDecorators === undefined && entry.parser === undefined) return null;
   entry.files = Array.isArray(cfg.files) ? cfg.files : undefined;
   entry.ignores = Array.isArray(cfg.ignores) ? cfg.ignores : undefined;
   entry.baseDir = baseDir;
@@ -358,12 +360,12 @@ function extractLanguageSettings(configArray, baseDir) {
 }
 
 /**
- * How to parse `filename`: { sourceType, lang, parser }. The last matching
- * entry that sets a key wins (ESLint merges languageOptions in order);
+ * Resolve parser settings for `filename`. The last matching entry that
+ * sets a key wins (ESLint merges languageOptions in order);
  * otherwise ESLint's defaults: commonjs for .cjs, module for the rest.
  */
 function _parseSettingsFor(filename, resolved) {
-  let sourceType, jsx, parser;
+  let sourceType, jsx, experimentalDecorators, parser;
   const settings = resolved.languageSettings;
   if (settings && settings.entries.length > 0) {
     const abs = path.resolve(resolved.cwd || process.cwd(), filename);
@@ -372,12 +374,14 @@ function _parseSettingsFor(filename, resolved) {
       if (!_entryApplies(e, abs, base)) continue;
       if (e.sourceType !== undefined) sourceType = e.sourceType;
       if (e.jsx !== undefined) jsx = e.jsx;
+      if (e.experimentalDecorators !== undefined) experimentalDecorators = e.experimentalDecorators;
       if (e.parser !== undefined) parser = e.parser;
     }
   }
   return {
     sourceType: sourceType || sourceTypeForFile(filename),
     lang: jsx && /\.[mc]?js$/.test(filename) ? "jsx" : undefined,
+    parserOptions: { experimentalDecorators },
     parser,
   };
 }
@@ -507,19 +511,19 @@ function _lintOne(filePath, resolved) {
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
   // Parse with the settings ESLint would use, and run rules with the same.
-  const { sourceType, lang, parser } = _parseSettingsFor(filePath, resolved);
+  const { parser, ...parseOptions } = _parseSettingsFor(filePath, resolved);
   // With a custom parser, ez's parse errors may not be the user's (e.g. Babel
   // syntax plugins): keep linting the file as if it parsed.
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
 
   // Parse + native lint in one pass
   const { ast, diags: nativeDiags } = nativeConfig
-    ? parseAndLintNative(filePath, { config: nativeConfig, sourceType, lang, lintOnParseError: !!parser })
-    : { ast: require("./index").parse(filePath, { sourceType, lang }), diags: [] };
+    ? parseAndLintNative(filePath, { config: nativeConfig, ...parseOptions, lintOnParseError: !!parser })
+    : { ast: require("./index").parse(filePath, parseOptions), diags: [] };
   if (ast.parseError && !parser) return { diagnostics: [_fromParseError(ast.parseError)], ast };
 
   const rawReports = jsPlugins.length > 0
-    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities, sourceType })
+    ? runPlugins(ast, jsPlugins, { tagNames, filename: filePath, ruleConfig, ruleSeverities, sourceType: parseOptions.sourceType })
     : [];
   // ESLint suppresses violations covered by `eslint-disable*` comments. Apply the
   // same filter to runner reports so directives in the source actually take effect.
@@ -539,11 +543,11 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const { sourceType, lang, parser } = _parseSettingsFor(filename, resolved);
+  const { parser, ...parseOptions } = _parseSettingsFor(filename, resolved);
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
-  const ast = parseSource(source, { filename, sourceType, lang });
+  const ast = parseSource(source, { filename, ...parseOptions });
   if (ast.parseError && !parser) return [_fromParseError(ast.parseError)];
-  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig, sourceType, lang }) : [];
+  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig, ...parseOptions }) : [];
 
   const rawReports = jsPlugins.length > 0
     ? runPlugins(ast, jsPlugins, {
@@ -551,7 +555,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
         filename,
         ruleConfig,
         ruleSeverities,
-        sourceType,
+        sourceType: parseOptions.sourceType,
         // Pass through optional advanced flags. errorBudget controls the
         // per-rule short-circuit (default 200 in production); benchmarks
         // pass Infinity for honest counts.

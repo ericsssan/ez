@@ -172,6 +172,7 @@ async function lintWithPool(source, options = {}) {
         ruleConfig: rulesPart,
         plugins: options.plugins,
         languageOptions: options.languageOptions,
+        parserOptions: options.parserOptions,
         envGlobals: options.envGlobals,
         errorBudget: options.errorBudget,
       });

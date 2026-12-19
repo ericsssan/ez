@@ -35,6 +35,7 @@ pub fn main(init: std.process.Init) !void {
     var config_path: ?[]const u8 = null;
     var no_config = false;
     var eslint_compat_mode = false;
+    var experimental_decorators = false;
     var profile_phases = false;
     var rule_filter: ?[]const u8 = null;
 
@@ -63,6 +64,8 @@ pub fn main(init: std.process.Init) !void {
             profile_phases = true;
         } else if (std.mem.eql(u8, arg, "--eslint-compat")) {
             eslint_compat_mode = true;
+        } else if (std.mem.eql(u8, arg, "--experimental-decorators")) {
+            experimental_decorators = true;
         } else if (std.mem.startsWith(u8, arg, "--config=")) {
             config_path = arg["--config=".len..];
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -165,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
 
         // For a single explicit file, use the fast path.
         if (paths.len == 1 and hasJsExtension(paths[0])) {
-            try lintSingleFile(allocator, io, paths[0], resolved_config, json_format, stdout);
+            try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
             return;
         }
 
@@ -211,6 +214,7 @@ pub fn main(init: std.process.Init) !void {
         var runner = ParallelRunner.init(allocator);
         defer runner.deinit();
         runner.config = resolved_config;
+        runner.experimental_decorators = experimental_decorators;
         runner.profile_phases = profile_phases;
         runner.json_output = json_format;
         // Strategy override for benchmarking: EZ_STRATEGY=pool|pool2 (default = static).
@@ -296,7 +300,12 @@ pub fn main(init: std.process.Init) !void {
         var lex = try Lexer.tokenizeWithOptions(allocator, source, lang, is_module);
         defer lex.deinit(allocator);
 
-        var tree = try parser.Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), lang, is_module);
+        var tree = try parser.Parser.parseWithOptions(allocator, source, lex.tokens.slice(), .{
+            .language = lang,
+            .is_module = is_module,
+            .experimental_decorators = experimental_decorators,
+            .emit_events = true,
+        });
         defer tree.deinit(allocator);
 
         const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -364,6 +373,7 @@ fn lintSingleFile(
     io: Io,
     file_path: []const u8,
     config: ?*const Config,
+    experimental_decorators: bool,
     json_format: bool,
     stdout: anytype,
 ) !void {
@@ -389,7 +399,12 @@ fn lintSingleFile(
     defer lex_result.deinit(allocator);
     var tokens = lex_result.tokens;
 
-    var tree = try parser.Parser.parseWithLanguage(allocator, source, tokens.slice(), lang, isModuleFile(file_path));
+    var tree = try parser.Parser.parseWithOptions(allocator, source, tokens.slice(), .{
+        .language = lang,
+        .is_module = isModuleFile(file_path),
+        .experimental_decorators = experimental_decorators,
+        .emit_events = true,
+    });
     defer tree.deinit(allocator);
 
     const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -475,6 +490,7 @@ const usage_text =
     \\  --config=<path>    Path to ez.config.json
     \\  --no-config        Disable config file loading (all rules on)
     \\  --eslint-compat    Read .eslintrc.json and map rules
+    \\  --experimental-decorators  Enable legacy TypeScript decorator syntax
     \\  --dump-tokens      Tokenize and print tokens
     \\  --dump-ast         Parse and print AST (default)
     \\  --format=json      Output diagnostics as JSON

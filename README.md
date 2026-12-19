@@ -121,6 +121,22 @@ load, or a `--config` path that does not exist, is a run failure (exit 2) with
 the file named in the message. If no config file is found, ez lints with its
 default rules; ESLint 9 exits 2 in that case instead.
 
+### Legacy TypeScript decorators
+
+To parse legacy TypeScript syntax such as constructor parameter decorators,
+set `languageOptions.parserOptions.experimentalDecorators: true` in an ESLint
+flat config entry for the files that need it. The Node and Bun lint CLIs use
+this setting. The JavaScript lint API accepts the same inline
+`languageOptions` or top-level `parserOptions`. When calling the JavaScript
+parse and native lint helpers directly, pass
+`{ parserOptions: { experimentalDecorators: true } }` in their options.
+The native Zig CLI accepts `--experimental-decorators` in lint and AST dump
+modes.
+
+Legacy decorator parsing is off by default. Set it explicitly in ez even
+when `tsconfig.json` already enables it for TypeScript. The option controls
+parser syntax only.
+
 ## Security notes
 
 - Loading an ESLint config or plugin runs its JavaScript with your user's

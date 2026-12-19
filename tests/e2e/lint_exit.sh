@@ -10,6 +10,8 @@ mkdir "$TMP/warnings" "$TMP/errors"
 printf 'debugger;\n' > "$TMP/warnings/a.js"
 printf 'debugger;\n' > "$TMP/errors/a.js"
 printf '{"rules":{"no-debugger":"error"}}' > "$TMP/error.json"
+mkdir "$TMP/decorators"
+printf 'class C { constructor(@Inject() value: unknown) { debugger; } }\n' > "$TMP/decorators/class.ts"
 printf '{ not json' > "$TMP/bad.json"
 check() {
   local expected=$1
@@ -43,6 +45,18 @@ grep -q 'warning(no-debugger)' "$TMP/output"
 check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
+for target in "$TMP/decorators/class.ts" "$TMP/decorators"; do
+  "$BIN" --lint --rule=no-debugger --format=json "$target" > "$TMP/output" || test "$?" -eq 1
+  grep -q 'Decorators are not valid here' "$TMP/output"
+  check 0 --rule=no-debugger --format=json --experimental-decorators "$target"
+  grep -Eq '"rule"[[:space:]]*:[[:space:]]*"no-debugger"' "$TMP/output"
+  if grep -Eq '"rule"[[:space:]]*:[[:space:]]*null' "$TMP/output"; then
+    cat "$TMP/output"
+    exit 1
+  fi
+done
+"$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
+test "$(tr -d '[:space:]' < "$TMP/output")" = "[]"
 actual=0
 "$BIN" --dump-ast --bogus > "$TMP/output" 2>&1 || actual=$?
 test "$actual" -eq 1
