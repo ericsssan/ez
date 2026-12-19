@@ -61,6 +61,8 @@ printf 'import { count } from "./count.module.ts";\nexport const next = count + 
 printf 'export const label: string = "module";\n' > "$TMP/modules/label.mts"
 printf '<!-- script comment\nconsole.log("script");\n' > "$TMP/modules/script.js"
 module_files=("$TMP/modules/"*)
+# Identical source in module mode must leave the HTML opener visible to the parser.
+cp "$TMP/modules/script.js" "$TMP/html-comment.mjs"
 check_clean() {
   check 0 --rule=no-debugger --format=json "$@"
   if [ "$(cat "$TMP/output")" != '[]' ]; then
@@ -75,6 +77,18 @@ done
 for strategy in '' pool pool2; do
   EZ_STRATEGY="$strategy" check_clean "${module_files[@]}"
   EZ_STRATEGY="$strategy" check_clean "$TMP/modules"
+  EZ_STRATEGY="$strategy" check 1 --rule=no-debugger --format=json \
+    "$TMP/modules/script.js" "$TMP/html-comment.mjs"
+  if ! grep -q 'html-comment\.mjs","line":1,"column":1,"severity":"error","rule":null,"message":"Expected expression"' "$TMP/output"; then
+    cat "$TMP/output"
+    echo "Expected a parse error at the HTML comment opener (EZ_STRATEGY=$strategy)"
+    exit 1
+  fi
+  if grep -q 'script\.js"' "$TMP/output"; then
+    cat "$TMP/output"
+    echo "Expected no diagnostics for script.js (EZ_STRATEGY=$strategy)"
+    exit 1
+  fi
 done
 # The pools' staged readers use the Darwin AIO layout above 500 KiB.
 if [ "$(uname -s)" = Darwin ]; then
