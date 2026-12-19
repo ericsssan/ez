@@ -9,6 +9,37 @@ const { lintSourceNative, buildNativeConfig } = require("../../js/index");
 const templates = require("../../scripts/eslint-message-templates.json");
 const { renderNativeMessage } = require("../../js/native-message");
 
+const maxParamsDiagnostic = {
+  ruleId: "max-params",
+  messageId: "exceed",
+  message: "Function 'take' has too many parameters (4). Maximum allowed is 3.",
+  severity: 2,
+  line: 1,
+  column: 1,
+  endLine: 1,
+  endColumn: 14,
+  fix: undefined,
+};
+
+test("max-params reports the JavaScript function head without editing the source", async () => {
+  const source = "function take(a,b,c,d) { return d; }";
+  const rule = "max-params";
+  const config = { filename: "input.js", noConfigLookup: true, rules: { [rule]: "error" } };
+  expect(await lintSource(source, config)).toEqual([maxParamsDiagnostic]);
+  expect(await fixSource(source, config)).toEqual({ fixed: source, remaining: [maxParamsDiagnostic] });
+  expect(await lintSource(source, { ...config, rules: { [rule]: ["error", { max: 4 }] } })).toEqual([]);
+});
+
+test("max-params preserves TypeScript this-parameter counting", async () => {
+  const source = "function take(this: void,a:number,b:number,c:number) {}";
+  const config = { filename: "input.ts", noConfigLookup: true };
+  expect(await lintSource(source, { ...config, rules: { "max-params": "error" } })).toEqual([]);
+  for (const options of [{ countThis: "always" }, { countVoidThis: true }]) {
+    const rules = { "max-params": ["error", options] };
+    expect(await lintSource(source, { ...config, rules })).toEqual([maxParamsDiagnostic]);
+  }
+});
+
 const builtinMessageRules = {
   "no-buffer-constructor": "error",
   "no-new-native-nonconstructor": "error",

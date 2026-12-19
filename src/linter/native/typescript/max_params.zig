@@ -1,5 +1,5 @@
 // HAND-WRITTEN.
-// Rule: @typescript-eslint/max-params
+// Rule: max-params
 //
 // Reports functions whose parameter count exceeds `max` (default 3).
 // Honors the TS-specific `countVoidThis` option — when false, a
@@ -20,7 +20,6 @@ pub const meta = RuleMeta{
     .category = .style,
     .default_severity = .@"error",
     .description = "Enforce a maximum number of parameters in function definitions",
-    .lang = .ts_only,
 };
 
 pub const relevant_tags = [_]Node.Tag{
