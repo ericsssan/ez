@@ -2,12 +2,14 @@
   "name": "@ericsssan/ez",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": "^20.19.0 || ^22.13.0 || >=24" },
-  "description": "Fast JavaScript/TypeScript linter — native Zig rules + ESLint compat",
+  "engines": {
+    "node": "^20.19.0 || ^22.13.0 || >=24"
+  },
+  "description": "Fast JavaScript/TypeScript linter \u2014 native Zig rules + ESLint compat",
   "main": "api.js",
   "bin": {
-    "ez": "../bin/ez.js",
-    "ez-language-server": "../bin/ez-lsp.js"
+    "ez": "bin/ez.js",
+    "ez-language-server": "bin/ez-lsp.js"
   },
   "exports": {
     ".": "./api.js",
@@ -15,17 +17,12 @@
     "./runner": "./eslint-runner.js"
   },
   "files": [
-    "api.js",
-    "index.js",
-    "estree-adapter.js",
-    "eslint-runner.js",
-    "load-plugin.js",
-    "lint.js",
-    "lsp-server.js"
+    "*.js",
+    "bin/",
+    "ez.node"
   ],
   "license": "MIT",
   "devDependencies": {
-    "eslint": "^10.2.0",
     "eslint-plugin-import": "^2.32.0",
     "eslint-plugin-n": "^17.24.0"
   },
@@ -45,11 +42,19 @@
     "esutils": "^2.0.3",
     "js-yaml": "^4.1.1",
     "minimatch": "^11.0.8",
-    "oxc-parser": "^0.127.0"
+    "oxc-parser": "^0.127.0",
+    "eslint": "^10.2.0",
+    "esquery": "^1.7.0"
   },
   "overrides": {
-    "eslint-plugin-import": { "eslint": "$eslint" },
-    "eslint-plugin-react": { "eslint": "$eslint" },
-    "eslint-plugin-sonarjs": { "minimatch": "^11.0.8" }
+    "eslint-plugin-import": {
+      "eslint": "$eslint"
+    },
+    "eslint-plugin-react": {
+      "eslint": "$eslint"
+    },
+    "eslint-plugin-sonarjs": {
+      "minimatch": "^11.0.8"
+    }
   }
 }

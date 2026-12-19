@@ -477,7 +477,7 @@ function _closeTypeFacade(sourceCode) {
 let _esquery = null;
 function esquery() {
   if (!_esquery) {
-    try { _esquery = require("./node_modules/esquery"); } catch { _esquery = null; }
+    try { _esquery = require("esquery"); } catch { _esquery = null; }
   }
   return _esquery;
 }
@@ -913,7 +913,7 @@ for (const t of [T.while_stmt, T.do_while_stmt, T.for_stmt, T.for_in_stmt, T.for
 
 (function patchAstUtils() {
   let astUtils;
-  try { astUtils = require("./node_modules/eslint/lib/rules/utils/ast-utils"); }
+  try { astUtils = require(require("node:path").join(require("node:path").dirname(require.resolve("eslint/package.json")), "lib/rules/utils/ast-utils.js")); }
   catch { return; } // ESLint not present — nothing to patch
 
   const _origIsFunction = astUtils.isFunction;
@@ -5210,7 +5210,7 @@ class SourceCode {
   get visitorKeys() {
     if (!SourceCode._visitorKeys) {
       try {
-        SourceCode._visitorKeys = require("./node_modules/eslint-visitor-keys").KEYS;
+        SourceCode._visitorKeys = require("eslint-visitor-keys").KEYS;
       } catch {
         SourceCode._visitorKeys = Object.create(null);
       }

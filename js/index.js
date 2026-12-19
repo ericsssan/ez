@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const path = require("node:path");
 const { AstView, setTagNames, reset: resetView } = require("./estree-adapter");
 
 // ── Load native binding ──────────────────────────────────────────
@@ -11,7 +12,7 @@ function loadBinding() {
   if (binding) return binding;
 
   try {
-    binding = require("../zig-out/lib/ez.node");
+    binding = require(path.join(__dirname, fs.existsSync(path.join(__dirname, "ez.node")) ? "ez.node" : "../zig-out/lib/ez.node"));
   } catch {
     try {
       binding = require("../zig-out/lib/libez.dylib");

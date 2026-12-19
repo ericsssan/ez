@@ -31,9 +31,10 @@ that runs ESLint plugin rules on ez's AST.
 - Legacy `.eslintrc.*` configs are not loaded by `bin/ez.js`; use a flat config.
   (The native CLI reads `ez.config.json`, or `.eslintrc.json` with
   `--eslint-compat`.)
-- No prebuilt binaries, and the npm packaging is not ready: `js/package.json` is
-  private, its `bin` entries point outside the package, its `files` list is
-  incomplete, and it does not include `ez.node`. Build from source.
+- No prebuilt binaries: `js/package.json` remains private and requires a source
+  build. The npm tarball includes in-package CLI entrypoints and runtime JS
+  modules, but needs a matching native binding supplied manually (see below).
+  Platform binary distribution is tracked in #32.
 - CI builds and tests on Linux and macOS only. Windows is not tested.
 
 ## Build
@@ -50,6 +51,20 @@ cd js && npm ci      # JS dependencies for bin/ez.js
 
 The default build compiles the Node-API module with ReleaseFast and can use
 more than 4 GB of memory.
+
+For a local packed installation, build `ez.node` from the same checkout as the
+JS package and for the target platform. The build leaves it at
+`zig-out/lib/ez.node`; it does not copy it into `js/`. After installing the
+tarball, copy that file to `<install-root>/node_modules/@ericsssan/ez/ez.node`.
+Alternatively, stage it at `js/ez.node` before `cd js && npm pack`: the manifest
+includes that file when present. The loader prefers the in-package binding and
+retains the `zig-out/lib` fallback for source checkouts. An unstaged tarball
+does not supply the native binding itself.
+
+`scripts/test-npm-pack.cjs` packs and installs into a temporary directory, then
+copies the freshly built binding into the installed package. It checks the CLI
+version and a `no-debugger` lint diagnostic; it checks that the LSP entrypoint is
+present in the tarball, but does not exercise the LSP server.
 
 ## Use
 
