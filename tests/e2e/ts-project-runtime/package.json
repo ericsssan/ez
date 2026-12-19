@@ -1,0 +1,7 @@
+{
+  "name": "ez-ts-project-test-runtime",
+  "private": true,
+  "devDependencies": {
+    "typescript": "7.1.2"
+  }
+}

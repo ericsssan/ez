@@ -130,6 +130,10 @@ test("configured TS project adds cross-file reports and keeps local spans and di
     ]],
   ]);
   const [crossFile, local] = rows.map(row => row.diagnostics);
+  const floatingMessage = "Promises must be awaited, end with a call to .catch, end with a call to .then with a rejection handler" +
+    " or be explicitly marked as ignored with the `void` operator.";
+  assert.equal(crossFile[0].message, floatingMessage);
+  assert.equal(crossFile[4].message, `${floatingMessage} A rejection handler that is not a function will be ignored.`);
   for (const diagnostic of crossFile) {
     const native = local.find(d => d.messageId === diagnostic.messageId);
     assert.ok(native?.message, diagnostic.messageId);
