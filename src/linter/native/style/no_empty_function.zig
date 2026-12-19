@@ -249,10 +249,11 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
 /// ESLint reports `node.body.loc` (the `{}` block span) with messageId
 /// "unexpected".  Use reportSpanWithMessageId on the body span.
 fn reportEmpty(node: NodeIndex, body: NodeIndex, ctx: *const LintContext) void {
-    _ = node;
     if (body == .none) return;
     const sp = ctx.nodeSpan(body);
-    ctx.reportSpanWithMessageId(sp, "unexpected");
+    const description = ctx.functionDescription(node, false);
+    defer if (description.owned) ctx.allocator.free(description.text);
+    ctx.reportSpanWithMessageIdAndData(sp, "unexpected", &.{.{ .key = "name", .val = description.text }});
 }
 
 /// Check `allow` for either of two aliases.  TSe's

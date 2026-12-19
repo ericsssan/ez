@@ -46,6 +46,6 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         // Suppress duplicate reports on the same identifier node.
         if (id_node == prev_reported_node) continue;
         prev_reported_node = id_node;
-        ctx.reportWithMessageId(id_node, "assignmentToFunctionParam");
+        ctx.reportWithMessageIdAndData(id_node, "assignmentToFunctionParam", &.{.{ .key = "name", .val = ctx.sourceText(id_node) }});
     }
 }

@@ -20,6 +20,7 @@ const {
 const { runPlugins, applyDisableDirectives } = require("./eslint-runner");
 const { minimatch } = require("minimatch");
 const { loadCoreRules, loadPlugin, getNativeMessageTemplate } = require("./load-plugin");
+const { renderNativeMessage } = require("./native-message");
 
 // Type-aware services init is deferred — eslint-runner calls ts-services
 // lazily on the first file that needs parserServices.  Keeps JS-only
@@ -437,7 +438,7 @@ function _fromNativeDiag(d) {
   // — so dynamic messages like "Duplicate param 'X'." come out fully formed.
   let message = template ?? (d.messageId ? `[${d.ruleName}/${d.messageId}]` : `[${d.ruleName}]`);
   if (template && d.data) {
-    message = template.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k) => d.data[k] ?? `{{${k}}}`);
+    message = renderNativeMessage(template, d.data);
   }
   // ESLint columns are 1-based; native diags carry 0-based byte columns.
   const col    = d.col != null ? d.col + 1 : 0;

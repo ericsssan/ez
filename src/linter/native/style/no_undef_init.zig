@@ -44,7 +44,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         const id_span = ctx.nodeSpan(id_node);
         const decl_span = ctx.nodeSpan(node);
         if (!ctx.rangeContainsComment(id_span.end, decl_span.end)) {
-            ctx.reportSpanWithFixAndMessageId(decl_span, .{ .start = id_span.end, .end = decl_span.end }, "", "unnecessaryUndefinedInit");
+            ctx.reportSpanWithFixAndMessageIdAndData(decl_span, .{ .start = id_span.end, .end = decl_span.end }, "", "unnecessaryUndefinedInit", &data);
             return;
         }
     }
