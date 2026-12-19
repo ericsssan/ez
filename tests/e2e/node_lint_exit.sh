@@ -74,9 +74,9 @@ CONFIG
 printf 'debugger;\n' > "$TMP/a.js"
 cp "$TMP/a.js" "$TMP/before"
 check 0 --config="$TMP/collision.cjs" "$TMP/a.js"
-! grep -q no-debugger "$TMP/out"
+if grep -q no-debugger "$TMP/out"; then echo "Unexpected disabled rule diagnostic"; exit 1; fi
 check 0 --fix --config="$TMP/collision.cjs" "$TMP/a.js"
-! grep -q no-debugger "$TMP/out"
+if grep -q no-debugger "$TMP/out"; then echo "Unexpected disabled rule diagnostic"; exit 1; fi
 cmp "$TMP/before" "$TMP/a.js"
 # Explicitly enabling the full ID must execute the same real autofix.
 cat >> "$TMP/collision.cjs" <<'CONFIG'
@@ -85,11 +85,15 @@ CONFIG
 check 1 --config="$TMP/collision.cjs" "$TMP/a.js"
 grep -q custom/no-debugger "$TMP/out"
 check 0 --fix --config="$TMP/collision.cjs" "$TMP/a.js"
-! cmp -s "$TMP/before" "$TMP/a.js"
-! grep -q debugger "$TMP/a.js"
+printf '\n' > "$TMP/expected"
+if ! cmp -s "$TMP/expected" "$TMP/a.js"; then echo "Autofix bytes differ from expected"; exit 1; fi
 check 0 --config="$TMP/error.cjs" "$TMP/unmatched-*.js"
 echo 'Exact rule ID and glob regressions passed'
 printf 'module.exports = [{rules:{}}]' > "$TMP/empty.cjs"
 printf 'debugger;\n' > "$TMP/a.js"
 check 0 --config="$TMP/empty.cjs" "$TMP/a.js"
-! grep -q no-debugger "$TMP/out"
+if grep -q no-debugger "$TMP/out"; then echo "Unexpected disabled rule diagnostic"; exit 1; fi
+
+printf 'module.exports = [{}]' > "$TMP/default.cjs"
+check 0 --config="$TMP/default.cjs" "$TMP/a.js"
+grep -q no-debugger "$TMP/out"
