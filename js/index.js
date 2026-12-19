@@ -323,6 +323,7 @@ function _parseDiags(bytesWritten, srcBytes) {
   const count = dv.getUint32(0, true);
   const ruleNames = _getNativeRuleNames();
   const diags = [];
+  const suggestionFixes = [];
   // Precompute line-starts ONCE per file so per-diag line/col is a binary
   // search (O(log L)) instead of a per-diag full scan (O(offset)).
   const lineStarts = srcBytes ? _buildLineStarts(srcBytes) : null;
@@ -396,11 +397,31 @@ function _parseDiags(bytesWritten, srcBytes) {
         const tlen     = dv.getUint16(pos, true); pos += 2;
         if (pos + tlen > bytesWritten) break;
         const tBytes = new Uint8Array(_lintOutBuf, pos, tlen); pos += tlen;
-        suggestions.push({ messageId, fix: { range: [fixStart, fixEnd], text: td.decode(tBytes) } });
+        const fix = { range: [fixStart, fixEnd], text: td.decode(tBytes) };
+        suggestions.push({ messageId, fix });
+        suggestionFixes.push(fix);
       }
       if (suggestions.length > 0) diag.suggestions = suggestions;
     }
     diags.push(diag);
+  }
+  if (srcBytes && suggestionFixes.length > 0) {
+    // Resolve all suggestion endpoints in one forward scan of the source.
+    const offsets = new Map();
+    for (const { range: [start, end] } of suggestionFixes) {
+      offsets.set(start, 0);
+      offsets.set(end, 0);
+    }
+    let previous = 0;
+    let units = 0;
+    for (const offset of [...offsets.keys()].sort((a, b) => a - b)) {
+      units += _utf16Length(srcBytes, previous, offset);
+      offsets.set(offset, units);
+      previous = offset;
+    }
+    for (const fix of suggestionFixes) {
+      fix.range = fix.range.map(offset => offsets.get(offset));
+    }
   }
   return diags;
 }
@@ -461,30 +482,32 @@ function _offsetToLineCol(lineStarts, offset, bytes) {
   }
   const lineStart = lineStarts[lo];
   if (!bytes) return { line: lo + 1, col: offset - lineStart };
-  // Fast path: scan only when the line contains any non-ASCII byte
-  // between lineStart and offset.  ASCII-only is the dominant case.
-  let col = 0;
-  let i = lineStart;
+  return { line: lo + 1, col: _utf16Length(bytes, lineStart, offset) };
+}
+
+function _utf16Length(bytes, start, offset) {
+  let units = 0;
+  let i = start;
   const end = offset > bytes.length ? bytes.length : offset;
   while (i < end) {
     const b = bytes[i];
     if (b < 0x80) {
-      col++; i++;
+      units++; i++;
     } else if ((b & 0xE0) === 0xC0) {
-      col++; i += 2;
+      units++; i += 2;
     } else if ((b & 0xF0) === 0xE0) {
-      col++; i += 3;
+      units++; i += 3;
     } else if ((b & 0xF8) === 0xF0) {
       // 4-byte UTF-8 → surrogate pair (2 UTF-16 units). A span endpoint may
       // land between the two surrogates — no-misleading-character-class reports
       // ZWJ sequences at surrogate granularity. Count one unit for the partial.
-      if (i + 4 > end) { col += (end - i >= 2) ? 1 : 0; i = end; }
-      else { col += 2; i += 4; }
+      if (i + 4 > end) { units += (end - i >= 2) ? 1 : 0; i = end; }
+      else { units += 2; i += 4; }
     } else {
-      col++; i++;
+      units++; i++;
     }
   }
-  return { line: lo + 1, col };
+  return units;
 }
 
 /**
