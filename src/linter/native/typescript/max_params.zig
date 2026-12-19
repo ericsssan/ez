@@ -87,7 +87,9 @@ fn readLimit(value: ?std.json.Value) ?u32 {
         .number_string => std.fmt.parseFloat(f64, limit.number_string) catch return null,
         else => return null,
     };
-    return if (number > max_count and @trunc(number) == number) max_count else null;
+    if (!std.math.isFinite(number) or number < 0 or @trunc(number) != number) return null;
+    if (number >= max_count) return max_count;
+    return @intFromFloat(number);
 }
 
 fn paramsOf(node: NodeIndex, ctx: *const LintContext) ?[]const u32 {
