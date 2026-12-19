@@ -1,3 +1,4 @@
+const std = @import("std");
 const ast = @import("es_parser").ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
@@ -61,7 +62,16 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     const loop_span = ctx.nodeSpan(loop);
 
     const ref_count = refs.count();
-    var has_unsafe = false;
+    var unsafe_names: std.StringHashMapUnmanaged(?[]u8) = .empty;
+    defer {
+        var storage_iter = unsafe_names.valueIterator();
+        while (storage_iter.next()) |storage| {
+            if (storage.*) |bytes| ctx.allocator.free(bytes);
+        }
+        unsafe_names.deinit(ctx.allocator);
+    }
+    var quoted_names: std.ArrayList(u8) = .empty;
+    defer quoted_names.deinit(ctx.allocator);
 
     var ri: u32 = 0;
     while (ri < ref_count) : (ri += 1) {
@@ -78,14 +88,28 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         const sym_scope = symbols.getScope(sym_id);
         if (scopes.isAncestor(sym_scope, fn_scope)) continue;
 
-        if (!isSafeSymbol(sym_id, loop, loop_span, fn_scope, scopes, symbols, refs, ctx)) {
-            has_unsafe = true;
-            break;
+        const name = symbols.getName(sym_id);
+        if (unsafe_names.contains(name)) continue;
+        if (isSafeSymbol(sym_id, loop, loop_span, fn_scope, scopes, symbols, refs, ctx)) continue;
+
+        const display = ctx.identifierForDisplay(name);
+        const entry = unsafe_names.getOrPut(ctx.allocator, display.text) catch {
+            if (display.storage) |storage| ctx.allocator.free(storage);
+            return;
+        };
+        if (entry.found_existing) {
+            if (display.storage) |storage| ctx.allocator.free(storage);
+            continue;
         }
+        entry.value_ptr.* = display.storage;
+        if (quoted_names.items.len != 0) quoted_names.appendSlice(ctx.allocator, ", ") catch return;
+        quoted_names.append(ctx.allocator, '\'') catch return;
+        quoted_names.appendSlice(ctx.allocator, display.text) catch return;
+        quoted_names.append(ctx.allocator, '\'') catch return;
     }
 
-    if (has_unsafe) {
-        ctx.reportWithMessageId(node, "unsafeRefs");
+    if (quoted_names.items.len != 0) {
+        ctx.reportWithMessageIdAndData(node, "unsafeRefs", &.{.{ .key = "varNames", .val = quoted_names.items }});
     }
 }
 

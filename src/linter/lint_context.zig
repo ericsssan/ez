@@ -8034,10 +8034,20 @@ pub const LintContext = struct {
         }
     }
 
+    /// Return an identifier's spelling for display, decoding any Unicode escapes.
+    pub fn identifierForDisplay(self: *const LintContext, raw: []const u8) struct { text: []const u8, storage: ?[]u8 } {
+        if (std.mem.indexOfScalar(u8, raw, '\\') == null) return .{ .text = raw, .storage = null };
+        const storage = self.allocator.alloc(u8, raw.len) catch return .{ .text = raw, .storage = null };
+        const len = parser.Parser.decodeIdentForCompare(raw, storage);
+        return .{ .text = storage[0..len], .storage = storage };
+    }
+
     /// ESLint-style function description used by diagnostic templates.
     pub fn functionDescription(self: *const LintContext, node: NodeIndex, capitalize: bool) struct { text: []const u8, owned: bool } {
         const tag = self.nodeTag(node);
         var name: ?[]const u8 = null;
+        var name_storage: ?[]u8 = null;
+        defer if (name_storage) |storage| self.allocator.free(storage);
         const kind: []const u8 = switch (tag) {
             .arrow_fn, .async_arrow_fn => "arrow function",
             .getter_def, .computed_getter_def => "getter",
@@ -8049,7 +8059,11 @@ pub const LintContext = struct {
         switch (tag) {
             .fn_decl, .fn_expr, .async_fn_decl, .async_fn_expr, .generator_fn_decl, .generator_fn_expr, .async_generator_fn_decl, .async_generator_fn_expr => {
                 const fd = self.extraData(ast_mod.FnData, @intFromEnum(self.nodeData(node).lhs));
-                if (fd.name != .none) name = self.sourceText(fd.name);
+                if (fd.name != .none) {
+                    const display = self.identifierForDisplay(self.sourceText(fd.name));
+                    name = display.text;
+                    name_storage = display.storage;
+                }
             },
             .method_def, .getter_def, .setter_def => name = self.sourceText(self.nodeData(node).lhs),
             else => {},
@@ -9901,7 +9915,7 @@ pub const LintContext = struct {
                 self.ctCheckAssignment(node, name, init, false);
             } else if (self.ctIsAlias(name) and !self.aliasAssignedThisInScope(node, name)) {
                 // checkWasAssigned: declared alias never assigned `this` in scope.
-                self.reportSpanWithMessageId(self.nodeSpan(node), "aliasNotAssignedToThis");
+                self.ctReportAlias(node, "aliasNotAssignedToThis", name);
             }
             return;
         }
@@ -9914,10 +9928,15 @@ pub const LintContext = struct {
     fn ctCheckAssignment(self: *const LintContext, node: NodeIndex, name: []const u8, value: NodeIndex, is_compound: bool) void {
         const is_this = self.ast.nodeTag(self.nodeSkipGrouping(value)) == .this_expr;
         if (self.ctIsAlias(name)) {
-            if (!is_this or is_compound) self.reportSpanWithMessageId(self.nodeSpan(node), "aliasNotAssignedToThis");
+            if (!is_this or is_compound) self.ctReportAlias(node, "aliasNotAssignedToThis", name);
         } else if (is_this) {
-            self.reportSpanWithMessageId(self.nodeSpan(node), "unexpectedAlias");
+            self.ctReportAlias(node, "unexpectedAlias", name);
         }
+    }
+    fn ctReportAlias(self: *const LintContext, node: NodeIndex, message_id: []const u8, name: []const u8) void {
+        const display = self.identifierForDisplay(name);
+        defer if (display.storage) |storage| self.allocator.free(storage);
+        self.reportWithMessageIdAndData(node, message_id, &.{.{ .key = "name", .val = display.text }});
     }
     fn ctIsAlias(self: *const LintContext, name: []const u8) bool {
         const all = self.rule_options_all orelse return false;
@@ -10651,6 +10670,15 @@ pub const LintContext = struct {
         return .none;
     }
 
+    fn logicalAssignmentOperator(tag: Node.Tag) []const u8 {
+        return switch (tag) {
+            .logical_and => "&&=",
+            .logical_or => "||=",
+            .nullish_coalesce => "??=",
+            else => unreachable,
+        };
+    }
+
     pub fn checkLogicalAssignmentOperators(self: *const LintContext, node: NodeIndex) void {
         const tag = self.ast.nodeTag(node);
         const d = self.ast.nodeData(node);
@@ -10659,7 +10687,7 @@ pub const LintContext = struct {
         if (is_never) {
             switch (tag) {
                 .logical_and_assign, .logical_or_assign, .nullish_assign =>
-                    self.reportWithMessageId(node, "unexpected"),
+                    self.reportWithMessageIdAndData(node, "unexpected", &.{.{ .key = "operator", .val = self.tokenText(self.nodeMainToken(node)) }}),
                 else => {},
             }
             return;
@@ -10693,7 +10721,7 @@ pub const LintContext = struct {
                 const assign_lhs = self.nodeSkipGrouping(d.lhs);
                 if (assign_lhs == .none or leftmost == .none) return;
                 if (self.nodeSameReference(assign_lhs, leftmost))
-                    self.reportWithMessageId(node, "assignment");
+                    self.reportWithMessageIdAndData(node, "assignment", &.{.{ .key = "operator", .val = logicalAssignmentOperator(root_op) }});
             },
             // Logical pattern: `a || (a = b)`
             .logical_or, .logical_and, .nullish_coalesce => {
@@ -10709,7 +10737,7 @@ pub const LintContext = struct {
                 const lhs_tag = self.ast.nodeTag(lhs);
                 if (lhs_tag == .optional_member_expr or lhs_tag == .optional_computed_member_expr) return;
                 if (self.nodeSameReference(lhs, assign_lhs))
-                    self.reportWithMessageId(node, "logical");
+                    self.reportWithMessageIdAndData(node, "logical", &.{.{ .key = "operator", .val = logicalAssignmentOperator(tag) }});
             },
             // If-statement pattern (enforceForIfStatements)
             .if_stmt => {
@@ -10736,19 +10764,19 @@ pub const LintContext = struct {
                 // Truthy (&&=): condition IS the target
                 const truthy_ref = self.laTruthyRef(condition);
                 if (truthy_ref != .none and self.nodeSameReference(truthy_ref, assign_lhs)) {
-                    self.reportWithMessageId(node, "if");
+                    self.reportWithMessageIdAndData(node, "if", &.{.{ .key = "operator", .val = "&&=" }});
                     return;
                 }
                 // Falsy (||=): condition is `!target`
                 const falsy_ref = self.laFalsyRef(condition);
                 if (falsy_ref != .none and self.nodeSameReference(falsy_ref, assign_lhs)) {
-                    self.reportWithMessageId(node, "if");
+                    self.reportWithMessageIdAndData(node, "if", &.{.{ .key = "operator", .val = "||=" }});
                     return;
                 }
                 // Nullish (??=): condition is null/undefined check on target
                 const nullish_ref = self.laNullishRef(condition);
                 if (nullish_ref != .none and self.nodeSameReference(nullish_ref, assign_lhs)) {
-                    self.reportWithMessageId(node, "if");
+                    self.reportWithMessageIdAndData(node, "if", &.{.{ .key = "operator", .val = "??=" }});
                     return;
                 }
             },
