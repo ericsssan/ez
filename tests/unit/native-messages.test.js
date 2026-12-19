@@ -89,6 +89,23 @@ for (const [source, literal, message] of [
   });
 }
 
+test("public no-array-for-each opt-in renders the Unicorn diagnostic message", async () => {
+  const rule = "no-array-for-each";
+  const source = "/* 😀 */ items.forEach(visit);\nitems?.forEach(visit);\nReact.Children.forEach(items, visit);";
+  const config = { filename: "input.js", noConfigLookup: true, rules: { [rule]: "warn" } };
+  const optIn = { ...config, corePlugins: [{ meta: { name: rule } }] };
+  const expected = [16, 8].map((column, index) => ({
+    ruleId: rule, messageId: "error", message: "Use `for…of` instead of `.forEach(…)`.", severity: 1,
+    line: index + 1, column, endLine: index + 1, endColumn: column + "forEach".length,
+    fix: undefined,
+  }));
+
+  expect(await lintSource(source, config)).toEqual([]);
+  expect(await lintSource(source, { ...optIn, rules: { [rule]: "off" } })).toEqual([]);
+  expect(await lintSource(source, optIn)).toEqual(expected);
+  expect(await fixSource(source, optIn)).toEqual({ fixed: source, remaining: expected });
+});
+
 const cases = [
   ["eqeqeq", "if (a == b) {}", "Expected '===' and instead saw '=='."],
   ["eqeqeq", "if (typeof a != 'string') {}", "Expected '!==' and instead saw '!='."],
