@@ -87,14 +87,19 @@ test("fixSource applies primary fixes and leaves native suggestions available", 
   const [primary, suggestion] = await lintSource(input, config);
   assert.equal(primary.ruleId, "eqeqeq");
   assert.deepEqual(primary.fix, { range: [13, 15], text: "===" });
-  const [bomPrimary] = await lintSource("\uFEFF" + input, config);
-  assert.deepEqual(bomPrimary.fix, primary.fix);
+  const bomInput = "\uFEFF" + input;
+  const [bomPrimary, bomSuggestion] = await lintSource(bomInput, config);
+  assert.deepEqual(bomPrimary.fix, { range: [14, 16], text: "===" });
   assert.equal(primary.suggestions, undefined);
   assert.equal(suggestion.fix, undefined);
   assert.equal(suggestion.suggestions[0].messageId, "suggestString");
   assert.deepEqual(await fixSource(input, config), {
     fixed: 'typeof value === "string";\ntypeof value === undefined;',
     remaining: [suggestion],
+  });
+  assert.deepEqual(await fixSource(bomInput, config), {
+    fixed: '\uFEFFtypeof value === "string";\ntypeof value === undefined;',
+    remaining: [bomSuggestion],
   });
 });
 

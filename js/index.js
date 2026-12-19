@@ -319,8 +319,8 @@ function _getNativeRuleNames() {
  */
 function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   if (bytesWritten < 4) return [];
-  // Native diagnostic offsets are relative to the source after stripping its
-  // BOM. File parsing already reflects that in the header's source slice.
+  // Native offsets start after the BOM. The file parser already strips it
+  // from the source slice in the header.
   const hasRawBOM = !hasStrippedBOM && srcBytes?.[0] === 0xEF
     && srcBytes[1] === 0xBB && srcBytes[2] === 0xBF;
   if (hasRawBOM) srcBytes = srcBytes.subarray(3);
@@ -328,7 +328,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   const count = dv.getUint32(0, true);
   const ruleNames = _getNativeRuleNames();
   const diags = [];
-  const suggestionFixes = [];
+  const editFixes = [];
   // Precompute line-starts ONCE per file so per-diag line/col is a binary
   // search (O(log L)) instead of a per-diag full scan (O(offset)).
   const lineStarts = srcBytes ? _buildLineStarts(srcBytes) : null;
@@ -370,6 +370,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
       if (pos + fixTextLen > bytesWritten) break;
       const fixTextBytes = new Uint8Array(_lintOutBuf, pos, fixTextLen); pos += fixTextLen;
       diag.fix = { range: [fixStart, fixEnd], text: td.decode(fixTextBytes) };
+      editFixes.push(diag.fix);
     }
     if (hasData) {
       if (pos + 1 > bytesWritten) break;
@@ -404,28 +405,28 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
         const tBytes = new Uint8Array(_lintOutBuf, pos, tlen); pos += tlen;
         const fix = { range: [fixStart, fixEnd], text: td.decode(tBytes) };
         suggestions.push({ messageId, fix });
-        suggestionFixes.push(fix);
+        editFixes.push(fix);
       }
       if (suggestions.length > 0) diag.suggestions = suggestions;
     }
     diags.push(diag);
   }
-  if (srcBytes && suggestionFixes.length > 0) {
-    // Resolve all suggestion endpoints in one forward scan of the source.
+  if (srcBytes && editFixes.length > 0) {
+    // Convert every edit endpoint in one forward scan. The BOM occupies
+    // one UTF-16 code unit in the original text.
     const offsets = new Map();
-    for (const { range: [start, end] } of suggestionFixes) {
+    for (const { range: [start, end] } of editFixes) {
       offsets.set(start, 0);
       offsets.set(end, 0);
     }
     let previous = 0;
-    // Suggestions are edits against the original input, including its BOM.
     let units = hasRawBOM || hasStrippedBOM ? 1 : 0;
     for (const offset of [...offsets.keys()].sort((a, b) => a - b)) {
       units += _utf16Length(srcBytes, previous, offset);
       offsets.set(offset, units);
       previous = offset;
     }
-    for (const fix of suggestionFixes) {
+    for (const fix of editFixes) {
       fix.range = fix.range.map(offset => offsets.get(offset));
     }
   }

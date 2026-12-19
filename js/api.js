@@ -432,11 +432,15 @@ function _normalizeSeverity(val) {
 
 // ── Diagnostic format ───────────────────────────────────────────
 
-function _fromRunnerReport(r) {
+function _fromRunnerReport(r, hasBOM) {
   // ESLint Linter.verify() returns 1-based columns even though ESTree node.loc
   // is 0-based; convert at the API boundary so consumers get the ESLint shape.
   const startCol = r.loc?.start?.column;
   const endCol   = r.loc?.end?.column;
+  // RuleFixer uses the AST text, whose coordinates exclude the BOM.
+  const fix = r.fix && hasBOM
+    ? { ...r.fix, range: r.fix.range.map(offset => offset + 1) }
+    : r.fix;
   const out = {
     ruleId: r.ruleId || null,
     message: r.message,
@@ -446,7 +450,7 @@ function _fromRunnerReport(r) {
     column: startCol != null ? startCol + 1 : 0,
     endLine: r.loc?.end?.line ?? undefined,
     endColumn: endCol != null ? endCol + 1 : undefined,
-    fix: r.fix || undefined,
+    fix: fix || undefined,
   };
   if (r.suggestions) out.suggestions = r.suggestions;
   return out;
@@ -551,7 +555,7 @@ function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
   // Merge diagnostics
   const diagnostics = [
     ...nativeDiags.map(_fromNativeDiag),
-    ...reports.map(_fromRunnerReport),
+    ...reports.map(r => _fromRunnerReport(r, ast.hasBOM)),
   ].sort((a, b) => (a.line - b.line) || (a.column - b.column));
 
   // Only reachable with a custom parser: never fix a file ez couldn't parse.
@@ -585,7 +589,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
 
   const diagnostics = [
     ...nativeDiags.map(_fromNativeDiag),
-    ...reports.map(_fromRunnerReport),
+    ...reports.map(r => _fromRunnerReport(r, ast.hasBOM)),
   ].sort((a, b) => (a.line - b.line) || (a.column - b.column));
   // Only reachable with a custom parser: never fix a file ez couldn't parse.
   return ast.parseError ? _withoutFixes(diagnostics) : diagnostics;
@@ -716,7 +720,7 @@ async function fix(targets, config = {}) {
       const fixes = _hasFatal(diagnostics) ? []
         : diagnostics.filter(d => d.fix).flatMap(d => Array.isArray(d.fix) ? d.fix : [d.fix]);
       if (fixes.length > 0) {
-        const source = ast.source;
+        const source = ast.hasBOM ? "\uFEFF" + ast.source : ast.source;
         const fixed = applyFixes(source, fixes);
         if (fixed !== source) {
           fs.writeFileSync(file, fixed);
