@@ -317,12 +317,18 @@ function _getNativeRuleNames() {
  * lets the JS side hydrate `messageId` and look up the human-readable
  * `message` template from rule.meta.messages.
  */
-function _parseDiags(bytesWritten, srcBytes) {
+function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   if (bytesWritten < 4) return [];
+  // Native offsets start after the BOM. The file parser already strips it
+  // from the source slice in the header.
+  const hasRawBOM = !hasStrippedBOM && srcBytes?.[0] === 0xEF
+    && srcBytes[1] === 0xBB && srcBytes[2] === 0xBF;
+  if (hasRawBOM) srcBytes = srcBytes.subarray(3);
   const dv = new DataView(_lintOutBuf);
   const count = dv.getUint32(0, true);
   const ruleNames = _getNativeRuleNames();
   const diags = [];
+  const primaryFixes = [];
   // Precompute line-starts ONCE per file so per-diag line/col is a binary
   // search (O(log L)) instead of a per-diag full scan (O(offset)).
   const lineStarts = srcBytes ? _buildLineStarts(srcBytes) : null;
@@ -364,6 +370,7 @@ function _parseDiags(bytesWritten, srcBytes) {
       if (pos + fixTextLen > bytesWritten) break;
       const fixTextBytes = new Uint8Array(_lintOutBuf, pos, fixTextLen); pos += fixTextLen;
       diag.fix = { range: [fixStart, fixEnd], text: td.decode(fixTextBytes) };
+      primaryFixes.push(diag.fix);
     }
     if (hasData) {
       if (pos + 1 > bytesWritten) break;
@@ -401,6 +408,25 @@ function _parseDiags(bytesWritten, srcBytes) {
       if (suggestions.length > 0) diag.suggestions = suggestions;
     }
     diags.push(diag);
+  }
+  if (srcBytes && primaryFixes.length > 0) {
+    // Convert every edit endpoint in one forward scan. The BOM occupies
+    // one UTF-16 code unit in the original text.
+    const offsets = new Map();
+    for (const { range: [start, end] } of primaryFixes) {
+      offsets.set(start, 0);
+      offsets.set(end, 0);
+    }
+    let previous = 0;
+    let units = hasRawBOM || hasStrippedBOM ? 1 : 0;
+    for (const offset of [...offsets.keys()].sort((a, b) => a - b)) {
+      units += _utf16Length(srcBytes, previous, offset);
+      offsets.set(offset, units);
+      previous = offset;
+    }
+    for (const fix of primaryFixes) {
+      fix.range = fix.range.map(offset => offsets.get(offset));
+    }
   }
   return diags;
 }
@@ -461,30 +487,32 @@ function _offsetToLineCol(lineStarts, offset, bytes) {
   }
   const lineStart = lineStarts[lo];
   if (!bytes) return { line: lo + 1, col: offset - lineStart };
-  // Fast path: scan only when the line contains any non-ASCII byte
-  // between lineStart and offset.  ASCII-only is the dominant case.
-  let col = 0;
-  let i = lineStart;
+  return { line: lo + 1, col: _utf16Length(bytes, lineStart, offset) };
+}
+
+function _utf16Length(bytes, start, offset) {
+  let units = 0;
+  let i = start;
   const end = offset > bytes.length ? bytes.length : offset;
   while (i < end) {
     const b = bytes[i];
     if (b < 0x80) {
-      col++; i++;
+      units++; i++;
     } else if ((b & 0xE0) === 0xC0) {
-      col++; i += 2;
+      units++; i += 2;
     } else if ((b & 0xF0) === 0xE0) {
-      col++; i += 3;
+      units++; i += 3;
     } else if ((b & 0xF8) === 0xF0) {
       // 4-byte UTF-8 → surrogate pair (2 UTF-16 units). A span endpoint may
       // land between the two surrogates — no-misleading-character-class reports
       // ZWJ sequences at surrogate granularity. Count one unit for the partial.
-      if (i + 4 > end) { col += (end - i >= 2) ? 1 : 0; i = end; }
-      else { col += 2; i += 4; }
+      if (i + 4 > end) { units += (end - i >= 2) ? 1 : 0; i = end; }
+      else { units += 2; i += 4; }
     } else {
-      col++; i++;
+      units++; i++;
     }
   }
-  return { line: lo + 1, col };
+  return units;
 }
 
 /**
@@ -904,7 +932,7 @@ function parseAndLintNative(filePath, options = {}) {
 
   const ast = _newAstView(buf);
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
-  const diags = _parseDiags(bytesUsed, srcBytes);
+  const diags = _parseDiags(bytesUsed, srcBytes, ast.hasBOM);
   return { ast, diags };
 }
 
