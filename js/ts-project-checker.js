@@ -165,15 +165,15 @@ async function openProject(configPath) {
         const expr = statement.expression;
         const kind = supportedExpressions.get(expr?.type);
         if (!kind || (expr.type === "MemberExpression" && expr.computed)) continue;
+        const { start, end } = statement.loc;
+        if (suppressed(start.line)) continue;
+        const span = `${start.line}:${start.column + 1}:${end.line}:${end.column + 1}`;
+        if (reported.has(span)) continue;
         const target = statements.get(`${statement.start}:${statement.end}`);
         if (!target || target.kind !== SyntaxKind[kind] ||
             target.getStart(source) !== expr.start || target.end !== expr.end) {
           throw tsFailure(`could not map expression in ${file} at offsets ${expr.start}–${expr.end}`);
         }
-        const { start, end } = statement.loc;
-        if (suppressed(start.line)) continue;
-        const span = `${start.line}:${start.column + 1}:${end.line}:${end.column + 1}`;
-        if (reported.has(span)) continue;
         const messageId = messageFor(target, file);
         if (!messageId) continue;
         reported.add(span);

@@ -111,13 +111,17 @@ that owns the tsconfig, then run `node bin/ez.js lint --ts-project tsconfig.json
 Ez reuses a single configured project to check TypeScript files for
 `no-floating-promises`. It adds reports for supported standalone expressions
 such as imported Promise-returning calls and retains native reports for cases
-such as Promise arrays. The pilot uses the rule's default options and honors its
-configured severity, including `off`. It runs when the rule is enabled, or at
-warning severity when no rules are configured.
+such as Promise arrays, calls through computed property names, and rejection
+handlers passed through spread arguments. The pilot uses the rule's default
+options and honors its configured severity, including `off`. It runs when the
+rule is enabled, or at warning severity when no rules are configured.
 
-Project and expression mapping failures exit with status 2. This includes
-parenthesized statements whose Ez and TypeScript expression ranges differ.
-The flag requires Node.js and is available for `lint` without `--fix`.
+Ez loads and runs TypeScript from the project that owns the tsconfig. Use the
+flag with projects whose installed TypeScript dependencies you trust.
+Project failures, unmappable expressions, and unresolved expression or
+rejection-handler types exit with status 2. For example, the Ez and TypeScript
+ranges of a parenthesized expression can differ. The flag requires Node.js
+and is available for `lint` without `--fix`.
 
 `bin/ez.js lint` exits 0 for clean or warning-only results, 1 for lint
 errors, and 2 for invalid input or run failures, including missing paths,

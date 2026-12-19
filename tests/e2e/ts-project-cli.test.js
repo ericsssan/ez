@@ -129,6 +129,12 @@ test("configured TS project adds cross-file reports and keeps local spans and di
       ["no-floating-promises", "floatingPromiseArrayVoid", 1, 17, 1, 17, 11],
     ]],
   ]);
+  const [crossFile, local] = rows.map(row => row.diagnostics);
+  for (const diagnostic of crossFile) {
+    const native = local.find(d => d.messageId === diagnostic.messageId);
+    assert.ok(native?.message, diagnostic.messageId);
+    assert.equal(diagnostic.message, native.message);
+  }
 });
 
 test("missing TypeScript and incompatible CLI modes fail visibly", t => {
@@ -146,12 +152,21 @@ test("missing TypeScript and incompatible CLI modes fail visibly", t => {
   assert.match(fix.stderr, /cannot be combined with --fix/);
 });
 
-test("bad configs and out-of-project files fail the public CLI", { skip: !modules }, t => {
+test("the public CLI fails on project and mapping errors only when relevant", { skip: !modules }, t => {
+  const parenthesizedImport = 'import { work } from "./work.js";\n(work());';
   const { run, installRuntime } = fixture(t, {
-    "tsconfig.json": config,
+    "tsconfig.json": JSON.stringify({
+      ...JSON.parse(config),
+      include: ["local.ts", "suppressed.ts", "native.ts", "handler.ts", "provider.ts", "work.ts"],
+    }),
+    "eslint.config.cjs": 'module.exports = { rules: { "no-floating-promises": "warn" } };',
     "broken.json": '{"compilerOptions":{"target":"invalid"},"files":["local.ts"]}',
-    "local.ts": "export {};\n(Promise.resolve(1));",
+    "local.ts": parenthesizedImport,
+    "suppressed.ts": parenthesizedImport.replace("\n", "\n// ez-disable-next-line no-floating-promises\n"),
+    "native.ts": "export {};\n(Promise.resolve(1));",
     "provider.ts": 'import { work } from "./missing.js";\nwork();',
+    "work.ts": "export const work = () => Promise.resolve(1);",
+    "handler.ts": 'import { work } from "./work.js";\nwork().catch(missingHandler);',
     "outside.ts": "export {};",
   });
   installRuntime();
@@ -164,9 +179,19 @@ test("bad configs and out-of-project files fail the public CLI", { skip: !module
   const mapping = run("--ts-project", "tsconfig.json", "local.ts");
   assert.equal(mapping.status, 2, mapping.stderr);
   assert.match(mapping.stderr, /could not map expression in .*local\.ts/);
+  const suppressed = run("--ts-project", "tsconfig.json", "suppressed.ts");
+  assert.equal(suppressed.status, 0, suppressed.stderr);
+  assert.deepEqual(JSON.parse(suppressed.stdout), []);
+  const native = run("--ts-project", "tsconfig.json", "native.ts");
+  assert.equal(native.status, 0, native.stderr);
+  assert.deepEqual(JSON.parse(native.stdout)[0].diagnostics.map(d => [d.ruleId, d.messageId]),
+    [["no-floating-promises", "floatingVoid"]]);
   const unresolved = run("--ts-project", "tsconfig.json", "provider.ts");
   assert.equal(unresolved.status, 2, unresolved.stderr);
   assert.match(unresolved.stderr, /unresolved expression type in .*provider\.ts/);
+  const handler = run("--ts-project", "tsconfig.json", "handler.ts");
+  assert.equal(handler.status, 2, handler.stderr);
+  assert.match(handler.stderr, /unresolved rejection handler in .*handler\.ts/);
 });
 
 test("the pilot honors rule severity and rejects unsupported options", { skip: !modules }, t => {
