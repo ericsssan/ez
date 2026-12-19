@@ -464,7 +464,7 @@
     "suggestComment": "Add comment inside empty {{type}} statement."
   },
   "no-eq-null": {
-    "unexpected": "Use '===' to compare with null."
+    "unexpected": "Use '{{expectedOperator}}' to compare with null."
   },
   "no-eval": {
     "unexpected": "`eval` can be harmful."

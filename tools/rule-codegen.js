@@ -2744,6 +2744,8 @@ function emitExpr(e, ctx) {
       return `ctx.nodePropNameInSet(${emitExpr(e.node, ctx)}, ${zigIdent(e.setName)}[0..])`;
     case "node-has-static-prop-name":
       return `ctx.nodeHasStaticPropName(${emitExpr(e.node, ctx)})`;
+    case "node-static-prop-name":
+      return `(ctx.staticPropertyName(${emitExpr(e.node, ctx)}) orelse return)`;
     case "node-has-static-string-value":
       return `(ctx.nodeStaticStringValue(${emitExpr(e.node, ctx)}) != null)`;
     case "node-static-string-starts-with":

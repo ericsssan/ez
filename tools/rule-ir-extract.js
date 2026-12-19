@@ -6101,6 +6101,7 @@ function tryExtractLoc(expr, scope) {
 //   X.type                     → node-eslint-type-name(<X>)
 //   X (Identifier)             → if bound to a node-valued expr in scope,
 //                                node-main-token-text of that node
+//   getStaticPropertyName(X)   → node-static-prop-name
 //
 // Returns { ok: true, data: [...] } or { ok: false, reason }.
 function extractMessageData(value, scope) {
@@ -6127,6 +6128,11 @@ function extractMessageData(value, scope) {
         ir = { op: "node-main-token-text", node: objR.expr };
       } else if (propName === "type") {
         ir = { op: "node-eslint-type-name", node: objR.expr };
+      }
+    } else {
+      const r = extractExpr(v, scope);
+      if (r.ok && r.expr.op === "__static_prop_name_marker__") {
+        ir = { op: "node-static-prop-name", node: r.expr.node };
       }
     }
     if (!ir) {

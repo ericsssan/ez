@@ -95,6 +95,7 @@ const EXPR_OPS = new Set([
   "node-prop-name-equals",
   "node-prop-name-in-set",
   "node-has-static-prop-name",
+  "node-static-prop-name",
   "node-has-static-string-value",
   "node-static-string-starts-with",
   "node-static-string-starts-with-i",
@@ -829,7 +830,7 @@ function validateExpr(e, path) {
     if (typeof e.setName !== "string") return fail("node-prop-name-in-set.setName must be string", path);
     return validateExpr(e.node, `${path}.node`);
   }
-  if (e.op === "node-has-static-prop-name") {
+  if (e.op === "node-has-static-prop-name" || e.op === "node-static-prop-name") {
     return validateExpr(e.node, `${path}.node`);
   }
   if (e.op === "node-has-static-string-value") {
