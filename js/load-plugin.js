@@ -145,6 +145,10 @@ function loadPlugin(pkgName, opts = {}) {
 // Descriptor opt-ins can register these native rule names without upstream
 // metadata. Keep their static messages available in both API and bundled builds.
 const descriptorRuleMessages = new Map([
+  // Unicorn at add2138bd8852592d3f75bb55cf0c1de8a63633a uses no-array-for-each/error.
+  ["no-array-for-each", {
+    error: "Use `for…of` instead of `.forEach(…)`.",
+  }],
   // eslint-plugin-unicorn@64.0.0
   ["no-zero-fractions", {
     "zero-fraction": "Don't use a zero fraction in the number.",
