@@ -106,6 +106,13 @@ node bin/ez.js lint --config eslint.config.mjs --json src/
 node bin/ez.js lsp
 ```
 
+Diagnostics returned by `lintSource` and the Node CLI's `--json` output can
+include a `suggestions` array. Each native suggestion includes a `messageId`,
+a human-readable `desc`, and a `fix`. Primary fixes and native suggestion
+fixes carry replacement `text` and a half-open `range` of UTF-16 offsets
+into the original source, including any leading BOM.
+`--fix` applies primary fixes and leaves suggestions unapplied.
+
 To try the experimental Node checker, install `typescript@7.1.2` in the project
 that owns the tsconfig, then run `node bin/ez.js lint --ts-project tsconfig.json src/`.
 Ez reuses a single configured project to check TypeScript files for

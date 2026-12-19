@@ -457,7 +457,8 @@ function _fromRunnerReport(r, hasBOM) {
 }
 
 function _fromNativeDiag(d) {
-  // Wire format carries (offset, endOffset, ruleName, [messageId], [fix], [data]).
+  // Wire format carries offsets, a rule name, and optional message data,
+  // a primary fix, and suggestions.
   // Hydrate ESLint-shape fields on the JS side: message text from
   // rule.meta.messages, line/col from precomputed line-starts in _parseDiags.
   const template = getNativeMessageTemplate(d.ruleName, d.messageId);
@@ -467,10 +468,10 @@ function _fromNativeDiag(d) {
   if (template && d.data) {
     message = renderNativeMessage(template, d.data);
   }
-  // ESLint columns are 1-based; native diags carry 0-based byte columns.
+  // ESLint columns are 1-based; decoded native columns are 0-based.
   const col    = d.col != null ? d.col + 1 : 0;
   const endCol = d.endCol != null ? d.endCol + 1 : undefined;
-  return {
+  const out = {
     ruleId: d.ruleName,
     message,
     messageId: d.messageId ?? undefined,
@@ -481,6 +482,16 @@ function _fromNativeDiag(d) {
     endColumn: endCol,
     fix: d.fix,
   };
+  if (d.suggestions?.length) {
+    out.suggestions = d.suggestions.map(({ messageId, fix }) => {
+      const template = getNativeMessageTemplate(d.ruleName, messageId);
+      const desc = template == null
+        ? `[${d.ruleName}/${messageId}]`
+        : renderNativeMessage(template, d.data);
+      return { messageId, fix, desc };
+    });
+  }
+  return out;
 }
 
 // ESLint's diagnostic for a file that doesn't parse: one fatal error at the

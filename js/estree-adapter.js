@@ -652,7 +652,7 @@ class AstView {
   /** Decoded source text (lazy). */
   get source() {
     if (this._sourceText === null) {
-      this._sourceText = _decoder.decode(this._sourceBytes);
+      this._sourceText = _sourceDecoder.decode(this._sourceBytes);
     }
     return this._sourceText;
   }
@@ -1041,6 +1041,8 @@ class AstView {
 // After warmup, zero allocations during traversal → zero GC pressure.
 
 const _decoder = new TextDecoder();
+// Native parsing removes the file BOM before exposing the AST source slice.
+const _sourceDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const _emptyArray = Object.freeze([]);
 
 /**

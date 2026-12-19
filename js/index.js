@@ -328,7 +328,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   const count = dv.getUint32(0, true);
   const ruleNames = _getNativeRuleNames();
   const diags = [];
-  const primaryFixes = [];
+  const editFixes = [];
   // Precompute line-starts ONCE per file so per-diag line/col is a binary
   // search (O(log L)) instead of a per-diag full scan (O(offset)).
   const lineStarts = srcBytes ? _buildLineStarts(srcBytes) : null;
@@ -370,7 +370,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
       if (pos + fixTextLen > bytesWritten) break;
       const fixTextBytes = new Uint8Array(_lintOutBuf, pos, fixTextLen); pos += fixTextLen;
       diag.fix = { range: [fixStart, fixEnd], text: td.decode(fixTextBytes) };
-      primaryFixes.push(diag.fix);
+      editFixes.push(diag.fix);
     }
     if (hasData) {
       if (pos + 1 > bytesWritten) break;
@@ -403,17 +403,19 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
         const tlen     = dv.getUint16(pos, true); pos += 2;
         if (pos + tlen > bytesWritten) break;
         const tBytes = new Uint8Array(_lintOutBuf, pos, tlen); pos += tlen;
-        suggestions.push({ messageId, fix: { range: [fixStart, fixEnd], text: td.decode(tBytes) } });
+        const fix = { range: [fixStart, fixEnd], text: td.decode(tBytes) };
+        suggestions.push({ messageId, fix });
+        editFixes.push(fix);
       }
       if (suggestions.length > 0) diag.suggestions = suggestions;
     }
     diags.push(diag);
   }
-  if (srcBytes && primaryFixes.length > 0) {
+  if (srcBytes && editFixes.length > 0) {
     // Convert every edit endpoint in one forward scan. The BOM occupies
     // one UTF-16 code unit in the original text.
     const offsets = new Map();
-    for (const { range: [start, end] } of primaryFixes) {
+    for (const { range: [start, end] } of editFixes) {
       offsets.set(start, 0);
       offsets.set(end, 0);
     }
@@ -424,7 +426,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
       offsets.set(offset, units);
       previous = offset;
     }
-    for (const fix of primaryFixes) {
+    for (const fix of editFixes) {
       fix.range = fix.range.map(offset => offsets.get(offset));
     }
   }
