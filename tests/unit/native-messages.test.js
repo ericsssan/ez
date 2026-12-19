@@ -4,7 +4,7 @@ const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { test, expect } = require("bun:test");
-const { lintSource } = require("../../js/api");
+const { fixSource, lintSource } = require("../../js/api");
 const { lintSourceNative, buildNativeConfig } = require("../../js/index");
 const templates = require("../../scripts/eslint-message-templates.json");
 const { renderNativeMessage } = require("../../js/native-message");
@@ -61,6 +61,33 @@ test("Node CLI JSON renders native builtin diagnostic messages", () => {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+for (const [source, literal, message] of [
+  [String.raw`/* 😀 */ import fs from '\x66s';`, String.raw`'\x66s'`, "Prefer `node:fs` over `fs`."],
+  ['type Path = typeof import("path");', '"path"', "Prefer `node:path` over `path`."],
+]) {
+  test(`public native Node protocol message and fix for ${source}`, async () => {
+    const rule = "prefer-node-protocol";
+    const config = {
+      filename: "input.ts",
+      noConfigLookup: true,
+      corePlugins: [{ meta: { name: rule } }],
+      rules: { [rule]: "error" },
+    };
+    const start = source.indexOf(literal);
+    const insertion = start + 1;
+    const fixed = source.slice(0, insertion) + "node:" + source.slice(insertion);
+
+    expect(await lintSource(source, config)).toEqual([{
+      ruleId: rule, messageId: rule, message, severity: 2,
+      line: 1, column: start + 1, endLine: 1, endColumn: start + literal.length + 1,
+      fix: { range: [insertion, insertion], text: "node:" },
+    }]);
+    expect(await fixSource(source, config)).toEqual({ fixed, remaining: [] });
+    expect(await lintSource(fixed, config)).toEqual([]);
+    expect(await lintSource(source, { ...config, rules: { [rule]: "off" } })).toEqual([]);
+  });
+}
 
 const cases = [
   ["eqeqeq", "if (a == b) {}", "Expected '===' and instead saw '=='."],

@@ -152,14 +152,15 @@ fn reportTokenModule(str_tok: u32, ctx: *const LintContext) void {
     const inner = tok_text[1 .. tok_text.len - 1];
     var buf: [256]u8 = undefined;
     const value = cookString(inner, &buf) orelse return;
-    if (std.mem.startsWith(u8, value, "node:")) return;
+    reportModule(value, .{ .start = ctx.tokenStart(str_tok), .end = ctx.tokenEnd(str_tok) }, ctx);
+}
+
+fn reportModule(value: []const u8, span: Span, ctx: *const LintContext) void {
     if (!isBuiltinModule(value)) return;
-    const tok_start = ctx.tokenStart(str_tok);
-    const tok_end = ctx.tokenEnd(str_tok);
-    const diag_span = Span{ .start = tok_start, .end = tok_end };
-    // Fix: insert "node:" after the opening quote.
-    const fix_span = Span{ .start = tok_start + 1, .end = tok_start + 1 };
-    ctx.reportSpanWithFixAndMessageId(diag_span, fix_span, "node:", "prefer-node-protocol");
+    const fix_span = Span{ .start = span.start + 1, .end = span.start + 1 };
+    ctx.reportSpanWithFixAndMessageIdAndData(span, fix_span, "node:", "prefer-node-protocol", &[_]MessageDataEntry{
+        .{ .key = "moduleName", .val = value },
+    });
 }
 
 pub fn run(node: NodeIndex, ctx: *const LintContext) void {
@@ -192,10 +193,5 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     const raw = ctx.nodeStaticStringValue(node) orelse return;
     var buf: [256]u8 = undefined;
     const value = cookString(raw, &buf) orelse return;
-    if (std.mem.startsWith(u8, value, "node:")) return;
-    if (!isBuiltinModule(value)) return;
-
-    const sp = ctx.nodeSpan(node);
-    const fix_span = Span{ .start = sp.start + 1, .end = sp.start + 1 };
-    ctx.reportSpanWithFixAndMessageId(sp, fix_span, "node:", "prefer-node-protocol");
+    reportModule(value, ctx.nodeSpan(node), ctx);
 }

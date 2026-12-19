@@ -162,6 +162,10 @@ function setNativeMessageSource(descriptors) {
 
 function getNativeMessageTemplate(ruleName, messageId) {
   if (!ruleName) return null;
+  if (ruleName === "prefer-node-protocol" && messageId === "prefer-node-protocol") {
+    // eslint-plugin-unicorn at add2138bd8852592d3f75bb55cf0c1de8a63633a.
+    return "Prefer `node:{{moduleName}}` over `{{moduleName}}`.";
+  }
   const map = _ensureNativeMessageMap();
   if (ruleName === "no-floating-promises" && !map.has(ruleName)) {
     // Both the Zig rule and the project checker report this rule's message IDs.
