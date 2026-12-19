@@ -265,6 +265,11 @@ const LiteralPart = struct {
     primitive: Primitive,
     // Null represents the upstream "template literal type" description.
     spelling: ?[]const u8,
+    owns_spelling: bool = false,
+
+    fn deinit(self: LiteralPart, allocator: std.mem.Allocator) void {
+        if (self.owns_spelling) allocator.free(self.spelling.?);
+    }
 };
 
 const UnionParts = struct {
@@ -298,30 +303,19 @@ fn directLiteral(node: NodeIndex, ctx: *const LintContext) ?LiteralPart {
     return .{
         .primitive = primitive,
         .spelling = if (negative) std.fmt.allocPrint(ctx.allocator, "-{s}", .{token}) catch return null else token,
+        .owns_spelling = negative,
     };
 }
 
-/// Only expand simple same-scope aliases from the checker's declaration
-/// index. Compound alias bodies are reduced types in upstream and must not
+/// Only expand simple aliases bound by the parser's type references.
+/// Compound alias bodies are reduced types in upstream and must not
 /// be flattened as if their syntax were present at the reference.
 fn localAliasBody(node: NodeIndex, ctx: *const LintContext) NodeIndex {
-    const tok = ctx.nodeMainToken(node);
-    if (ctx.ast.tokenTag(tok) != .identifier or ctx.nodeSpan(node).end != ctx.tokenEnd(tok)) return .none;
-    if (std.meta.stringToEnum(Primitive, ctx.tokenText(tok)) != null) return .none;
-    if (ctx.typeAnnotationIsTypeParameter(node)) return .none;
-    const decl = ctx.typeDeclNode(ctx.tokenText(tok));
+    const reference = ctx.nodeData(node);
+    if (reference.rhs != .none) return .none;
+    const binding = ctx.declOf(reference.lhs) orelse return .none;
+    const decl = ctx.parentOf(binding);
     if (decl == .none or ctx.nodeTag(decl) != .ts_type_alias_decl) return .none;
-
-    var owner = ctx.parentOf(node);
-    while (owner != .none and ctx.nodeTag(owner) != .ts_type_alias_decl) {
-        switch (ctx.nodeTag(owner)) {
-            .ts_union_type, .ts_parenthesized_type => owner = ctx.parentOf(owner),
-            else => return .none,
-        }
-    }
-    if (owner == .none or owner == decl) return .none;
-    const scope = ctx.parentOf(owner);
-    if (scope == .none or ctx.nodeTag(scope) != .root or ctx.parentOf(decl) != scope) return .none;
     const data = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
     if (data.type_params != data.type_params_end) return .none;
     return unparenthesized(data.type_node, ctx);
@@ -379,7 +373,7 @@ fn collectUnionParts(node: NodeIndex, member: NodeIndex, parts: *UnionParts, ctx
         else => null,
     };
     if (part) |literal| {
-        parts.literals.append(ctx.allocator, .{ .member = member, .part = literal }) catch {};
+        parts.literals.append(ctx.allocator, .{ .member = member, .part = literal }) catch literal.deinit(ctx.allocator);
         return;
     }
     if (leaf_tag != .ts_type_reference) return;
@@ -391,7 +385,10 @@ fn collectUnionParts(node: NodeIndex, member: NodeIndex, parts: *UnionParts, ctx
 
 fn reportLiteralOverrides(raw_members: []const u32, ctx: *const LintContext) void {
     var parts: UnionParts = .{};
-    defer parts.literals.deinit(ctx.allocator);
+    defer {
+        for (parts.literals.items) |entry| entry.part.deinit(ctx.allocator);
+        parts.literals.deinit(ctx.allocator);
+    }
     for (raw_members) |raw| {
         const member = unparenthesized(@enumFromInt(raw), ctx);
         collectUnionParts(member, member, &parts, ctx);
@@ -422,10 +419,14 @@ fn reportLiteralOverrides(raw_members: []const u32, ctx: *const LintContext) voi
             if (values.items.len == 0) continue;
             const spellings = std.json.Stringify.valueAlloc(ctx.allocator, values.items, .{}) catch return;
             defer ctx.allocator.free(spellings);
-            // The native diagnostic wire stores each value length in a u16.
-            if (spellings.len > std.math.maxInt(u16)) continue;
+            // Keep the report if its spellings cannot fit the wire's u16
+            // data length. Use the already formatted `literal` field.
+            const fits_wire = spellings.len <= std.math.maxInt(u16);
             ctx.reportSpanWithMessageIdAndData(memberSpan(member, ctx), "literalOverridden", &.{
-                .{ .key = "literalSpellings", .val = spellings },
+                if (fits_wire)
+                    .{ .key = "literalSpellings", .val = spellings }
+                else
+                    .{ .key = "literal", .val = "This literal group" },
                 .{ .key = "primitive", .val = @tagName(primitive) },
             });
         }

@@ -119,6 +119,8 @@ for (const [source, groups] of [
   ]],
   [String.raw`type Literal = '\u0061'; type T = Literal | string;`, [["Literal", '"a"', "string", true]]],
   ["type Numeric = number; type T = 0x2 | Numeric;", [["0x2", "2", "number"]]],
+  ["type A = 2; let x: A | number;", [["A", "2", "number", true]]],
+  ["type N = number; let x: 2 | N;", [["2", "2", "number"]]],
   ["type T = (true | false) | boolean;", [["true | false", "true | false", "boolean"]]],
   ["type T = `x${number}` | string;", [["`x${number}`", "template literal type", "string"]]],
   ["type T = `x` | string;", [["`x`", '"x"', "string"]]],
@@ -139,10 +141,45 @@ for (const [source, groups] of [
   });
 }
 
+test("literal override annotations use the visible type alias", async () => {
+  const source = [
+    "type A = 2;",
+    "{ type A = 'x'; let inner: A | string; }",
+    "let outer: A | number;",
+    "{ type Private = 3; }",
+    "let outside: Private | number;",
+  ].join("\n");
+  expect(await lintSource(source, literalOverrideConfig)).toEqual([
+    {
+      ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 2,
+      message: '"x" is overridden by string in this union type.',
+      line: 2, column: 28, endLine: 2, endColumn: 29, fix: undefined,
+    },
+    {
+      ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 2,
+      message: "2 is overridden by number in this union type.",
+      line: 3, column: 12, endLine: 3, endColumn: 13, fix: undefined,
+    },
+  ]);
+});
+
+test("oversized literal override data keeps a bounded diagnostic", async () => {
+  const literal = `"${"x".repeat(65536)}"`;
+  const source = `type T = ${literal} | string;`;
+  const config = { ...literalOverrideConfig, rules: { [literalOverrideRule]: "warn" } };
+  expect(await lintSource(source, config)).toEqual([{
+    ruleId: literalOverrideRule, messageId: "literalOverridden", severity: 1,
+    message: "This literal group is overridden by string in this union type.",
+    line: 1, column: 10, endLine: 1, endColumn: 10 + literal.length, fix: undefined,
+  }]);
+});
+
 test("literal override opt-in and opaque alias controls", async () => {
   const source = [
     "type Flags = true | false; type Bool = Flags | boolean;",
     "type Alias = 2; type Shadow<Alias> = Alias | number;",
+    "type Identity<T> = T; let generic: Identity<2> | number;",
+    "import type { Remote } from './remote'; let imported: Remote | number;",
     "type UnknownUse = Missing | number;",
     "type UnknownTemplate = `x${Missing}` | string;",
     "type PlainStringTemplate = `${string}` | string;",
