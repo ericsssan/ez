@@ -141,6 +141,21 @@ function loadPlugin(pkgName, opts = {}) {
 //
 //   * Fallback — when no source is set (library API path), lazily call
 //     loadCoreRules on first lookup.
+//
+// Descriptor opt-ins can register these native rule names without upstream
+// metadata. Keep their static messages available in both API and bundled builds.
+const descriptorRuleMessages = new Map([
+  // eslint-plugin-unicorn@64.0.0
+  ["no-zero-fractions", {
+    "zero-fraction": "Don't use a zero fraction in the number.",
+    "dangling-dot": "Don't use a dangling dot in the number.",
+  }],
+  // @typescript-eslint/eslint-plugin@8.75.0
+  ["no-explicit-any", {
+    unexpectedAny: "Unexpected any. Specify a different type.",
+  }],
+]);
+
 let _nativeMessageMap = null;
 function _ensureNativeMessageMap() {
   if (_nativeMessageMap) return _nativeMessageMap;
@@ -170,8 +185,10 @@ function getNativeMessageTemplate(ruleName, messageId) {
     map.set(ruleName, rule.meta.messages);
   }
   const msgs = map.get(ruleName);
+  if (messageId) {
+    return msgs?.[messageId] ?? descriptorRuleMessages.get(ruleName)?.[messageId] ?? null;
+  }
   if (!msgs) return null;
-  if (messageId) return msgs[messageId] ?? null;
   // Hand-written native rules don't yet emit a messageId; fall back to the
   // single message template when there's exactly one (most ESLint rules
   // have a single canonical message).  This avoids the `[rule-name]`

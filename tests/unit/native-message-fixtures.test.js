@@ -34,9 +34,8 @@ function checkHydration(native, hydrated, filename) {
 
 // Fixed JS and TSX samples keep this test bounded. It enables the entire
 // binding registry, but exercises only reports reached with default options
-// in these files. The public API currently hydrates core templates, so
-// diagnostics using fallback labels and suggestion messages are outside the
-// placeholder check. A template can interpolate literal braces from the source.
+// in these files. The placeholder check covers diagnostics with known message
+// templates. A template can interpolate literal braces from the source.
 for (const fixture of ["react-dom.js", "app-render.tsx", "jquery.js", "lodash.js"]) {
   test(`registered native rules hydrate messages on ${fixture}`, async () => {
     const names = [...getNativeRules().keys()];
@@ -197,5 +196,44 @@ for (const [rule, source, expected, options = [], filename] of publicCases) {
     const diagnostics = await lintSource(source, { filename, rules: { [rule]: ["error", ...options] }, noConfigLookup: true });
     assert.deepEqual(diagnostics.map(({ ruleId, messageId, message }) => [ruleId, messageId, message]),
       expected.map(([messageId, message]) => [rule, messageId, message]));
+  });
+}
+
+const descriptorCases = [
+  {
+    ruleId: "no-zero-fractions",
+    source: "const fraction = 1.00;\nconst dangling = 2.;",
+    filename: "input.js",
+    expected: [
+      {
+        messageId: "zero-fraction", message: "Don't use a zero fraction in the number.",
+        line: 1, column: 19, endLine: 1, endColumn: 22,
+      },
+      {
+        messageId: "dangling-dot", message: "Don't use a dangling dot in the number.",
+        line: 2, column: 19, endLine: 2, endColumn: 20,
+      },
+    ],
+  },
+  {
+    ruleId: "no-explicit-any",
+    source: "let value: any;",
+    filename: "input.ts",
+    expected: [
+      {
+        messageId: "unexpectedAny", message: "Unexpected any. Specify a different type.",
+        line: 1, column: 12, endLine: 1, endColumn: 15,
+      },
+    ],
+  },
+];
+
+for (const { ruleId, source, filename, expected } of descriptorCases) {
+  test(`public hydration renders ${ruleId} messages when opted in via a descriptor`, async () => {
+    const config = { filename, rules: { [ruleId]: "error" }, noConfigLookup: true };
+    assert.deepEqual(await lintSource(source, config), []);
+
+    const diagnostics = await lintSource(source, { ...config, corePlugins: [{ meta: { name: ruleId } }] });
+    assert.deepEqual(diagnostics, expected.map(d => ({ ...d, ruleId, severity: 2, fix: undefined })));
   });
 }
