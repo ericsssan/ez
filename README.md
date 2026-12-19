@@ -35,7 +35,6 @@ that runs ESLint plugin rules on ez's AST.
   build. The npm tarball includes in-package CLI entrypoints and runtime JS
   modules, but needs a matching native binding supplied manually (see below).
   Platform binary distribution is tracked in #32.
-- Unknown `--rule` names are not rejected.
 - CI builds and tests on Linux and macOS only. Windows is not tested.
 
 ## Build
@@ -109,9 +108,10 @@ node bin/ez.js lsp
 
 `bin/ez.js` exits 1 when errors are reported or on a usage error (an unknown
 option, no paths, or a command that is not implemented yet), and 2 when the run
-fails. The native CLI exits 1 whenever `--lint` reports any diagnostic and on
-any failure (an unknown option, an unreadable file, a missing `--rule`
-argument).
+fails. The native `--lint` CLI exits 0 for clean or warning-only results,
+1 for lint errors, and 2 for invalid input (unknown rules, missing paths,
+unreadable or invalid explicit configs, and missing flag arguments).
+`--config` cannot be combined with `--rule` or `--no-config`.
 
 `bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current
 directory, or uses the file given with `--config`. A config file that fails to
