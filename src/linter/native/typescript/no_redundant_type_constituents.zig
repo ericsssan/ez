@@ -11,7 +11,6 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
-const tymod = @import("ez_checker").types;
 
 pub const meta = RuleMeta{
     .name = "no-redundant-type-constituents",
@@ -20,6 +19,8 @@ pub const meta = RuleMeta{
     .description = "Disallow members of unions and intersections that do nothing or override others",
     .lang = .ts_only,
 };
+
+pub const needs_semantic = true;
 
 pub const relevant_tags = [_]Node.Tag{ .ts_union_type, .ts_intersection_type };
 
@@ -94,6 +95,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
 
     if (tag == .ts_union_type) {
         reportUnion(members_buf[0..members_len], ctx);
+        reportLiteralOverrides(raw_members, ctx);
     } else {
         reportIntersection(members_buf[0..members_len], ctx);
     }
@@ -122,14 +124,14 @@ fn unionSpan(node: NodeIndex, ctx: *const LintContext) parser.span.Span {
     return .{ .start = fs.start, .end = ls.end };
 }
 
-fn reportMember(m: MemberInfo, msgid: []const u8, ctx: *const LintContext) void {
-    var sp = unionSpan(m.node, ctx);
+fn memberSpan(node: NodeIndex, ctx: *const LintContext) parser.span.Span {
+    var sp = unionSpan(node, ctx);
     // Negative literal type `-1n` / `-1`: parser creates a ts_type_reference
     // with main_token = `-`; nodeSpan only covers `-`.  Extend through
     // the immediately-following numeric literal so the diag span
     // matches what TS reports.
-    if (ctx.nodeTag(m.node) == .ts_type_reference) {
-        const main_tok = ctx.nodeMainToken(m.node);
+    if (ctx.nodeTag(node) == .ts_type_reference) {
+        const main_tok = ctx.nodeMainToken(node);
         if (ctx.ast.tokenTag(main_tok) == .minus and main_tok + 1 < ctx.ast.tokens.len) {
             const nt = ctx.ast.tokenTag(main_tok + 1);
             if (nt == .number_literal or nt == .bigint_literal) {
@@ -139,7 +141,11 @@ fn reportMember(m: MemberInfo, msgid: []const u8, ctx: *const LintContext) void 
             }
         }
     }
-    ctx.reportSpanWithMessageId(sp, msgid);
+    return sp;
+}
+
+fn reportMember(m: MemberInfo, msgid: []const u8, ctx: *const LintContext) void {
+    ctx.reportSpanWithMessageId(memberSpan(m.node, ctx), msgid);
 }
 
 /// Nested same-kind union/intersection: classify as the FIRST member's
@@ -253,24 +259,179 @@ fn classifyMember(node: NodeIndex, ctx: *const LintContext) Kind {
     return .other;
 }
 
-fn kindFromTypeId(id: tymod.TypeId, ctx: *const LintContext) ?Kind {
-    if (ctx.typeIdIsAny(id)) return .any;
-    if (id.eq(tymod.ID_NEVER)) return .never;
-    if (ctx.typeIdIsUnknown(id)) return .unknown_t;
-    if (id.eq(tymod.ID_NUMBER)) return .number_prim;
-    if (id.eq(tymod.ID_STRING)) return .string_prim;
-    if (id.eq(tymod.ID_BIGINT)) return .bigint_prim;
-    if (id.eq(tymod.ID_BOOLEAN)) return .boolean_prim;
-    // Unions/intersections: don't classify; the alias is too varied to
-    // single-tag.  Caller treats as .other (won't participate in the
-    // primitive-vs-literal analysis).
-    if (ctx.typeIdIsUnion(id) or ctx.typeIdIsIntersection(id)) return null;
-    // Single-literal types: id is not a primitive but typeIdIs* returns
-    // true → it's a single literal of that kind.
-    if (ctx.typeIdIsNumberLike(id)) return .number_literal;
-    if (ctx.typeIdIsStringy(id)) return .string_literal;
-    if (ctx.typeIdIsExactlyBoolean(id)) return .boolean_literal;
-    return null;
+const Primitive = enum { number, string, boolean, bigint };
+
+const LiteralPart = struct {
+    primitive: Primitive,
+    // Null represents the upstream "template literal type" description.
+    spelling: ?[]const u8,
+    owns_spelling: bool = false,
+
+    fn deinit(self: LiteralPart, allocator: std.mem.Allocator) void {
+        if (self.owns_spelling) allocator.free(self.spelling.?);
+    }
+};
+
+const UnionParts = struct {
+    primitives: std.EnumSet(Primitive) = .{},
+    literals: std.ArrayList(struct { member: NodeIndex, part: LiteralPart }) = .empty,
+};
+
+fn unparenthesized(node: NodeIndex, ctx: *const LintContext) NodeIndex {
+    var current = node;
+    while (current != .none and ctx.nodeTag(current) == .ts_parenthesized_type) {
+        current = ctx.nodeData(current).lhs;
+    }
+    return current;
+}
+
+fn directLiteral(node: NodeIndex, ctx: *const LintContext) ?LiteralPart {
+    var tok = ctx.nodeMainToken(node);
+    const negative = ctx.ast.tokenTag(tok) == .minus;
+    if (negative) {
+        tok += 1;
+        if (tok >= ctx.ast.tokens.len) return null;
+    }
+    const primitive: Primitive = switch (ctx.ast.tokenTag(tok)) {
+        .number_literal => .number,
+        .bigint_literal => .bigint,
+        .string_literal => .string,
+        .kw_true, .kw_false => .boolean,
+        else => return null,
+    };
+    const token = ctx.tokenText(tok);
+    return .{
+        .primitive = primitive,
+        .spelling = if (negative) std.fmt.allocPrint(ctx.allocator, "-{s}", .{token}) catch return null else token,
+        .owns_spelling = negative,
+    };
+}
+
+/// Only expand simple aliases bound by the parser's type references.
+/// Compound alias bodies are reduced types in upstream and must not
+/// be flattened as if their syntax were present at the reference.
+fn localAliasBody(node: NodeIndex, ctx: *const LintContext) NodeIndex {
+    const reference = ctx.nodeData(node);
+    if (reference.rhs != .none) return .none;
+    const binding = ctx.declOf(reference.lhs) orelse return .none;
+    const decl = ctx.parentOf(binding);
+    if (decl == .none or ctx.nodeTag(decl) != .ts_type_alias_decl) return .none;
+    const data = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
+    if (data.type_params != data.type_params_end) return .none;
+    return unparenthesized(data.type_node, ctx);
+}
+
+fn templateLiteral(node: NodeIndex, ctx: *const LintContext) ?LiteralPart {
+    const head = ctx.nodeMainToken(node);
+    const prefix = ctx.tokenText(head);
+    if (ctx.ast.tokenTag(head) == .template_no_sub) {
+        return .{ .primitive = .string, .spelling = prefix };
+    }
+    // Limit interpolation to a single known open primitive. The checker
+    // cannot reliably distinguish all finite, opaque and unresolved templates.
+    const data = ctx.nodeData(node);
+    const start = @intFromEnum(data.lhs);
+    const end = @intFromEnum(data.rhs);
+    if (end > ctx.ast.extra_data.len or end < start or end - start != 3) return null;
+    const middle = unparenthesized(@enumFromInt(ctx.ast.extra_data[start + 1]), ctx);
+    if (middle == .none or ctx.nodeTag(middle) != .ts_type_reference) return null;
+    const tok = ctx.nodeMainToken(middle);
+    if (ctx.nodeSpan(middle).end != ctx.tokenEnd(tok)) return null;
+    const primitive = std.meta.stringToEnum(Primitive, ctx.tokenText(tok)) orelse return null;
+    if (primitive == .boolean) return null;
+    if (primitive == .string) {
+        const tail: NodeIndex = @enumFromInt(ctx.ast.extra_data[start + 2]);
+        const suffix = ctx.tokenText(ctx.nodeMainToken(tail));
+        // An unadorned `${string}` is just string. An escape may also be
+        // a line continuation, so only count a guaranteed nonempty quasi.
+        const has_prefix = prefix.len > 3 and std.mem.indexOfScalar(u8, prefix, '\\') == null;
+        const has_suffix = suffix.len > 2 and std.mem.indexOfScalar(u8, suffix, '\\') == null;
+        if (!has_prefix and !has_suffix) return null;
+    }
+    return .{ .primitive = .string, .spelling = null };
+}
+
+fn collectUnionParts(node: NodeIndex, member: NodeIndex, parts: *UnionParts, ctx: *const LintContext) void {
+    const current = unparenthesized(node, ctx);
+    if (current == .none) return;
+    if (ctx.nodeTag(current) == .ts_union_type) {
+        const data = ctx.nodeData(current);
+        const start = @intFromEnum(data.lhs);
+        const end = @intFromEnum(data.rhs);
+        if (start >= end or end > ctx.ast.extra_data.len) return;
+        for (ctx.ast.extra_data[start..end]) |raw| collectUnionParts(@enumFromInt(raw), member, parts, ctx);
+        return;
+    }
+
+    const tag = ctx.nodeTag(current);
+    const alias = if (tag == .ts_type_reference) localAliasBody(current, ctx) else .none;
+    const leaf = if (alias == .none) current else alias;
+    const leaf_tag = ctx.nodeTag(leaf);
+    const part = switch (leaf_tag) {
+        .ts_type_reference, .string_literal, .number_literal, .bigint_literal, .boolean_literal, .unary_minus => directLiteral(leaf, ctx),
+        .ts_template_literal_type => templateLiteral(leaf, ctx),
+        else => null,
+    };
+    if (part) |literal| {
+        parts.literals.append(ctx.allocator, .{ .member = member, .part = literal }) catch literal.deinit(ctx.allocator);
+        return;
+    }
+    if (leaf_tag != .ts_type_reference) return;
+    const tok = ctx.nodeMainToken(leaf);
+    if (ctx.nodeSpan(leaf).end != ctx.tokenEnd(tok)) return;
+    const primitive = std.meta.stringToEnum(Primitive, ctx.tokenText(tok)) orelse return;
+    parts.primitives.insert(primitive);
+}
+
+fn reportLiteralOverrides(raw_members: []const u32, ctx: *const LintContext) void {
+    var parts: UnionParts = .{};
+    defer {
+        for (parts.literals.items) |entry| entry.part.deinit(ctx.allocator);
+        parts.literals.deinit(ctx.allocator);
+    }
+    for (raw_members) |raw| {
+        const member = unparenthesized(@enumFromInt(raw), ctx);
+        collectUnionParts(member, member, &parts, ctx);
+    }
+    var order: [4]Primitive = undefined;
+    var order_len: usize = 0;
+    var seen: std.EnumSet(Primitive) = .{};
+    for (parts.literals.items) |entry| {
+        const primitive = entry.part.primitive;
+        if (!parts.primitives.contains(primitive) or seen.contains(primitive)) continue;
+        seen.insert(primitive);
+        order[order_len] = primitive;
+        order_len += 1;
+    }
+
+    var values: std.ArrayList(?[]const u8) = .empty;
+    defer values.deinit(ctx.allocator);
+    var start: usize = 0;
+    while (start < parts.literals.items.len) {
+        const member = parts.literals.items[start].member;
+        var end = start + 1;
+        while (end < parts.literals.items.len and parts.literals.items[end].member == member) : (end += 1) {}
+        for (order[0..order_len]) |primitive| {
+            values.clearRetainingCapacity();
+            for (parts.literals.items[start..end]) |entry| {
+                if (entry.part.primitive == primitive) values.append(ctx.allocator, entry.part.spelling) catch return;
+            }
+            if (values.items.len == 0) continue;
+            const spellings = std.json.Stringify.valueAlloc(ctx.allocator, values.items, .{}) catch return;
+            defer ctx.allocator.free(spellings);
+            // Keep the report if its spellings cannot fit the wire's u16
+            // data length. Use the already formatted `literal` field.
+            const fits_wire = spellings.len <= std.math.maxInt(u16);
+            ctx.reportSpanWithMessageIdAndData(memberSpan(member, ctx), "literalOverridden", &.{
+                if (fits_wire)
+                    .{ .key = "literalSpellings", .val = spellings }
+                else
+                    .{ .key = "literal", .val = "This literal group" },
+                .{ .key = "primitive", .val = @tagName(primitive) },
+            });
+        }
+        start = end;
+    }
 }
 
 fn reportUnion(members: []const MemberInfo, ctx: *const LintContext) void {
@@ -303,37 +464,8 @@ fn reportUnion(members: []const MemberInfo, ctx: *const LintContext) void {
             reportMember(m, "overridden", ctx);
         }
     }
-    // Pass 3: literal (or literal-alias-union) vs containing primitive.
-    const has_number = anyKind(members, .number_prim);
-    const has_string = anyKind(members, .string_prim);
-    const has_boolean = anyKind(members, .boolean_prim);
-    const has_bigint = anyKind(members, .bigint_prim);
     const has_error = anyKind(members, .error_type);
-    for (members) |m| {
-        const msgid: ?[]const u8 = switch (m.kind) {
-            .number_literal, .number_literal_alias_union => if (has_number) @as([]const u8, "literalOverridden") else null,
-            .string_literal, .string_literal_alias_union => if (has_string) @as([]const u8, "literalOverridden") else null,
-            .boolean_literal, .boolean_literal_alias_union => if (has_boolean) @as([]const u8, "literalOverridden") else null,
-            .bigint_literal, .bigint_literal_alias_union => if (has_bigint) @as([]const u8, "literalOverridden") else null,
-            else => null,
-        };
-        if (msgid) |id| {
-            reportMember(m, id, ctx);
-        }
-    }
-    // Pass 3b: mixed-literal nested union with primitive companion.
-    // E.g. `(2 | 'other' | 3) | number` — fire on the inner union with
-    // literalOverridden when the sub-union has a literal that matches
-    // some primitive in the outer union AND wasn't already classified
-    // as a clean alias-union or single literal kind.
-    for (members) |m| {
-        if (m.kind != .other) continue;
-        if (ctx.nodeTag(m.node) != .ts_union_type) continue;
-        if (nestedHasOverriddenLiteral(m.node, has_number, has_string, has_boolean, has_bigint, ctx)) {
-            reportMember(m, "literalOverridden", ctx);
-        }
-    }
-    // Pass 4: error type vs literal — fire on error_type with errorTypeOverrides.
+    // Pass 3: error type vs literal — fire on error_type with errorTypeOverrides.
     if (has_error) {
         const has_any_literal =
             anyKind(members, .number_literal) or anyKind(members, .number_literal_alias_union) or
@@ -424,7 +556,6 @@ fn reportIntersection(members: []const MemberInfo, ctx: *const LintContext) void
     }
 }
 
-
 fn anyKind(members: []const MemberInfo, k: Kind) bool {
     for (members) |m| if (m.kind == k) return true;
     return false;
@@ -468,39 +599,6 @@ fn aliasBodyClassification(name: []const u8, ref_node: NodeIndex, ctx: *const Li
         return classifyMember(body, ctx);
     }
     return null;
-}
-
-fn nestedHasOverriddenLiteral(
-    union_node: NodeIndex,
-    has_number: bool,
-    has_string: bool,
-    has_boolean: bool,
-    has_bigint: bool,
-    ctx: *const LintContext,
-) bool {
-    const data = ctx.nodeData(union_node);
-    const s = @intFromEnum(data.lhs);
-    const e = @intFromEnum(data.rhs);
-    if (s >= e or e > ctx.ast.extra_data.len) return false;
-    for (ctx.ast.extra_data[s..e]) |raw| {
-        const m: NodeIndex = @enumFromInt(raw);
-        var n = m;
-        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-        if (ctx.nodeTag(n) == .ts_union_type) {
-            if (nestedHasOverriddenLiteral(n, has_number, has_string, has_boolean, has_bigint, ctx)) return true;
-            continue;
-        }
-        const k = classifyMember(n, ctx);
-        const matches: bool = switch (k) {
-            .number_literal, .number_literal_alias_union => has_number,
-            .string_literal, .string_literal_alias_union => has_string,
-            .boolean_literal, .boolean_literal_alias_union => has_boolean,
-            .bigint_literal, .bigint_literal_alias_union => has_bigint,
-            else => false,
-        };
-        if (matches) return true;
-    }
-    return false;
 }
 
 fn isInReturnTypePosition(node: NodeIndex, ctx: *const LintContext) bool {
