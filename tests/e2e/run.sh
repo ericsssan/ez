@@ -170,13 +170,26 @@ else
   fail "--lint --format=json with no diagnostics should print []"
 fi
 
-if "$BIN" --lint --format=json "$FIXTURES/missing.js" 2>/dev/null | node -e '
+MISSING_TMP=$(mktemp -d)
+trap 'rm -rf "$MISSING_TMP"' EXIT
+MISSING_FILE="$MISSING_TMP/missing.js"
+STATUS=0
+"$BIN" --lint --format=json "$MISSING_FILE" > "$MISSING_TMP/stdout" 2> "$MISSING_TMP/stderr" || STATUS=$?
+if [ "$STATUS" -eq 2 ] && [ ! -s "$MISSING_TMP/stderr" ] && node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  process.exit(d.length === 1 && d[0].rule === null && d[0].line === null && d[0].message === "could not read file" ? 0 : 1);
-'; then
-  pass "--lint --format=json on an unreadable file prints the error as JSON"
+  require("node:assert/strict").deepStrictEqual(d, [{
+    file: process.argv[1],
+    line: null,
+    column: null,
+    severity: "error",
+    rule: null,
+    message: "could not read file",
+  }]);
+' "$MISSING_FILE" < "$MISSING_TMP/stdout"; then
+  pass "--lint --format=json on a missing file prints the error as JSON and exits 2"
 else
-  fail "--lint --format=json on an unreadable file should print the error as JSON"
+  cat "$MISSING_TMP/stdout" "$MISSING_TMP/stderr"
+  fail "--lint --format=json on a missing file should print the error as JSON and exit 2 (got $STATUS)"
 fi
 
 # ── Unknown option ──────────────────────────────────────────
