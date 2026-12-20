@@ -4667,20 +4667,11 @@ const NodeProto = {
   get closingFragment() {
     if (this._tag !== T.jsx_fragment) return undefined;
     const ast = this._ast;
-    const end = this.end;   // end of `>`
-    // Scan backward through the token list to find the `<` (tag=98) that starts `</`.
-    // This is correct even when `</` and `>` are on different lines with comments between.
-    const starts = ast._tokStarts;
-    const tags = ast._tokTags;
-    const tc = ast.tokenCount;
-    // Binary search: last token whose start is strictly before nodeEnd
-    let endTokIdx = 0;
-    let lo = 0, hi = tc - 1;
-    while (lo <= hi) { const mid = (lo + hi) >> 1; if (starts[mid] < end) { endTokIdx = mid; lo = mid + 1; } else hi = mid - 1; }
-    // Scan backward (past `>` and `/`) to find `<` (less_than = token tag 98)
-    let ltIdx = endTokIdx - 1;
-    while (ltIdx >= 0 && tags[ltIdx] !== 98) ltIdx--;
-    const start = ltIdx >= 0 ? starts[ltIdx] : end - 3;
+    // The parser records the final `>` token. The prior two tokens are
+    // `<` and `/`, regardless of comments or whitespace between them.
+    const endToken = ast._maxTokFromBuffer[this._i];
+    const start = ast._tokStarts[endToken - 2];
+    const end = ast._tokEnds[endToken];
     const ls = ast._lineStarts();
     const sli = ast._findLineIdx(start);
     const eli = ast._findLineIdx(end > 0 ? end - 1 : 0);
