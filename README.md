@@ -113,7 +113,7 @@ the internal modules, including tests and public entries:
 ```
 
 Paths are relative to the manifest directory. Only files marked
-`"internal": true` can produce findings. Use this flag on its own with a closed
+`"internal": true` can produce findings. Use this project check with a closed
 set of ES modules whose relative imports follow Ez's lexical project lookup
 (exact paths, then source extensions and directory indexes). List each module
 once under its canonical project path. Package, tsconfig, and symlink resolution
@@ -130,6 +130,24 @@ TypeScript namespace, also suppresses findings for the entire project.
 The command prints text diagnostics in path and source order and exits with
 1 for findings, 0 when there are no findings (including suppression), and 2
 for manifest or file-loading errors. It never edits source files.
+
+The check runs uncached by default. To reuse its whole-project result across
+invocations, pass an existing local cache directory writable only by trusted
+users and processes. In CI, keep the cache directory outside untrusted checkouts.
+
+```sh
+cache_dir="$HOME/.cache/ez-unused-exports"
+mkdir -p -m 700 "$cache_dir"
+zig-out/bin/ez --unused-exports=project.json --unused-exports-cache="$cache_dir"
+```
+
+Ez reads every listed file on each run. The cached result is tied to the
+normalized file paths, their entry or internal roles, their contents, and
+the check's implementation version. Missing, invalid, or incompatible cache
+entries trigger a fresh check. The directory holds one replaceable
+`ez-unused-exports.cache` record. The checksum detects accidental corruption.
+On a cache hit, Ez prints the stored lint diagnostics and derives the exit
+status from whether the stored output is empty.
 
 Node.js CLI (needs `zig build` and `npm ci` in `js/`):
 

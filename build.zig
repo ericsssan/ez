@@ -35,6 +35,18 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("es_parser", es_parser_mod);
     exe_mod.addImport("ez_checker", ez_checker_mod);
+    // Invalidate project results when the rule, resolver, or pinned parser changes,
+    // including development builds with the same Ez package version.
+    var project_hash = std.crypto.hash.Blake3.init(.{});
+    project_hash.update(@embedFile("build.zig.zon"));
+    project_hash.update(@embedFile("src/project_graph.zig"));
+    project_hash.update(@embedFile("src/cli/unused_exports.zig"));
+    project_hash.update(@embedFile("src/cli/unused_exports_cache.zig"));
+    const project_options = b.addOptions();
+    var implementation: [32]u8 = undefined;
+    project_hash.final(&implementation);
+    project_options.addOption([32]u8, "implementation", implementation);
+    exe_mod.addOptions("project_options", project_options);
     const exe = b.addExecutable(.{
         .name = "ez",
         .root_module = exe_mod,
