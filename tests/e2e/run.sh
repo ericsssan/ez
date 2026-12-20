@@ -27,7 +27,7 @@ mkdir -p "$FIXTURES"
 
 cat > "$FIXTURES/clean.js" << 'EOF'
 function greet(name) {
-    console.log(name);
+    return `Hello, ${name}!`;
 }
 greet("hello");
 EOF

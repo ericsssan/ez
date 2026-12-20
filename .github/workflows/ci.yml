@@ -92,6 +92,10 @@ jobs:
         working-directory: tests/unit
         run: bun test
 
+      - name: Native CLI end-to-end tests
+        timeout-minutes: 2
+        run: bash tests/e2e/run.sh
+
       - name: Build parser conformance runners
         run: zig build conformance-runners --summary all
 
