@@ -131,11 +131,16 @@ fi
 
 echo ""
 echo "TypeScript:"
+TS_TMP=$(mktemp -d)
+trap 'rm -rf "$TS_TMP"' EXIT
 TS_STATUS=0
-OUTPUT=$("$BIN" --lint "$FIXTURES/test.ts") || TS_STATUS=$?
+OUTPUT=$("$BIN" --lint "$FIXTURES/test.ts" 2> "$TS_TMP/stderr") || TS_STATUS=$?
+cat "$TS_TMP/stderr" >&2
 printf '%s\n' "$OUTPUT"
 if [ "$TS_STATUS" -ne 0 ]; then
   fail "--lint on .ts file should exit 0 (got $TS_STATUS)"
+elif grep -Eq '^error\(SafeAllocator\): leaked' "$TS_TMP/stderr"; then
+  fail "--lint on .ts file should release its diagnostic allocations"
 elif printf '%s\n' "$OUTPUT" | grep -Fq 'warning(no-console)'; then
   pass "--lint on .ts file prints a no-console warning and exits 0"
 else
@@ -175,7 +180,7 @@ else
 fi
 
 MISSING_TMP=$(mktemp -d)
-trap 'rm -rf "$MISSING_TMP"' EXIT
+trap 'rm -rf "$TS_TMP" "$MISSING_TMP"' EXIT
 MISSING_FILE="$MISSING_TMP/missing.js"
 STATUS=0
 "$BIN" --lint --format=json "$MISSING_FILE" > "$MISSING_TMP/stdout" 2> "$MISSING_TMP/stderr" || STATUS=$?

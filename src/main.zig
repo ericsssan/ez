@@ -478,7 +478,10 @@ fn lintSingleFile(
     ) catch InlineDisables.empty();
     defer disables.deinit();
     const lint_diagnostics = try linter.filterByInlineDisables(allocator, raw_diagnostics, &disables, line_starts, source);
-    defer allocator.free(lint_diagnostics);
+    defer {
+        for (lint_diagnostics) |diag| linter.freeDiagnosticMessageData(allocator, diag);
+        allocator.free(lint_diagnostics);
+    }
 
     for (lint_diagnostics) |*diag| {
         if (json_format) {
