@@ -190,15 +190,21 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const paths = file_paths.items;
+        const single_source = paths.len == 1 and hasJsExtension(paths[0]);
         for (paths) |path| {
             _ = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-                std.debug.print("ez: cannot access path '{s}': {}\n", .{ path, err });
+                if (json_format and single_source and err == error.FileNotFound) {
+                    try json_diag.writeFileError(stdout, path, "could not read file");
+                    try stdout.flush();
+                } else {
+                    std.debug.print("ez: cannot access path '{s}': {}\n", .{ path, err });
+                }
                 std.process.exit(2);
             };
         }
 
         // For a single explicit file, use the fast path.
-        if (paths.len == 1 and hasJsExtension(paths[0])) {
+        if (single_source) {
             try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
             return;
         }
