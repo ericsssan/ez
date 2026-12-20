@@ -24,6 +24,23 @@ pub fn main(init: std.process.Init) !void {
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
+    for (args[1..]) |arg| {
+        const flag = "--unused-exports";
+        if (!std.mem.eql(u8, arg, flag) and !std.mem.startsWith(u8, arg, flag ++ "=")) continue;
+        if (args.len != 2 or arg.len <= flag.len + 1) {
+            std.debug.print("Usage: ez --unused-exports=<project.json>\n", .{});
+            std.process.exit(2);
+        }
+        const manifest = arg[flag.len + 1 ..];
+        const status = @import("cli/unused_exports.zig").run(allocator, io, manifest, stdout) catch |err| {
+            std.debug.print("ez: unused-export check failed for '{s}': {}\n", .{ manifest, err });
+            std.process.exit(2);
+        };
+        try stdout.flush();
+        if (status != 0) std.process.exit(status);
+        return;
+    }
+
     // ── Parse CLI flags ──────────────────────────────────────
     var file_paths: std.ArrayList([]const u8) = .empty;
     defer file_paths.deinit(init.arena.allocator());
@@ -475,6 +492,7 @@ const eslint_compat = linter_root.eslint_compat;
 
 const usage_text =
     \\Usage: ez [options] <file|directory>...
+    \\       ez --unused-exports=<project.json>
     \\
     \\Options:
     \\  --lint             Run lint rules
