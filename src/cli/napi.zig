@@ -408,7 +408,7 @@ fn parseImpl(
     // Tokenize — token arrays land in the main bump region.
     const lex_result = tokenizeMaybeFused(alloc, source, language) catch |e| return e;
     const t_lex_end = if (trace_main) TraceTs.now() else undefined;
-    var tokens = lex_result.tokens;
+    var lex_tokens = lex_result.tokens;
 
     // Streaming atomics (only used when use_stream_sem == true).
     var s_events_pub: std.atomic.Value(usize) = .init(0);
@@ -423,7 +423,7 @@ fn parseImpl(
     var s_ast_view: @import("es_parser").ast.Ast = undefined;
     // Lex already complete — use actual token count as exact upper bound,
     // not the source.len/5 over-estimate.
-    const s_cap_hint: usize = tokens.len + 64;
+    const s_cap_hint: usize = lex_tokens.len + 64;
 
     // Sem worker (spawned only when streaming).
     const stream_arena_ptr_ = if (use_stream_sem) blk: {
@@ -478,7 +478,7 @@ fn parseImpl(
     // published incrementally to the sem worker; otherwise sequential.
     var tree = blk: {
         if (use_stream_sem and stream_sem_thread != null) {
-            const t = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
+            const t = parser_mod.Parser.parseWithOptions(alloc, source, lex_tokens.slice(), parse_options) catch |e| return e;
             // Signal worker: full AST and all events are now available.
             s_ast_view = t;
             s_ast_ready.store(true, .release);
@@ -486,9 +486,12 @@ fn parseImpl(
             s_parse_done.store(true, .release);
             break :blk t;
         }
-        break :blk parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
+        break :blk parser_mod.Parser.parseWithOptions(alloc, source, lex_tokens.slice(), parse_options) catch |e| return e;
     };
     const t_parse_end = if (trace_main) TraceTs.now() else undefined;
+
+    // TSX parsing can rewrite the tokens and change their count.
+    const tokens = tree.tokens;
 
     // Spawn buildTraversal IMMEDIATELY after parse so it overlaps with main's
     // pre-fire chain (parents_only + depths + tag_csr) and the subsequent
@@ -569,8 +572,8 @@ fn parseImpl(
         .tree = &tree,
         .alloc = alloc,
         .node_count = @intCast(tree.nodes.len),
-        .tok_tags = tokens.slice().items(.tag),
-        .tok_starts = tokens.slice().items(.start),
+        .tok_tags = tokens.items(.tag),
+        .tok_starts = tokens.items(.start),
         .tok_ends_ptr = &trav_tok_ends_slot,
         .source = source,
         .utf16_done = if (use_stream_sem and stream_sem_thread != null) &s_utf16_done else null,
@@ -737,8 +740,8 @@ fn parseImpl(
     }
 
     // Compute token end positions (UTF-8 byte offsets).
-    const tok_starts = tokens.slice().items(.start);
-    const tok_lens = tokens.slice().items(.len);
+    const tok_starts = tokens.items(.start);
+    const tok_lens = tokens.items(.len);
     const tok_ends = try alloc.alloc(u32, tok_starts.len);
     for (tok_ends, tok_starts, tok_lens) |*te, ts, tl| te.* = ts + tl;
     const tok_ends_offset = if (tok_ends.len > 0) js_buffer.ptrOffsetPub(buf_ptr, tok_ends.ptr) else 0;
@@ -993,7 +996,7 @@ fn parseImpl(
     const node_pos = if (trav_job.node_pos) |np| np else try js_buffer.buildNodeSpans(
         alloc,
         tree.nodes.items(.tag),
-        tokens.slice().items(.tag),
+        tokens.items(.tag),
         tok_starts_u16,
         tok_ends,
         traversal.pre_order,
@@ -1209,8 +1212,9 @@ fn parseAndLintImpl(
     const alloc = backing.allocator();
 
     const lex_result = tokenizeMaybeFused(alloc, source, language) catch |e| return e;
-    var tokens = lex_result.tokens;
-    var tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), parse_options) catch |e| return e;
+    var lex_tokens = lex_result.tokens;
+    var tree = parser_mod.Parser.parseWithOptions(alloc, source, lex_tokens.slice(), parse_options) catch |e| return e;
+    const tokens = tree.tokens;
     const parse_errors = try js_buffer.copyParseErrors(alloc, buf_ptr, &tree);
 
     const traversal = traversal_builder.buildTraversal(&tree, alloc) catch |e| return e;
@@ -1296,8 +1300,8 @@ fn parseAndLintImpl(
         comment_kinds_offset  = js_buffer.ptrOffsetPub(buf_ptr, ck.ptr);
     }
 
-    const tok_starts = tokens.slice().items(.start);
-    const tok_lens = tokens.slice().items(.len);
+    const tok_starts = tokens.items(.start);
+    const tok_lens = tokens.items(.len);
     const tok_ends = try alloc.alloc(u32, tok_starts.len);
     for (tok_ends, tok_starts, tok_lens) |*te, ts, tl| te.* = ts + tl;
     const tok_ends_offset = if (tok_ends.len > 0) js_buffer.ptrOffsetPub(buf_ptr, tok_ends.ptr) else 0;
@@ -1408,7 +1412,7 @@ fn parseAndLintImpl(
     const node_pos = try js_buffer.buildNodeSpans(
         alloc,
         tree.nodes.items(.tag),
-        tokens.slice().items(.tag),
+        tokens.items(.tag),
         tok_starts,
         tok_ends,
         traversal.pre_order,

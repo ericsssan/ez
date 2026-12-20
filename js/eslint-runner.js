@@ -1062,6 +1062,7 @@ function _findLine(ls, pos) {
  *   8    = identifier               → Identifier
  *   9-71 = keywords (JS + TS)       → Keyword
  *   72+  = punctuation + operators  → Punctuator
+ *   130  = jsx_text                 → JSXText
  *   131  = eof                      → (not emitted)
  */
 // Contextual keywords that Espree/ESLint returns as "Identifier" (not "Keyword"):
@@ -1077,6 +1078,7 @@ function _tokType(tag) {
   if (tag === 8) return 'Identifier';
   if (_CONTEXTUAL_KW_TAGS.has(tag)) return 'Identifier';
   if (tag <= 71) return 'Keyword';
+  if (tag === 130) return 'JSXText';
   return 'Punctuator';
 }
 
