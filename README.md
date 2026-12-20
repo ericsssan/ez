@@ -125,6 +125,8 @@ imports and re-exports count as usage even if their bindings are never read.
 Namespace imports and star re-exports conservatively count all exports from
 their target as used. A project with a parse error, unresolved dependency,
 dynamic import, or recognized unsupported module reference produces no findings.
+A listed `.cjs` or `.cts` file, or any listed file containing JSX or a
+TypeScript namespace, also suppresses findings for the entire project.
 The command prints text diagnostics in path and source order and exits with
 1 for findings, 0 when there are no findings (including suppression), and 2
 for manifest or file-loading errors. It never edits source files.
