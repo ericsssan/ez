@@ -132,18 +132,22 @@ The command prints text diagnostics in path and source order and exits with
 for manifest or file-loading errors. It never edits source files.
 
 The check runs uncached by default. To reuse its whole-project result across
-invocations, pass an existing directory dedicated to the local cache:
+invocations, pass an existing local cache directory writable only by trusted
+users and processes. In CI, keep the cache directory outside untrusted checkouts.
 
 ```sh
-mkdir -p .ez-cache
-zig-out/bin/ez --unused-exports=project.json --unused-exports-cache=.ez-cache
+cache_dir="$HOME/.cache/ez-unused-exports"
+mkdir -p -m 700 "$cache_dir"
+zig-out/bin/ez --unused-exports=project.json --unused-exports-cache="$cache_dir"
 ```
 
 Ez reads every listed file on each run. The cached result is tied to the
 normalized file paths, their entry or internal roles, their contents, and
 the check's implementation version. Missing, invalid, or incompatible cache
 entries trigger a fresh check. The directory holds one replaceable
-`ez-unused-exports.cache` record.
+`ez-unused-exports.cache` record. The checksum detects accidental corruption.
+On a cache hit, Ez prints the stored lint diagnostics and derives the exit
+status from whether the stored output is empty.
 
 Node.js CLI (needs `zig build` and `npm ci` in `js/`):
 
