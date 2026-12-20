@@ -78,3 +78,89 @@ printf '%s\n' '{"files":[{"path":"a.ts"},{"path":"./a.ts","internal":true}]}' > 
 check 2 --unused-exports="$TMP/duplicate.json"
 printf '%s\n' '{"files":[{"path":"../outside.ts","internal":true}]}' > "$TMP/outside.json"
 check 2 --unused-exports="$TMP/outside.json"
+
+# Cached runs must match clean stdout, stderr, and status after each change.
+mkdir "$TMP/cache"
+CACHE="$TMP/cache/ez-unused-exports.cache"
+CACHE_FLAG="--unused-exports-cache=$TMP/cache"
+project="$TMP/cached-project.json"
+
+parity() {
+    local expected=$1 manifest=${2:-$project}
+    check "$expected" --unused-exports="$manifest"
+    cp "$TMP/output" "$TMP/clean-output"
+    cp "$TMP/errors" "$TMP/clean-errors"
+    check "$expected" "$CACHE_FLAG" --unused-exports="$manifest"
+    diff -u "$TMP/clean-output" "$TMP/output"
+    diff -u "$TMP/clean-errors" "$TMP/errors"
+}
+
+reuse() {
+    # Writes replace the inode. A hit leaves the existing record in place.
+    ln "$CACHE" "$TMP/record"
+    parity "$@"
+    test "$CACHE" -ef "$TMP/record"
+    rm "$TMP/record"
+}
+
+printf '%s\n' 'export const used = 1, spare = 2;' > "$TMP/a.ts"
+printf '%s\n' 'import { used } from "./barrel";' > "$TMP/main.ts"
+printf '%s\n' 'export { used } from "./a";' > "$TMP/barrel.ts"
+printf '%s\n' '{"files":[{"path":"a.ts","internal":true},{"path":"main.ts"},{"path":"barrel.ts"}]}' > "$project"
+check 1 --unused-exports="$project"
+test ! -e "$CACHE"
+parity 1
+reuse 1
+printf '%s\n' '{"files":[{"path":"./barrel.ts","internal":false},{"path":"main.ts"},{"path":"a.ts","internal":true}]}' > "$project"
+reuse 1
+
+printf '%s\n' 'export { used, spare } from "./a";' > "$TMP/barrel.ts"
+parity 0
+reuse 0
+
+# A missing listed source remains an input error even with a matching manifest.
+mv "$TMP/barrel.ts" "$TMP/renamed.ts"
+parity 2
+printf '%s\n' 'export { used } from "./a";' > "$TMP/barrel.ts"
+parity 1
+rm "$TMP/barrel.ts"
+printf '%s\n' '{"files":[{"path":"a.ts","internal":true},{"path":"main.ts"}]}' > "$project"
+parity 0
+reuse 0
+# Files outside the manifest cannot satisfy a missing dependency.
+printf '%s\n' 'export { used } from "./a";' > "$TMP/barrel.ts"
+reuse 0
+printf '%s\n' '{"files":[{"path":"a.ts","internal":true},{"path":"main.ts"},{"path":"barrel.ts"}]}' > "$project"
+parity 1
+
+printf '%s\n' 'import { used } from "./renamed";' > "$TMP/main.ts"
+printf '%s\n' 'export { used } from "./a";' > "$TMP/renamed.ts"
+printf '%s\n' '{"files":[{"path":"a.ts","internal":true},{"path":"main.ts"},{"path":"renamed.ts"}]}' > "$project"
+parity 1
+printf '%s\n' '{"files":[{"path":"a.ts"},{"path":"main.ts"},{"path":"renamed.ts"}]}' > "$project"
+parity 0
+printf '%s\n' '{"files":[{"path":"a.ts","internal":true},{"path":"main.ts"},{"path":"renamed.ts"}]}' > "$project"
+parity 1
+
+# Cyclic dependencies still use the same closed manifest snapshot.
+printf '%s\n' 'export * from "./main";' >> "$TMP/renamed.ts"
+parity 1
+reuse 1
+
+# A wrong format and a damaged payload with an otherwise matching key are misses.
+printf '%s\n' 'invalid record' > "$CACHE"
+parity 1
+reuse 1
+printf '%s\n' 'extra bytes' >> "$CACHE"
+parity 1
+reuse 1
+
+check 2 "$CACHE_FLAG" --lint "$TMP/a.ts"
+check 2 "$CACHE_FLAG" --unused-exports="$TMP/duplicate.json"
+check 1 --unused-exports="$project" --unused-exports-cache="$TMP/nonexistent"
+test ! -e "$TMP/nonexistent"
+
+rm "$CACHE"
+mkdir "$CACHE"
+parity 1
+test -d "$CACHE"

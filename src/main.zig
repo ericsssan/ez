@@ -24,16 +24,31 @@ pub fn main(init: std.process.Init) !void {
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
+    const project_flag = "--unused-exports";
+    const cache_flag = "--unused-exports-cache";
+    var manifest: ?[]const u8 = null;
+    var project_cache_dir: ?[]const u8 = null;
+    var project_arg_count: usize = 0;
     for (args[1..]) |arg| {
-        const flag = "--unused-exports";
-        if (!std.mem.eql(u8, arg, flag) and !std.mem.startsWith(u8, arg, flag ++ "=")) continue;
-        if (args.len != 2 or arg.len <= flag.len + 1) {
-            std.debug.print("Usage: ez --unused-exports=<project.json>\n", .{});
+        if (std.mem.eql(u8, arg, project_flag) or std.mem.startsWith(u8, arg, project_flag ++ "=")) {
+            project_arg_count += 1;
+            manifest = if (manifest == null and arg.len > project_flag.len + 1) arg[project_flag.len + 1 ..] else "";
+        } else if (std.mem.eql(u8, arg, cache_flag) or std.mem.startsWith(u8, arg, cache_flag ++ "=")) {
+            project_arg_count += 1;
+            project_cache_dir = if (project_cache_dir == null and arg.len > cache_flag.len + 1) arg[cache_flag.len + 1 ..] else "";
+        }
+    }
+    if (project_arg_count != 0) {
+        const manifest_path = manifest orelse "";
+        const empty_cache_dir = if (project_cache_dir) |path| path.len == 0 else false;
+        if (project_arg_count != args.len - 1 or project_arg_count > 2 or manifest_path.len == 0 or
+            empty_cache_dir)
+        {
+            std.debug.print("Usage: ez --unused-exports=<project.json> [--unused-exports-cache=<directory>]\n", .{});
             std.process.exit(2);
         }
-        const manifest = arg[flag.len + 1 ..];
-        const status = @import("cli/unused_exports.zig").run(allocator, io, manifest, stdout) catch |err| {
-            std.debug.print("ez: unused-export check failed for '{s}': {}\n", .{ manifest, err });
+        const status = @import("cli/unused_exports.zig").run(allocator, io, manifest_path, project_cache_dir, stdout) catch |err| {
+            std.debug.print("ez: unused-export check failed for '{s}': {}\n", .{ manifest_path, err });
             std.process.exit(2);
         };
         try stdout.flush();
@@ -110,7 +125,6 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(usage_exit);
         }
     }
-
 
     // ── Lint mode: multi-file support ────────────────────────
     if (lint_mode and config_path != null and (rule_filter != null or no_config)) {
@@ -492,7 +506,7 @@ const eslint_compat = linter_root.eslint_compat;
 
 const usage_text =
     \\Usage: ez [options] <file|directory>...
-    \\       ez --unused-exports=<project.json>
+    \\       ez --unused-exports=<project.json> [--unused-exports-cache=<directory>]
     \\
     \\Options:
     \\  --lint             Run lint rules

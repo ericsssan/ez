@@ -2,6 +2,7 @@
 const std = @import("std");
 const parser = @import("es_parser");
 const graph = @import("../project_graph.zig");
+const cache = @import("unused_exports_cache.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = parser.ast.Ast;
@@ -22,7 +23,7 @@ const Module = struct {
     all_used: bool = false,
 };
 
-pub fn run(gpa: Allocator, io: Io, manifest_path: []const u8, stdout: *Io.Writer) !u8 {
+pub fn run(gpa: Allocator, io: Io, manifest_path: []const u8, cache_path: ?[]const u8, stdout: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -50,6 +51,33 @@ pub fn run(gpa: Allocator, io: Io, manifest_path: []const u8, stdout: *Io.Writer
             .entry = !file.internal,
         };
     }
+    const path = cache_path orelse return check(gpa, inputs, stdout);
+    const dir = cwd.openDir(io, path, .{}) catch return check(gpa, inputs, stdout);
+    defer dir.close(io);
+    const fingerprint = cache.key(inputs);
+    if (cache.load(allocator, io, dir, fingerprint)) |output| {
+        try stdout.writeAll(output);
+        return @intFromBool(output.len != 0);
+    }
+
+    const buffer = allocator.alloc(u8, cache.max_output) catch return check(gpa, inputs, stdout);
+    defer allocator.free(buffer);
+    var capture = Io.Writer.fixed(buffer);
+    const status = check(gpa, inputs, &capture) catch |err| switch (err) {
+        // Oversized output is still emitted by the ordinary check.
+        error.WriteFailed => return check(gpa, inputs, stdout),
+        else => return err,
+    };
+    const output = capture.buffered();
+    try stdout.writeAll(output);
+    cache.save(io, dir, fingerprint, output) catch {};
+    return status;
+}
+
+fn check(gpa: Allocator, inputs: []const graph.InputFile, stdout: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     var snapshot = try graph.Snapshot.build(gpa, inputs);
     defer snapshot.deinit();
 
