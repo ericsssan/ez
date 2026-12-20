@@ -131,11 +131,15 @@ fi
 
 echo ""
 echo "TypeScript:"
-if "$BIN" --lint "$FIXTURES/test.ts" 2>&1; then
-  pass "--lint on .ts file"
+TS_STATUS=0
+OUTPUT=$("$BIN" --lint "$FIXTURES/test.ts") || TS_STATUS=$?
+printf '%s\n' "$OUTPUT"
+if [ "$TS_STATUS" -ne 0 ]; then
+  fail "--lint on .ts file should exit 0 (got $TS_STATUS)"
+elif printf '%s\n' "$OUTPUT" | grep -Fq 'warning(no-console)'; then
+  pass "--lint on .ts file prints a no-console warning and exits 0"
 else
-  # May have lint warnings but should not crash
-  pass "--lint on .ts file (warnings ok)"
+  fail "--lint on .ts file should print a no-console warning"
 fi
 
 # ── Lint mode: JSON output ──────────────────────────────────
