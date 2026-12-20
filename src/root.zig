@@ -23,6 +23,7 @@ pub const event_resolver = @import("es_parser").event_resolver;
 // ── Checker module ────────────────────────────────────────
 pub const checker = @import("ez_checker");
 pub const module_cache = @import("module_cache.zig");
+pub const project_graph = @import("project_graph.zig");
 
 // ── Linter module ─────────────────────────────────────────
 pub const lint_context = @import("linter/root.zig").lint_context;
@@ -51,6 +52,7 @@ test {
     _ = @import("es_parser");
     _ = @import("ez_checker");
     _ = @import("module_cache.zig");
+    _ = project_graph;
     _ = @import("linter/root.zig");
     _ = @import("cli/file_discovery.zig");
     _ = @import("cli/parallel.zig");
