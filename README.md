@@ -97,6 +97,38 @@ same as for text output. This shape is not the JS CLI's `--json` output, which
 is an array of `{file, diagnostics}` objects with numeric severities (1 warning,
 2 error).
 
+### Unused exports in a closed project
+
+Run `zig-out/bin/ez --unused-exports=project.json` to opt in to the native
+`no-unused-exports` check. List every source module that can consume or expose
+the internal modules, including tests and public entries:
+
+```json
+{
+  "files": [
+    { "path": "src/index.ts" },
+    { "path": "src/helpers.ts", "internal": true }
+  ]
+}
+```
+
+Paths are relative to the manifest directory. Only files marked
+`"internal": true` can produce findings. Use this flag on its own with a closed
+set of ES modules whose relative imports follow Ez's lexical project lookup
+(exact paths, then source extensions and directory indexes). List each module
+once under its canonical project path. Package, tsconfig, and symlink resolution
+are outside this check's scope.
+
+The check reports local default exports, simple exported variable, function,
+and class declarations, and plain names in local export lists. Static named
+imports and re-exports count as usage even if their bindings are never read.
+Namespace imports and star re-exports conservatively count all exports from
+their target as used. A project with a parse error, unresolved dependency,
+dynamic import, or recognized unsupported module reference produces no findings.
+The command prints text diagnostics in path and source order and exits with
+1 for findings, 0 when there are no findings (including suppression), and 2
+for manifest or file-loading errors. It never edits source files.
+
 Node.js CLI (needs `zig build` and `npm ci` in `js/`):
 
 ```sh
