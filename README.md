@@ -161,6 +161,26 @@ Legacy decorator parsing is off by default. Set it explicitly in ez even
 when `tsconfig.json` already enables it for TypeScript. The option controls
 parser syntax only.
 
+### Native Zig project graph
+
+Build a `project_graph.Snapshot` with `project_graph.Snapshot.build(allocator, inputs)`.
+Pass a slice of `project_graph.InputFile` values with project-relative paths
+using `/` separators, in-memory JavaScript or TypeScript source bytes, and
+optional `entry` flags. The snapshot owns a copy of the inputs. Release it
+with `snapshot.deinit()`.
+
+Each file in `snapshot.files` lists static relative ES imports (including
+side-effect imports) and named, star, and namespace re-exports. Resolution
+uses only the supplied files, trying the exact path, then JS/TS extensions,
+then a directory index. A specifier ending in `/` or a `.` or `..` path
+segment goes directly to the directory index. A resolved dependency points
+to a file by its index in `snapshot.files`. That file's `incoming` list
+records the reverse edge with the originating file and dependency indices.
+
+The snapshot is a syntax-only graph built without filesystem discovery.
+Package and tsconfig resolution, project-wide rules, and persistent caching
+are separate from this API.
+
 ## Security notes
 
 - Loading an ESLint config or plugin runs its JavaScript with your user's

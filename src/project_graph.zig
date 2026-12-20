@@ -53,7 +53,8 @@ pub const Snapshot = struct {
 
     /// Owns its copy of the inputs. Duplicate normalized paths are rejected.
     /// Static relative references try the exact path, then TS/JS extensions
-    /// and directory indexes. Package resolution, tsconfig, symlinks, and
+    /// and directory indexes. Directory specifiers only try indexes.
+    /// Package resolution, tsconfig, symlinks, and
     /// extension substitution are outside this lexical lookup. Dynamic imports,
     /// TS import-equals and escaped specifiers are opaque. CommonJS calls are
     /// outside the scope of extraction.
@@ -181,12 +182,15 @@ fn resolveRelative(gpa: Allocator, ids: *const std.StringHashMapUnmanaged(FileId
     if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../") and
         !std.mem.eql(u8, spec, ".") and !std.mem.eql(u8, spec, "..")) return .unsupported;
 
+    const directory_only = std.mem.endsWith(u8, spec, "/") or
+        std.mem.endsWith(u8, spec, "/.") or std.mem.endsWith(u8, spec, "/..") or
+        std.mem.eql(u8, spec, ".") or std.mem.eql(u8, spec, "..");
     const path = try std.fs.path.resolveAllocPosix(gpa, &.{ dir, spec });
     defer gpa.free(path);
     if (escapesRoot(path)) return .outside_project;
 
     const extensions = [_][]const u8{ ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs" };
-    if (!std.mem.endsWith(u8, spec, "/") and !std.mem.eql(u8, spec, ".") and !std.mem.eql(u8, spec, "..")) {
+    if (!directory_only) {
         if (ids.get(path)) |id| return .{ .resolved = id };
         for (extensions) |ext| {
             const candidate = try std.mem.concat(gpa, u8, &.{ path, ext });
@@ -244,6 +248,36 @@ test "project snapshot resolves imports and barrel re-exports in both directions
     var other = try Snapshot.build(std.testing.allocator, &reversed);
     defer other.deinit();
     try std.testing.expectEqualDeep(files, other.files);
+}
+
+test "project snapshot preserves directory intent for terminal dot segments" {
+    var snapshot = try Snapshot.build(std.testing.allocator, &.{
+        .{ .path = "src/lib.ts", .source = "" },
+        .{ .path = "src/lib/index.ts", .source = "" },
+        .{ .path = "src/main.ts", .source =
+        \\import './lib/.';
+        \\export * from './lib/child/..';
+        \\import './lib';
+        \\import './lib.ts';
+        },
+    });
+    defer snapshot.deinit();
+    const files = snapshot.files;
+
+    try std.testing.expectEqualStrings("src/lib.ts", files[0].input.path);
+    try std.testing.expectEqualStrings("src/lib/index.ts", files[1].input.path);
+    try std.testing.expectEqual(@as(usize, 4), files[2].dependencies.len);
+    for (files[2].dependencies, [_]FileId{ 1, 1, 0, 0 }) |dep, target| {
+        try std.testing.expectEqual(Dependency.Resolution{ .resolved = target }, dep.resolution);
+    }
+    try std.testing.expectEqualSlices(Incoming, &.{
+        .{ .from = 2, .dependency = 2 },
+        .{ .from = 2, .dependency = 3 },
+    }, files[0].incoming);
+    try std.testing.expectEqualSlices(Incoming, &.{
+        .{ .from = 2, .dependency = 0 },
+        .{ .from = 2, .dependency = 1 },
+    }, files[1].incoming);
 }
 
 test "project snapshot retains unresolved and opaque dependencies" {
