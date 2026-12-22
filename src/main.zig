@@ -313,8 +313,8 @@ pub fn main(init: std.process.Init) !void {
     defer resolver.deinit();
     const config = if (no_config) null else if (config_path) |cp|
         resolver.resolveFromPath(io, cp) catch |err| {
-            std.debug.print("ez: cannot load config {s}: {}\n", .{ cp, err });
-            std.process.exit(1);
+            std.debug.print("ez: cannot load config '{s}': {}\n", .{ cp, err });
+            std.process.exit(2);
         }
     else
         resolver.resolveForFile(io, file_path);

@@ -210,7 +210,7 @@ pub fn isModuleFile(path: []const u8) bool {
 /// Native CLI source type, with explicit config taking precedence over extensions.
 pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.Value, experimental_decorators: bool) @import("es_parser").Parser.ParseOptions {
     const parser_options = jsonField(language_options, "parserOptions");
-    const source_type = sourceType(language_options) orelse sourceType(parser_options);
+    const source_type = sourceType(language_options);
     const is_module = if (source_type) |st| st == .module else isModuleFile(path);
     const is_commonjs = if (source_type) |st| st == .commonjs else std.mem.endsWith(u8, path, ".cjs");
     const global_return = jsonField(jsonField(parser_options, "ecmaFeatures"), "globalReturn");

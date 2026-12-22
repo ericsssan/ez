@@ -1579,6 +1579,7 @@ fn buildGlobalsBytes(
     arena: std.mem.Allocator,
     inline_globals: []const linter_root.lint_context.InlineGlobalEntry,
     config: ?*const linter_root.config.Config,
+    is_commonjs: bool,
 ) ![]u8 {
     // Pre-declare: (a) ES builtin readonly globals (Object, Array, ...),
     // (b) CommonJS globals (require/module/exports) when sourceType is
@@ -1587,21 +1588,6 @@ fn buildGlobalsBytes(
     // resolution to implicit_global symbols (codegen handles via
     // isImplicitGlobal check) so pre-declaring doesn't make existing
     // rules silently stop firing.
-    const is_commonjs = blk: {
-        if (config) |cfg| if (cfg.language_options) |lo| if (lo.* == .object) {
-            // sourceType lives in either languageOptions.sourceType OR
-            // languageOptions.parserOptions.sourceType — check both.
-            if (lo.object.get("sourceType")) |st| if (st == .string) {
-                if (std.mem.eql(u8, st.string, "commonjs")) break :blk true;
-            };
-            if (lo.object.get("parserOptions")) |po| if (po == .object) {
-                if (po.object.get("sourceType")) |st| if (st == .string) {
-                    if (std.mem.eql(u8, st.string, "commonjs")) break :blk true;
-                };
-            };
-        };
-        break :blk false;
-    };
     // Only include ES2015+ / ES2020+ globals based on ecmaVersion in languageOptions.
     // When ecmaVersion is explicitly < 2015, ES2015+ globals (Map, Set, Symbol, etc.)
     // are not in the environment.  When ecmaVersion is 2015–2019, globalThis is not
@@ -1748,7 +1734,7 @@ fn lintImpl(
     // Without this every ref to Object / declared-global is unresolved and
     // rules like no-undef fire false positives.
     const inline_globals = @import("../linter/lint_context.zig").scanInlineGlobals(arena, source) catch &[_]@import("../linter/lint_context.zig").InlineGlobalEntry{};
-    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config) catch &[_]u8{};
+    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config, (lang_val & 0x400) != 0) catch &[_]u8{};
 
     var sem_result = if (linter_mod.needsSemantic(config))
         try semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{

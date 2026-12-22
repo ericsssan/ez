@@ -271,7 +271,7 @@ async function loadLanguageSettings(configPath, baseDir) {
  * none of it. `files` / `ignores` are kept as given (strings, nested arrays,
  * functions). Reads
  * languageOptions.sourceType, languageOptions.parser, and parserOptions
- * (sourceType, ecmaFeatures.jsx, ecmaFeatures.globalReturn and
+ * (ecmaFeatures.jsx, ecmaFeatures.globalReturn and
  * experimentalDecorators) from flat or legacy entries.
  */
 function _languageEntry(cfg, baseDir) {
@@ -280,17 +280,20 @@ function _languageEntry(cfg, baseDir) {
   const legacyPO = cfg.parserOptions && typeof cfg.parserOptions === "object" ? cfg.parserOptions : {};
   const po = lo.parserOptions && typeof lo.parserOptions === "object" ? lo.parserOptions : {};
   const feature = (o, key) => typeof o.ecmaFeatures?.[key] === "boolean" ? o.ecmaFeatures[key] : undefined;
-  const sourceType = [lo.sourceType, po.sourceType, legacyPO.sourceType]
-    .find(type => ["module", "commonjs", "script"].includes(type));
+  const validSourceType = type => ["module", "commonjs", "script"].includes(type);
+  const sourceType = validSourceType(lo.sourceType) ? lo.sourceType : undefined;
+  const nestedSourceType = po.sourceType ?? legacyPO.sourceType;
   const decoratorsOf = (o) => typeof o.experimentalDecorators === "boolean" ? o.experimentalDecorators : undefined;
   const entry = {
     sourceType,
+    parserSourceType: nestedSourceType === undefined ? undefined :
+      validSourceType(nestedSourceType) ? nestedSourceType : null,
     jsx: feature(po, "jsx") ?? feature(legacyPO, "jsx"),
     globalReturn: feature(po, "globalReturn") ?? feature(legacyPO, "globalReturn"),
     experimentalDecorators: decoratorsOf(po) ?? decoratorsOf(legacyPO),
     parser: _parserName(lo.parser ?? cfg.parser),
   };
-  if (entry.sourceType === undefined && entry.jsx === undefined &&
+  if (entry.sourceType === undefined && entry.parserSourceType === undefined && entry.jsx === undefined &&
       entry.globalReturn === undefined && entry.experimentalDecorators === undefined && entry.parser === undefined) return null;
   entry.files = Array.isArray(cfg.files) ? cfg.files : undefined;
   entry.ignores = Array.isArray(cfg.ignores) ? cfg.ignores : undefined;
@@ -303,13 +306,11 @@ function _languageEntry(cfg, baseDir) {
 const _BUILTIN_PARSERS = new Set(["espree", "typescript-eslint/parser", "@typescript-eslint/parser"]);
 
 /**
- * undefined when the entry sets no parser, null for a parser ez stands in
- * for, else the custom parser's name.
+ * undefined when the entry sets no parser, otherwise its name.
  */
 function _parserName(parser) {
   if (!parser) return undefined;
-  const name = typeof parser === "string" ? parser : (parser.meta?.name || parser.name || "custom parser");
-  return _BUILTIN_PARSERS.has(name) ? null : name;
+  return typeof parser === "string" ? parser : (parser.meta?.name || parser.name || "custom parser");
 }
 
 const _MINIMATCH_OPTS = { dot: true };
@@ -377,7 +378,7 @@ function extractLanguageSettings(configArray, baseDir) {
  * otherwise ESLint's defaults: commonjs for .cjs, module for the rest.
  */
 function _parseSettingsFor(filename, resolved) {
-  let sourceType, jsx, globalReturn, experimentalDecorators, parser;
+  let sourceType, parserSourceType, jsx, globalReturn, experimentalDecorators, parser;
   const settings = resolved.languageSettings;
   if (settings && settings.entries.length > 0) {
     const abs = path.resolve(resolved.cwd || process.cwd(), filename);
@@ -385,17 +386,21 @@ function _parseSettingsFor(filename, resolved) {
       const base = e.baseDir || settings.baseDir;
       if (!_entryApplies(e, abs, base)) continue;
       if (e.sourceType !== undefined) sourceType = e.sourceType;
+      if (e.parserSourceType !== undefined) parserSourceType = e.parserSourceType;
       if (e.jsx !== undefined) jsx = e.jsx;
       if (e.globalReturn !== undefined) globalReturn = e.globalReturn;
       if (e.experimentalDecorators !== undefined) experimentalDecorators = e.experimentalDecorators;
       if (e.parser !== undefined) parser = e.parser;
     }
   }
+  const ruleSourceType = sourceType || sourceTypeForFile(filename);
   return {
-    sourceType: sourceType || sourceTypeForFile(filename),
+    // The nested override goes to the alternate parser. Rules see the top-level value.
+    sourceType: (parser && parser !== "espree" && parserSourceType) || ruleSourceType,
+    ruleSourceType,
     lang: jsx && /\.[mc]?js$/.test(filename) ? "jsx" : undefined,
     parserOptions: { experimentalDecorators, ecmaFeatures: { globalReturn } },
-    parser,
+    parser: _BUILTIN_PARSERS.has(parser) ? null : parser,
   };
 }
 
@@ -539,7 +544,7 @@ function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
   const { jsPlugins, ruleConfig, ruleSeverities } = resolved;
 
   // Parse with the settings ESLint would use, and run rules with the same.
-  const { parser, ...parseOptions } = _parseSettingsFor(filePath, resolved);
+  const { parser, ruleSourceType, ...parseOptions } = _parseSettingsFor(filePath, resolved);
   // With a custom parser, ez's parse errors may not be the user's (e.g. Babel
   // syntax plugins): keep linting the file as if it parsed.
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
@@ -554,6 +559,7 @@ function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
     ? runPlugins(ast, jsPlugins, {
         tagNames, filename: filePath, ruleConfig, ruleSeverities,
         sourceType: parseOptions.sourceType,
+        ruleSourceType,
         globalReturn: parseOptions.parserOptions.ecmaFeatures.globalReturn,
       })
     : [];
@@ -575,7 +581,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const { parser, ...parseOptions } = _parseSettingsFor(filename, resolved);
+  const { parser, ruleSourceType, ...parseOptions } = _parseSettingsFor(filename, resolved);
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
   const ast = parseSource(source, { filename, ...parseOptions });
   if (ast.parseError && !parser) return [_fromParseError(ast.parseError)];
@@ -588,6 +594,7 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
         ruleConfig,
         ruleSeverities,
         sourceType: parseOptions.sourceType,
+        ruleSourceType,
         globalReturn: parseOptions.parserOptions.ecmaFeatures.globalReturn,
         // Pass through optional advanced flags. errorBudget controls the
         // per-rule short-circuit (default 200 in production); benchmarks

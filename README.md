@@ -198,10 +198,13 @@ the file named in the message. If no config file is found, ez lints with its
 default rules; ESLint 9 exits 2 in that case instead.
 
 CommonJS files allow top-level `return`. Set
-`languageOptions.sourceType: "commonjs"` or
-`languageOptions.parserOptions.sourceType: "commonjs"` in the lint config.
-`.cjs` files default to CommonJS. Script files can opt in with
-`languageOptions.parserOptions.ecmaFeatures.globalReturn: true`.
+`languageOptions.sourceType: "commonjs"` in the lint config. Among file
+extensions, only `.cjs` defaults to CommonJS. Files with `sourceType: "script"`
+can opt in with `languageOptions.parserOptions.ecmaFeatures.globalReturn: true`.
+The native CLI reads the same settings from `ez.config.json` and treats `.js`
+files as scripts by default. JavaScript parse helpers take `sourceType` and
+`parserOptions.ecmaFeatures.globalReturn` directly in their options. For
+`.cts`, select `commonjs` explicitly when you need CommonJS parsing.
 
 ### Legacy TypeScript decorators
 

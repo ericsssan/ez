@@ -583,14 +583,16 @@ function sourceTypeForFile(filename) {
   return filename && filename.endsWith(".cjs") ? "commonjs" : "module";
 }
 
-/** Source-type bits of the native `lang` argument: bit 7 module, bit 6 globalReturn. */
-function _sourceTypeBits(options, filename = options.filename, inferModule = true) {
-  const sourceType = options.sourceType ?? options.parserOptions?.sourceType;
-  if (sourceType === "module" || (sourceType == null && inferModule && detectIsModule(filename))) return 0x80;
-  const globalReturn = sourceType === "commonjs" ||
-    (sourceType == null && sourceTypeForFile(filename) === "commonjs") ||
-    options.parserOptions?.ecmaFeatures?.globalReturn;
-  return globalReturn ? 0x40 : 0;
+/** Native source-type bits: bit 7 module, bit 6 global return, bit 10 CommonJS globals. */
+function _sourceTypeBits(options, filename = options.filename) {
+  let sourceType = options.sourceType;
+  if (sourceType !== "module" && sourceType !== "script" && sourceType !== "commonjs") {
+    sourceType = detectIsModule(filename) ? "module" :
+      sourceTypeForFile(filename) === "commonjs" ? "commonjs" : "script";
+  }
+  if (sourceType === "module") return 0x80;
+  if (sourceType === "commonjs") return 0x440;
+  return options.parserOptions?.ecmaFeatures?.globalReturn ? 0x40 : 0;
 }
 
 /** Bit 9 of the native language argument opts into legacy TypeScript decorators. */
@@ -651,8 +653,8 @@ function parse(filePath, options = {}) {
   const b = loadBinding();
   const lang = options.lang ? LANG[options.lang] ?? LANG.js : detectLang(filePath);
 
-  // File parsing defaults to CommonJS for .cjs and script otherwise.
-  const langWithFlag = lang | _sourceTypeBits(options, filePath, false) | _decoratorBits(options);
+  // Resolve the source type from the options and file extension.
+  const langWithFlag = lang | _sourceTypeBits(options, filePath) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath, buf => b.parseFile(buf, filePath, langWithFlag), max);
@@ -887,10 +889,10 @@ function parseAndLintNative(filePath, options = {}) {
   if (_lintOutBuf.byteLength < 64 * 1024) _lintOutBuf = new ArrayBuffer(128 * 1024);
 
   const configBuf = options.config instanceof Uint8Array ? options.config : undefined;
-  // File parsing defaults to CommonJS for .cjs and script otherwise.
+  // Resolve the source type from the options and file extension.
   // options.lintOnParseError: run native rules even if the file has parse
   // errors (bit 8), for files the user parses with a custom parser.
-  const langWithFlag = lang | _sourceTypeBits(options, filePath, false) | (options.lintOnParseError ? 0x100 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options, filePath) | (options.lintOnParseError ? 0x100 : 0) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath,

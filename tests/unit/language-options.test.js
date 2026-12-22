@@ -11,6 +11,8 @@ const { spawnSync } = require("child_process");
 const { lint, lintSource, fix, _resetCustomParserWarning } = require("../../js/api");
 
 const ez = require("../../js/index");
+const { Linter } = require("../../js/node_modules/eslint");
+const espree = require("../../js/node_modules/espree");
 
 const RULES = { "no-debugger": "error" };
 
@@ -90,7 +92,11 @@ for (const [name, parse] of Object.entries(parsePaths)) {
     const d = project("native-return", null, { "a.mjs": RETURN_SRC, "a.cjs": RETURN_SRC });
     const config = ez.buildNativeConfig({ rules: RULES });
     expect(parse(path.join(d, "a.mjs"), { sourceType: "commonjs" }, config).parseError).toBeFalsy();
-    expect(parse(path.join(d, "a.cjs"), {}, config).parseError).toBeFalsy();
+    const commonjs = parse(path.join(d, "a.cjs"), { sourceType: "invalid", parserOptions: { sourceType: "module" } }, config);
+    expect(commonjs.parseError).toBeFalsy();
+    expect(commonjs.root().sourceType).toBe("script");
+    expect(parse(path.join(d, "a.mjs"), { parserOptions: { sourceType: "commonjs" } }, config)
+      .parseError?.message).toContain("return");
     for (const sourceType of ["script", "module"]) {
       expect(parse(path.join(d, "a.cjs"), { sourceType }, config).parseError?.message).toContain("return");
     }
@@ -99,19 +105,97 @@ for (const [name, parse] of Object.entries(parsePaths)) {
   });
 }
 
-test("the lint API honors nested sourceType and globalReturn", async () => {
-  const d = project("nested-return", cfg([
-    { files: ["a.js"], languageOptions: { parserOptions: { sourceType: "commonjs" } } },
-    { files: ["b.js"], languageOptions: { sourceType: "script", parserOptions: { ecmaFeatures: { globalReturn: true } } } },
-    { files: ["c.cjs"], languageOptions: { sourceType: "module", parserOptions: { sourceType: "commonjs" } } },
-  ]), { "a.js": RETURN_SRC, "b.js": RETURN_SRC, "c.cjs": RETURN_SRC });
-  for (const file of ["a.js", "b.js"]) onlyDebugger(await diagsOf(d, file));
-  expect(fatalMessage(await diagsOf(d, "c.cjs"))).toContain("return");
-  const diagnostics = await lintSource(RETURN_SRC, {
-    filename: "input.js", rules: RULES, noConfigLookup: true,
+test("file parse helpers infer module mode for .mjs and .mts", () => {
+  const source = "export const value = 1;";
+  const d = project("module-extension", null, { "a.mjs": source, "a.mts": source });
+  const config = ez.buildNativeConfig({ rules: RULES });
+  for (const ext of ["mjs", "mts"]) {
+    const filename = path.join(d, `a.${ext}`);
+    for (const opts of [{}, { sourceType: "invalid", parserOptions: { sourceType: "script" } }]) {
+      const checkModule = ast => {
+        expect(ast.parseError).toBeFalsy();
+        expect(ast.root().sourceType).toBe("module");
+      };
+      checkModule(ez.parse(filename, opts));
+      checkModule(ez.parseAndLintNative(filename, { ...opts, config }).ast);
+      checkModule(ez.parseSource(source, { ...opts, filename }));
+    }
+  }
+});
+
+test(".cts requires an explicit CommonJS source type", () => {
+  expect(ez.parseSource("return;", { filename: "a.cts" }).parseError?.message).toContain("return");
+  expect(ez.parseSource("return;", { filename: "a.cts", sourceType: "commonjs" }).parseError).toBeFalsy();
+});
+
+test("nested sourceType leaves Espree defaults and explicit source types intact", async () => {
+  const files = { "a.js": RETURN_SRC, "a.mjs": RETURN_SRC, "a.cjs": RETURN_SRC };
+  for (const explicit of [null, "script", "module", "commonjs"]) {
+    for (const nestedType of ["commonjs", "module"]) {
+      const nested = { languageOptions: { parserOptions: { sourceType: nestedType } } };
+      const top = { languageOptions: { sourceType: explicit } };
+      for (const entries of explicit ? [[nested, top], [top, nested]] : [[nested]]) {
+        const d = project("nested-source-type", cfg(entries), files);
+        for (const [filename, source] of Object.entries(files)) {
+          const oracle = new Linter().verify(source, entries, { filename });
+          const wanted = (explicit ?? (filename.endsWith(".cjs") ? "commonjs" : "module")) !== "commonjs";
+          expect(oracle.some(diag => diag.fatal)).toBe(wanted);
+          expect((await diagsOf(d, filename)).some(diag => diag.fatal)).toBe(wanted);
+        }
+      }
+    }
+  }
+});
+
+test("ESLint passes nested sourceType through to an alternate parser", async () => {
+  let received;
+  const parser = {
+    meta: { name: "@typescript-eslint/parser" },
+    parse(source, options) {
+      received = options.sourceType;
+      return espree.parse(source, options);
+    },
+  };
+  const languageOptions = { sourceType: "module", parser, parserOptions: { sourceType: "commonjs" } };
+  const ruleModes = [];
+  const plugin = { rules: { mode: { create(context) {
+    return { Program() { ruleModes.push(context.languageOptions.sourceType); } };
+  } } } };
+  const rules = { ...RULES, "probe/mode": "error" };
+  const oracle = new Linter().verify(RETURN_SRC, [{ languageOptions, rules, plugins: { probe: plugin } }], { filename: "a.js" });
+  expect(oracle.map(diag => diag.ruleId)).toEqual(["no-debugger"]);
+  expect(received).toBe("commonjs");
+  onlyDebugger(await lintSource(RETURN_SRC, {
+    filename: "a.js", rules, plugins: [{ prefix: "probe", plugin }], noConfigLookup: true, languageOptions,
+  }));
+  expect(ruleModes).toEqual(["module", "module"]);
+});
+
+test("the strict rule sees globalReturn in a script config", async () => {
+  const source = "return;";
+  const languageOptions = { sourceType: "script", parserOptions: { ecmaFeatures: { globalReturn: true } } };
+  const rules = { strict: ["error", "safe"] };
+  const oracle = new Linter().verify(source, [{ languageOptions, rules }]);
+  expect(oracle.map(diag => diag.messageId)).toEqual(["global"]);
+  const d = project("strict-global-return", cfg([{ languageOptions, rules }]), { "a.js": source });
+  for (const diagnostics of [
+    await diagsOf(d, "a.js"),
+    await lintSource(source, { filename: "a.js", cwd: d }),
+  ]) {
+    expect(diagnostics.map(diag => diag.messageId)).toEqual(oracle.map(diag => diag.messageId));
+  }
+});
+
+test("native lint uses CommonJS globals only when parsing as CommonJS", () => {
+  const config = ez.buildNativeConfig({
+    rules: { "no-undef": "error" },
     languageOptions: { parserOptions: { sourceType: "commonjs" } },
   });
-  onlyDebugger(diagnostics);
+  const lintModule = options => ez.lintSourceNative("module;", { ...options, config });
+  expect(lintModule({ filename: "a.mjs" }).map(diag => diag.ruleName)).toEqual(["no-undef"]);
+  expect(lintModule({ filename: "a.js", parserOptions: { ecmaFeatures: { globalReturn: true } } })
+    .map(diag => diag.ruleName)).toEqual(["no-undef"]);
+  expect(lintModule({ filename: "a.cjs" })).toEqual([]);
 });
 
 test("the Node CLI accepts CommonJS returns in a batch and rejects script and module returns", () => {
@@ -131,7 +215,7 @@ test("the Node CLI accepts CommonJS returns in a batch and rejects script and mo
 });
 
 for (const [name, source] of [
-  ["function-valued get property", "({ get: function get() {} });"],
+  ["function expression named get", "const method = function get() {};"],
   ["literal hyphen at the edge of a Unicode regex character class", String.raw`/[\w-]/u;`],
   ["default import named async", 'import async from "x";'],
   ["private member access in an async method", "class A { #m; async f() { return this.#m; } }"],
@@ -412,7 +496,7 @@ test("the bun ezlint CLI: -c matches files relative to cwd; workers warn about c
   if (typeof Bun === "undefined" || !fs.existsSync(rulesDir)) return;
   const d = project("ezlint-c", `export default [
   { rules: ${JSON.stringify(RULES)} },
-  { files: ["lib/**/*.js"], languageOptions: { parserOptions: { sourceType: "commonjs" } } },
+  { files: ["lib/**/*.js"], languageOptions: { sourceType: "commonjs" } },
   { files: ["script.js"], languageOptions: { sourceType: "script" } },
   { files: [(f) => /p[0-9]\.js$/.test(f)], languageOptions: { parser: { meta: { name: "@babel/eslint-parser" } } } },
 ];\n`, { "sub/lib/a.js": RETURN_SRC, "lib/a.js": RETURN_SRC, "p1.js": "var c = ;\ndebugger;\n", "p2.js": "debugger;\n",
