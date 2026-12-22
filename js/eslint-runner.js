@@ -5768,7 +5768,7 @@ class RuleContext {
     const effectiveSrcType = options.sourceType || lo?.sourceType;
     const effectiveEcmaVer = options.ecmaVersion || lo?.ecmaVersion;
     const sc = new SourceCode(ast, sourceText, effectiveSrcType, effectiveEcmaVer, options.envGlobals, lo?.globals ?? null);
-    sc._globalReturn = !!(lo?.parserOptions?.ecmaFeatures?.globalReturn);
+    sc._globalReturn = !!(options.globalReturn ?? lo?.parserOptions?.ecmaFeatures?.globalReturn);
     sc._impliedStrict = !!(lo?.parserOptions?.ecmaFeatures?.impliedStrict);
     sc._typeInfoRequested = options.typeInfoRequested;
     this.sourceCode = sc;
@@ -5814,7 +5814,7 @@ class RuleContext {
     this.sourceCode.reset(ast, sourceText, effectiveSrcType, effectiveEcmaVer);
     this.sourceCode._envGlobals = options.envGlobals !== undefined ? options.envGlobals : true;
     this.sourceCode._configGlobals = lo?.globals ?? null;
-    this.sourceCode._globalReturn = !!(lo?.parserOptions?.ecmaFeatures?.globalReturn);
+    this.sourceCode._globalReturn = !!(options.globalReturn ?? lo?.parserOptions?.ecmaFeatures?.globalReturn);
     this.sourceCode._impliedStrict = !!(lo?.parserOptions?.ecmaFeatures?.impliedStrict);
     // Whether the case actually requested full type information (a TS project /
     // projectService / program). Type-aware rules — @typescript-eslint AND
@@ -10271,7 +10271,10 @@ let _nodeCachePoolOwner = null;
 let _nodeCachePoolUsed = 0;
 
 function runPlugins(ast, plugins, options = {}) {
-  const { filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget, sourceType, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {} } = options;
+  const {
+    filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget,
+    sourceType, globalReturn, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {},
+  } = options;
   // Tri-state, computed from the caller's ORIGINAL options (before the `{}`
   // default above): `undefined` when no languageOptions were passed (CLI / LSP
   // through api.js) so the facade stays on for allowlisted rules, otherwise
@@ -10330,12 +10333,16 @@ function runPlugins(ast, plugins, options = {}) {
   // No JS-side lazy scans needed.
 
   // Items 4+5: Reuse master RuleContext; stable prototype for cached perRuleCtxs.
+  const contextOptions = {
+    parserServices, errorBudget, sourceType, globalReturn, ecmaVersion,
+    envGlobals, settings, languageOptions, typeInfoRequested,
+  };
   let context;
   if (_cachedContext) {
-    _cachedContext.reset(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
+    _cachedContext.reset(ast, filename, ast.source, contextOptions);
     context = _cachedContext;
   } else {
-    context = new RuleContext(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
+    context = new RuleContext(ast, filename, ast.source, contextOptions);
     _cachedContext = context;
   }
   // Stash configured severities on the context so _execReport can stamp the right

@@ -4,7 +4,7 @@ const Lexer = ez.Lexer;
 const Parser = ez.Parser;
 const SemanticAnalyzer = ez.semantic.SemanticAnalyzer;
 const linter = ez.linter;
-const parent_builder = ez.parent_builder;
+const traversal_builder = ez.traversal_builder;
 const Language = ez.token.Language;
 
 // ── Fuzz targets ─────────────────────────────────────────────
@@ -158,10 +158,10 @@ fn fuzzFullPipeline(allocator: std.mem.Allocator, input: []const u8, lang: Langu
     var sem = SemanticAnalyzer.analyze(allocator, &tree) catch return;
     defer sem.deinit(allocator);
     const diags = linter.lint(allocator, &tree, &sem, null, lang) catch return;
-    allocator.free(diags);
+    linter.freeDiagnostics(allocator, diags);
 }
 
-// Exercises parent_builder.buildTraversal — the traversal-order pass that
+// Exercises traversal_builder.buildTraversal — the traversal-order pass that
 // the NAPI entry point runs between parse and semantic analysis.
 fn fuzzTraversal(allocator: std.mem.Allocator, input: []const u8, lang: Language) void {
     var result = Lexer.tokenizeWithLanguage(allocator, input, lang) catch return;
@@ -171,11 +171,15 @@ fn fuzzTraversal(allocator: std.mem.Allocator, input: []const u8, lang: Language
         lang == .ts or lang == .tsx,
     ) catch return;
     defer tree.deinit(allocator);
-    const traversal = parent_builder.buildTraversal(&tree, allocator) catch return;
+    const traversal = traversal_builder.buildTraversal(&tree, allocator) catch return;
     allocator.free(traversal.parents);
     allocator.free(traversal.pre_order);
     allocator.free(traversal.post_order);
     allocator.free(traversal.dfs_events);
+    allocator.free(traversal.min_tok);
+    allocator.free(traversal.resolved_parents);
+    allocator.free(traversal.type_overrides);
+    allocator.free(traversal.parent_kinds);
 }
 
 // ── Fuzz: lexer ──────────────────────────────────────────────
@@ -258,7 +262,7 @@ fn fuzzTsxParser(_: void, smith: *std.testing.Smith) !void {
     fuzzParse(std.testing.allocator, buf[0..smith.slice(&buf)], .tsx);
 }
 
-// ── Fuzz: parent_builder traversal ───────────────────────────
+// ── Fuzz: traversal order ────────────────────────────────────
 // Exercises the DFS / parent-index pass that the NAPI entry point
 // runs between parse and semantic analysis.
 

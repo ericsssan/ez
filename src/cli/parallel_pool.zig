@@ -21,7 +21,6 @@
 
 const std = @import("std");
 const stat_size = @import("stat_size.zig");
-const isModuleFile = @import("file_discovery.zig").isModuleFile;
 const Io = std.Io;
 
 const ParallelRunner = @import("parallel.zig").ParallelRunner;
@@ -471,7 +470,7 @@ fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     ctx.gen_queue.pushConcurrent(.{ .big_parse = idx });
     ctx.gen_queue.pushConcurrent(.{ .big_sem   = idx });
 
-    const lang = Language.fromExtension(state.file_path) orelse .js;
+    const parse_options = ctx.runner.parseOptions(state.file_path);
     // es-parser v0.2.0+ removed the streaming `tokenizeWithBuf` (write-into-
     // caller-buffer) entry point in favor of an allocate-and-return scalar lexer.
     // Tokenize in full and publish the count at the end; the parse/sem workers
@@ -479,7 +478,7 @@ fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     // lex↔parse overlap of the old streaming path, an experimental big-file
     // pipeline not on the production NAPI/LSP path).
     var result = Lexer.tokenizeWithOptions(
-        state.arena_parse.allocator(), state.source, lang, isModuleFile(state.file_path),
+        state.arena_parse.allocator(), state.source, parse_options.language, parse_options.is_module,
     ) catch {
         state.lex_failed.store(true, .release);
         state.lex_done.store(true, .release);
@@ -507,14 +506,9 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
         return;
     }
 
-    const lang      = Language.fromExtension(state.file_path) orelse .js;
     const tree = Parser.parseWithOptions(
-        state.arena_parse.allocator(), state.source, state.tokens_buf.slice(), .{
-            .language    = lang,
-            .is_module   = isModuleFile(state.file_path),
-            .experimental_decorators = ctx.runner.experimental_decorators,
-            .emit_events = true,
-        },
+        state.arena_parse.allocator(), state.source, state.tokens_buf.slice(),
+        ctx.runner.parseOptions(state.file_path),
     ) catch {
         // sem sees parse_done without ast_ready and emits the error.
         state.parse_done.store(true, .release);
@@ -558,11 +552,27 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
         return;
     }
 
+    const sem_alloc = state.arena_sem.allocator();
+    if (!ctx.runner.bench_skip_lint and state.ast_view.errors.len != 0) {
+        const line_starts = parser_root.span.computeLineStarts(sem_alloc, state.source) catch &.{};
+        const formatted = ctx.runner.formatDiagnostics(
+            sem_alloc, state.file_path, line_starts, state.source, &state.ast_view, &.{},
+        );
+        ctx.runner.appendResult(.{
+            .file_path = state.file_path,
+            .output = formatted.output,
+            .error_count = formatted.error_count,
+            .warning_count = formatted.warning_count,
+            .had_error = formatted.error_count != 0,
+            .output_is_json = ctx.runner.json_output,
+        });
+        return;
+    }
+
     const opts = event_resolver.Options{
         .skip_resolve    = false,
         .skip_ref_ranges = true,
     };
-    const sem_alloc = state.arena_sem.allocator();
     var sem = event_resolver.resolveFull(
         sem_alloc, &state.ast_view, state.ast_view.scope_events, opts,
     ) catch {

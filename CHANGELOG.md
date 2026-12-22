@@ -16,6 +16,10 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- CommonJS files accept top-level `return` in the CLI and JavaScript API.
+  The es-parser update also fixes false parse errors for function-valued
+  `get` properties, trailing hyphens after Unicode regex class escapes,
+  and default imports named `async` (#13).
 - A config file that fails to load (a syntax error, a missing import, a
   throw) is now a fatal error naming the file, and `ez lint` / `ez check` exit
   2, as ESLint does. Before, ez silently used the default rules and could exit

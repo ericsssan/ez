@@ -277,12 +277,13 @@ function _handleObj(b, h) {
 /// Open a type-query handle for `source` (fresh parse). Returns a handle object
 /// with query methods, or null if the native bridge is unavailable. Caller MUST
 /// .close().
-function open(source, lang = "ts", isModule = true) {
+function open(source, lang = "ts", isModule = true, globalReturn = false) {
   const b = binding();
   if (!b) return null;
   const langCode = typeof lang === "number" ? lang : (LANG[lang] ?? LANG.ts);
   const bytes = Buffer.from(source, "utf8");
-  const h = b.sym.ez_type_open(b.ptr(bytes), bytes.length, langCode, isModule ? 1 : 0);
+  const sourceFlags = (isModule ? 1 : 0) | (globalReturn ? 2 : 0);
+  const h = b.sym.ez_type_open(b.ptr(bytes), bytes.length, langCode, sourceFlags);
   if (!h || h === 0) return null;
   return _handleObj(b, h);
 }

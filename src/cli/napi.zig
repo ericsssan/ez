@@ -267,7 +267,7 @@ pub export fn ez_parse(
     source_len: u32,
     lang: u8,
 ) u32 {
-    return parseImpl(buf_ptr, buf_len, source_start, source_len, .{ .language = @enumFromInt(lang), .emit_events = true }, &.{}) catch 0;
+    return parseImpl(buf_ptr, buf_len, source_start, source_len, parseOptionsFromLang(lang), &.{}) catch 0;
 }
 
 /// Lean parse: lex + parse only — no semantic analysis, no parent
@@ -300,19 +300,14 @@ fn parseLeanImpl(
     const raw_source = buf_ptr[source_start .. source_start + source_len];
     const bom = js_buffer.stripBom(raw_source);
     const source = bom.text;
-    const language: Language = @enumFromInt(langOf(lang));
+    var parse_options = parseOptionsFromLang(lang);
+    parse_options.emit_events = false;
 
     var backing = js_buffer.JsBufferAllocator.init(buf_ptr, source_start);
     const alloc = backing.allocator();
 
-    const lex_result = tokenizeMaybeFused(alloc, source, language) catch |e| return e;
-    const tokens = lex_result.tokens;
-
-    const tree = parser_mod.Parser.parseWithOptions(alloc, source, tokens.slice(), .{
-        .language = language,
-        .experimental_decorators = experimentalDecoratorsFlag(lang),
-        .emit_events = false, // lean: no scope-event emission
-    }) catch |e| return e;
+    const lex_result = try Lexer.tokenizeWithOptions(alloc, source, parse_options.language, parse_options.is_module);
+    const tree = try parser_mod.Parser.parseWithOptions(alloc, source, lex_result.tokens.slice(), parse_options);
     _ = tree; // emitted into bump
 
     // Lean: no header populated — JS layer that calls this entry should
@@ -1071,7 +1066,7 @@ fn parseImpl(
         .pre_order_offset = pre_order_offset,
         .post_order_offset = post_order_offset,
         .dfs_events_offset = dfs_events_offset,
-        .source_type = 1, // always module in NAPI path
+        .source_type = if (parse_options.is_module) 1 else 0,
         .comment_count = comment_count,
         .comment_starts_offset = comment_starts_offset,
         .comment_ends_offset = comment_ends_offset,
@@ -1185,7 +1180,7 @@ pub export fn ez_parse_and_lint(
     out_ptr: [*]u8,
     out_len: u32,
 ) u32 {
-    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, .{ .language = @enumFromInt(lang_val), .emit_events = true }, false, &.{}, out_ptr, out_len, null) catch 0;
+    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, parseOptionsFromLang(lang_val), false, &.{}, out_ptr, out_len, null) catch 0;
 }
 
 fn parseAndLintImpl(
