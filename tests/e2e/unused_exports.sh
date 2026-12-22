@@ -1,14 +1,17 @@
 #!/bin/bash
 set -eu
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/trace.sh"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="${EZ_BIN:-$ROOT/zig-out/bin/ez}"
+printf '[e2e %s] preparing fixtures\n' "${0##*/}" >&3
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 check() {
     local expected=$1 status=0
     shift
-    "$BIN" "$@" > "$TMP/output" 2> "$TMP/errors" || status=$?
+    run_e2e "$BIN" "$@" > "$TMP/output" 2> "$TMP/errors" || status=$?
     if [ "$status" -ne "$expected" ]; then
         cat "$TMP/output" "$TMP/errors"
         echo "Expected exit $expected, got $status: $*" >&2
