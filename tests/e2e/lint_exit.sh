@@ -1,7 +1,10 @@
 #!/bin/bash
 set -eu
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/trace.sh"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="${EZ_BIN:-$ROOT/zig-out/bin/ez}"
+printf '[e2e %s] preparing fixtures\n' "${0##*/}" >&3
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 printf 'debugger;\n' > "$TMP/warning.js"
@@ -17,7 +20,7 @@ check() {
   local expected=$1
   shift
   local actual=0
-  "$BIN" --lint "$@" > "$TMP/output" 2>&1 || actual=$?
+  run_e2e "$BIN" --lint "$@" > "$TMP/output" 2>&1 || actual=$?
   if [ "$actual" -ne "$expected" ]; then
     cat "$TMP/output"
     echo "Expected $expected, got $actual: $*"
@@ -83,7 +86,7 @@ check_max_params '{"maximum":0,"max":-4}' 0 ''
 check_max_params 4e10 0 ''
 
 for target in "$TMP/decorators/class.ts" "$TMP/decorators"; do
-  "$BIN" --lint --rule=no-debugger --format=json "$target" > "$TMP/output" || test "$?" -eq 1
+  run_e2e "$BIN" --lint --rule=no-debugger --format=json "$target" > "$TMP/output" || test "$?" -eq 1
   grep -q 'Decorators are not valid here' "$TMP/output"
   check 0 --rule=no-debugger --format=json --experimental-decorators "$target"
   grep -Eq '"rule"[[:space:]]*:[[:space:]]*"no-debugger"' "$TMP/output"
@@ -134,10 +137,10 @@ if [ "$(uname -s)" = Darwin ]; then
     EZ_STRATEGY="$strategy" check_clean "$TMP/large.module.ts" "$TMP/modules/count.module.ts"
   done
 fi
-"$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
+run_e2e "$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
 test "$(tr -d '[:space:]' < "$TMP/output")" = "[]"
 actual=0
-"$BIN" --dump-ast --bogus > "$TMP/output" 2>&1 || actual=$?
+run_e2e "$BIN" --dump-ast --bogus > "$TMP/output" 2>&1 || actual=$?
 test "$actual" -eq 1
 grep -q 'Unknown option' "$TMP/output"
 echo 'Native lint exit tests passed'

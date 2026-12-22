@@ -572,10 +572,7 @@ pub fn configNeedsRefRanges(config: ?*const Config) bool {
 pub fn freeDiagnostics(allocator: std.mem.Allocator, diagnostics: []const LintDiagnostic) void {
     for (diagnostics) |d| {
         if (d.fix) |fix| allocator.free(fix.text);
-        if (d.message_data) |md| {
-            for (md) |entry| allocator.free(entry.val);
-            allocator.free(md);
-        }
+        freeDiagnosticMessageData(allocator, d);
         if (d.suggestions) |sugs| {
             for (sugs) |s| {
                 if (s.fix.text.len > 0) allocator.free(s.fix.text);
@@ -584,6 +581,14 @@ pub fn freeDiagnostics(allocator: std.mem.Allocator, diagnostics: []const LintDi
         }
     }
     allocator.free(diagnostics);
+}
+
+/// Release the owned message-data entries and values. The keys are borrowed.
+pub fn freeDiagnosticMessageData(allocator: std.mem.Allocator, diagnostic: LintDiagnostic) void {
+    if (diagnostic.message_data) |data| {
+        for (data) |entry| allocator.free(entry.val);
+        allocator.free(data);
+    }
 }
 
 /// Filter diagnostics by inline disable directives.
@@ -623,10 +628,7 @@ pub fn filterByInlineDisables(
         } else {
             // Dropping this one — free its metadata now.
             if (diag.fix) |fix| allocator.free(fix.text);
-            if (diag.message_data) |md| {
-                for (md) |entry| allocator.free(entry.val);
-                allocator.free(md);
-            }
+            freeDiagnosticMessageData(allocator, diag);
             if (diag.suggestions) |sugs| {
                 for (sugs) |s| {
                     if (s.fix.text.len > 0) allocator.free(s.fix.text);

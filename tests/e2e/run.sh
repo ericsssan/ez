@@ -6,6 +6,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/trace.sh"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="$PROJECT_DIR/zig-out/bin/ez"
 FIXTURES="$SCRIPT_DIR/fixtures"
@@ -23,6 +24,7 @@ fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 
 # ── Setup fixtures ──────────────────────────────────────────
 
+printf '[e2e run.sh] preparing fixtures in %s\n' "$FIXTURES" >&3
 mkdir -p "$FIXTURES"
 
 cat > "$FIXTURES/clean.js" << 'EOF'
@@ -64,7 +66,7 @@ echo ""
 # ── Help ────────────────────────────────────────────────────
 
 echo "Help flag:"
-if "$BIN" --help 2>&1 | grep -q "Usage:"; then
+if run_e2e "$BIN" --help 2>&1 | grep -q "Usage:"; then
   pass "--help shows usage"
 else
   fail "--help should show usage"
@@ -74,7 +76,7 @@ fi
 
 echo ""
 echo "Dump AST (default mode):"
-if "$BIN" "$FIXTURES/clean.js" > /dev/null 2>&1; then
+if run_e2e "$BIN" "$FIXTURES/clean.js" > /dev/null 2>&1; then
   pass "dump-ast on clean file"
 else
   fail "dump-ast should succeed on clean file"
@@ -84,7 +86,7 @@ fi
 
 echo ""
 echo "Dump tokens:"
-OUTPUT=$("$BIN" --dump-tokens "$FIXTURES/clean.js" 2>&1)
+OUTPUT=$(run_e2e "$BIN" --dump-tokens "$FIXTURES/clean.js" 2>&1)
 if echo "$OUTPUT" | grep -q "identifier"; then
   pass "--dump-tokens shows token types"
 else
@@ -95,7 +97,7 @@ fi
 
 echo ""
 echo "Lint mode:"
-if "$BIN" --lint "$FIXTURES/clean.js" 2>&1; then
+if run_e2e "$BIN" --lint "$FIXTURES/clean.js" 2>&1; then
   pass "--lint on clean file exits 0"
 else
   fail "--lint on clean file should exit 0"
@@ -103,13 +105,13 @@ fi
 
 # ── Lint mode: file with errors ─────────────────────────────
 
-if ! "$BIN" --lint "$FIXTURES/has_errors.js" > /dev/null 2>&1; then
+if ! run_e2e "$BIN" --lint "$FIXTURES/has_errors.js" > /dev/null 2>&1; then
   pass "--lint on error file exits non-zero"
 else
   fail "--lint on error file should exit non-zero"
 fi
 
-OUTPUT=$("$BIN" --lint "$FIXTURES/has_errors.js" 2>&1 || true)
+OUTPUT=$(run_e2e "$BIN" --lint "$FIXTURES/has_errors.js" 2>&1 || true)
 if echo "$OUTPUT" | grep -q "no-debugger"; then
   pass "--lint output contains rule name"
 else
@@ -120,7 +122,7 @@ fi
 
 echo ""
 echo "Directory mode:"
-OUTPUT=$("$BIN" --lint "$FIXTURES/project" 2>&1 || true)
+OUTPUT=$(run_e2e "$BIN" --lint "$FIXTURES/project" 2>&1 || true)
 if echo "$OUTPUT" | grep -q "b.js"; then
   pass "--lint directory finds files"
 else
@@ -131,11 +133,16 @@ fi
 
 echo ""
 echo "TypeScript:"
+TS_TMP=$(mktemp -d)
+trap 'rm -rf "$TS_TMP"' EXIT
 TS_STATUS=0
-OUTPUT=$("$BIN" --lint "$FIXTURES/test.ts") || TS_STATUS=$?
+OUTPUT=$(run_e2e "$BIN" --lint "$FIXTURES/test.ts" 2> "$TS_TMP/stderr") || TS_STATUS=$?
+cat "$TS_TMP/stderr" >&2
 printf '%s\n' "$OUTPUT"
 if [ "$TS_STATUS" -ne 0 ]; then
   fail "--lint on .ts file should exit 0 (got $TS_STATUS)"
+elif grep -Eq '^error\(SafeAllocator\): leaked' "$TS_TMP/stderr"; then
+  fail "--lint on .ts file should release its diagnostic allocations"
 elif printf '%s\n' "$OUTPUT" | grep -Fq 'warning(no-console)'; then
   pass "--lint on .ts file prints a no-console warning and exits 0"
 else
@@ -149,7 +156,7 @@ echo "JSON output:"
 # Each check parses the output and asserts on its shape: an array of
 # diagnostics carrying file, line, column, severity and rule.
 json_check() {
-  node -e '
+  run_e2e node -e '
     const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
     const want = process.argv[1];
     if (!Array.isArray(data)) process.exit(1);
@@ -158,28 +165,28 @@ json_check() {
     process.exit(hit && hit.line > 0 && hit.column > 0 && hit.file ? 0 : 1);
   ' "$1"
 }
-if "$BIN" --lint --format=json "$FIXTURES/has_errors.js" 2>/dev/null | json_check no-debugger; then
+if run_e2e "$BIN" --lint --format=json "$FIXTURES/has_errors.js" 2>/dev/null | json_check no-debugger; then
   pass "--lint --format=json on a file prints a JSON array"
 else
   fail "--lint --format=json on a file should print a JSON array"
 fi
-if "$BIN" --lint --format=json "$FIXTURES/project" 2>/dev/null | json_check no-debugger; then
+if run_e2e "$BIN" --lint --format=json "$FIXTURES/project" 2>/dev/null | json_check no-debugger; then
   pass "--lint --format=json on a directory prints a JSON array"
 else
   fail "--lint --format=json on a directory should print a JSON array"
 fi
-if "$BIN" --lint --format=json --rule no-debugger "$FIXTURES/clean.js" 2>/dev/null | json_check empty; then
+if run_e2e "$BIN" --lint --format=json --rule no-debugger "$FIXTURES/clean.js" 2>/dev/null | json_check empty; then
   pass "--lint --format=json with no diagnostics prints []"
 else
   fail "--lint --format=json with no diagnostics should print []"
 fi
 
 MISSING_TMP=$(mktemp -d)
-trap 'rm -rf "$MISSING_TMP"' EXIT
+trap 'rm -rf "$TS_TMP" "$MISSING_TMP"' EXIT
 MISSING_FILE="$MISSING_TMP/missing.js"
 STATUS=0
-"$BIN" --lint --format=json "$MISSING_FILE" > "$MISSING_TMP/stdout" 2> "$MISSING_TMP/stderr" || STATUS=$?
-if [ "$STATUS" -eq 2 ] && [ ! -s "$MISSING_TMP/stderr" ] && node -e '
+run_e2e "$BIN" --lint --format=json "$MISSING_FILE" > "$MISSING_TMP/stdout" 2> "$MISSING_TMP/stderr" || STATUS=$?
+if [ "$STATUS" -eq 2 ] && [ ! -s "$MISSING_TMP/stderr" ] && run_e2e node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
   require("node:assert/strict").deepStrictEqual(d, [{
     file: process.argv[1],
@@ -200,7 +207,7 @@ fi
 
 echo ""
 echo "Error handling:"
-if ! "$BIN" --invalid-flag > /dev/null 2>&1; then
+if ! run_e2e "$BIN" --invalid-flag > /dev/null 2>&1; then
   pass "unknown option exits non-zero"
 else
   fail "unknown option should exit non-zero"
@@ -208,7 +215,7 @@ fi
 
 # ── No arguments ────────────────────────────────────────────
 
-if "$BIN" 2>&1 | grep -q "Usage:"; then
+if run_e2e "$BIN" 2>&1 | grep -q "Usage:"; then
   pass "no args shows usage"
 else
   fail "no args should show usage"

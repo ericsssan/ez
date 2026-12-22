@@ -193,27 +193,41 @@ pub const Queue = struct {
         self.tail.store(t + 1, .release);
     }
 
-    /// Atomic FIFO pop. Returns null when queue exhausted.
+    /// Atomic FIFO pop. Returns null if the next item is not yet published.
     pub fn pop(self: *Queue) ?Work {
         while (true) {
             const head = self.head.load(.acquire);
             const tail = self.tail.load(.acquire);
             if (head >= tail) return null;
-            // Try to claim slot at `head`.
+
+            // Concurrent pushes reserve a slot before publishing its work.
+            // Leave head in place until that slot is visible to consumers.
+            const packed_ = self.items[head].load(.acquire);
+            if (packed_ == EMPTY) return null;
             if (self.head.cmpxchgWeak(head, head + 1, .acq_rel, .acquire)) |_| {
                 continue; // someone else got it
-            }
-            // We own slot `head`.
-            const packed_ = self.items[head].swap(EMPTY, .acq_rel);
-            if (packed_ == EMPTY) {
-                // Race: producer hasn't written yet — back off and retry.
-                std.atomic.spinLoopHint();
-                continue;
             }
             return unpack(packed_);
         }
     }
 };
+
+test "queue keeps a slot reserved by a producer until it is published" {
+    const allocator = std.testing.allocator;
+    var queue = try Queue.init(allocator, 2);
+    defer queue.deinit(allocator);
+
+    // Pause the first producer after reserving its slot. A second producer
+    // can finish publishing, but neither item may be lost or reordered.
+    const reserved = queue.tail.fetchAdd(1, .acq_rel);
+    queue.pushConcurrent(.{ .big_sem = 7 });
+    try std.testing.expect(queue.pop() == null);
+
+    queue.items[reserved].store(Queue.pack(.{ .big_parse = 7 }), .release);
+    try std.testing.expectEqualDeep(@as(?Work, .{ .big_parse = 7 }), queue.pop());
+    try std.testing.expectEqualDeep(@as(?Work, .{ .big_sem = 7 }), queue.pop());
+    try std.testing.expect(queue.pop() == null);
+}
 
 const PoolCtx = struct {
     runner: *ParallelRunner,
@@ -511,9 +525,8 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
     state.parse_done.store(true, .release);
 }
 
-/// Last stage — owns cleanup.  Spins for ast_ready, then resolves scopes,
-/// symbols, references and the CFG in one pass, emits the result, and
-/// deinits state + arenas + prefetch buffer.
+/// Last stage — waits for parse to finish before resolving semantics and
+/// releasing the shared state.
 fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     const state = ctx.big_states[idx];
     defer {
@@ -522,6 +535,10 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
         if (state.prefetch.buf.len > 0) ctx.runner.allocator.free(state.prefetch.buf);
         ctx.runner.allocator.destroy(state);
     }
+
+    // Even a lex failure must pass through parse before sem can free state.
+    while (!state.parse_done.load(.acquire))
+        std.atomic.spinLoopHint();
 
     if (state.lex_failed.load(.acquire)) {
         const msg = std.fmt.allocPrint(
@@ -532,17 +549,13 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
         return;
     }
 
-    while (!state.ast_ready.load(.acquire)) {
-        if (state.parse_done.load(.acquire) and !state.ast_ready.load(.acquire)) {
-            // Parse failed before publishing ast_view.
-            const msg = std.fmt.allocPrint(
-                ctx.runner.allocator, "{s}: error: parsing failed\n", .{state.file_path},
-            ) catch "";
-            ctx.runner.appendResult(.{ .file_path = state.file_path, .output = msg,
-                .error_count = 1, .warning_count = 0, .had_error = true });
-            return;
-        }
-        std.atomic.spinLoopHint();
+    if (!state.ast_ready.load(.acquire)) {
+        const msg = std.fmt.allocPrint(
+            ctx.runner.allocator, "{s}: error: parsing failed\n", .{state.file_path},
+        ) catch "";
+        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = msg,
+            .error_count = 1, .warning_count = 0, .had_error = true });
+        return;
     }
 
     const opts = event_resolver.Options{
