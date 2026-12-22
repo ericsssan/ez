@@ -56,6 +56,7 @@ test {
     _ = @import("linter/root.zig");
     _ = @import("cli/file_discovery.zig");
     _ = @import("cli/parallel.zig");
+    _ = parallel_pool;
     _ = @import("cli/json_diag.zig");
     _ = @import("cli/diagnostic_formatter.zig");
     _ = @import("cli/type_ffi.zig");
