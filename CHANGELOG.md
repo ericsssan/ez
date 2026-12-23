@@ -23,10 +23,17 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   one file is called again for the next one, so its reports there are no longer
   lost. This affected `@typescript-eslint/no-useless-empty-export`,
   `@typescript-eslint/naming-convention` and the React Compiler rules (#98).
-- A parent type check at the start of a rule callback is no longer read from the
-  first file and applied to the callbacks of later files. Callbacks that check
-  for a parent ez did not expect, or that report before the check, now run
-  too (#100).
+- ez no longer reads a parent type check out of a rule callback and applies it
+  itself. It could drop reports on later files, and also in a single file when
+  the callback reported before the check or checked for a parent missing from
+  its list (#100).
+- Rules marked as shareable in a `.ez/rules` cache now call `create()` for every
+  file. Set `EZ_SHARE_RULE_HANDLERS=1` to share their handlers between files
+  again. A rule that the analyzer marks wrongly then reports with the first
+  file's values (#98).
+- `languageOptions` from one `runPlugins` call no longer stay set for the next.
+- A rule callback that throws is no longer called a second time for the same
+  node, and the reports it made before the throw are kept.
 - CommonJS files accept top-level `return` in the CLI and JavaScript API.
   The es-parser update also fixes false parse errors for function expressions
   named `get`, trailing hyphens after Unicode regex class escapes,

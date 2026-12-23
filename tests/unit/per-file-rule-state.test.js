@@ -72,6 +72,10 @@ const reportNames = context => ({
 
 const createCases = {
   "throws in create()": () => { throw new Error("create failed"); },
+  "calls context.on() and then throws in create()": context => {
+    context.on("Identifier", node => context.report({ node, message: `listener ${node.name}` }));
+    throw new Error("create failed");
+  },
   "returns {} from create()": () => ({}),
   "returns nothing from create()": () => undefined,
 };
@@ -82,7 +86,7 @@ for (const [title, createForSkipped] of Object.entries(createCases)) {
         Identifier(node) { context.report({ node, message: `other ${node.name}` }); },
       }),
       sometimes: context =>
-        context.filename.endsWith("skip.js") ? createForSkipped() : reportNames(context),
+        context.filename.endsWith("skip.js") ? createForSkipped(context) : reportNames(context),
     });
     await checkEveryOrder(plugin, ["other", "sometimes"], [
       ["a.js", "a();", ["other a", "a"]],
@@ -161,6 +165,28 @@ test("a rule that throws in a callback leaves later files unaffected", async () 
   ]);
 });
 
+test("a callback that throws only once is reported whether or not it shares a node type", async () => {
+  const plugin = customPlugin({
+    once: context => {
+      let thrown = false;
+      return {
+        Identifier(node) {
+          context.report({ node, message: `before ${node.name}` });
+          if (thrown) return;
+          thrown = true;
+          throw new Error("first call");
+        },
+      };
+    },
+    // Linted after b.js, a.js still has this rule's silenced handler next to the one above.
+    sometimes: context => context.filename.endsWith("b.js") ? reportNames(context) : {},
+  });
+  await checkEveryOrder(plugin, ["once", "sometimes"], [
+    ["a.js", "a;", ["Plugin error: first call", "before a"]],
+    ["b.js", "b;", ["Plugin error: first call", "before b", "b"]],
+  ]);
+});
+
 const typescriptPlugin = {
   prefix: "@typescript-eslint",
   plugin: requireFromJS("@typescript-eslint/eslint-plugin"),
@@ -182,6 +208,60 @@ test("naming-convention reports files linted after one it cannot handle", async 
     ["throws.ts", "for (const item of items) use(item);", []],
     ["a.ts", "const snake_a = 1;", [message("snake_a")]],
     ["b.ts", "const snake_b = 1;", [message("snake_b")]],
+  ]);
+});
+
+// ── Rebuilding part of the way through the rules ────────────────
+
+test("no-redeclare reports a .ts file linted after a .d.ts file", async () => {
+  // no-useless-empty-export has no visitors for a.d.ts, so b.ts needs new
+  // recipes after no-redeclare has already read its scopes.
+  const { builtinRules } = requireFromJS("eslint/use-at-your-own-risk");
+  const plugin = {
+    prefix: "mixed",
+    plugin: {
+      rules: {
+        "logical-assignment-operators": builtinRules.get("logical-assignment-operators"),
+        "no-redeclare": builtinRules.get("no-redeclare"),
+        "no-useless-empty-export": typescriptPlugin.plugin.rules["no-useless-empty-export"],
+      },
+    },
+  };
+  await checkEveryOrder(plugin, Object.keys(plugin.plugin.rules), [
+    ["a.d.ts", "export declare const q: number;", []],
+    ["b.ts", "var a = 1;\nvar a = 2;\nexport {};", ["'a' is already defined."]],
+  ]);
+});
+
+test("scopes and parents read in create() belong to the Program that is visited", async () => {
+  const plugin = customPlugin({
+    // Keeps what it read, and needs it to match what the callbacks see.
+    scopes: context => {
+      const { sourceCode } = context;
+      const [scope] = sourceCode.scopeManager.scopes;
+      const { parent } = sourceCode.ast.body[0];
+      sourceCode.getDeclaredVariables(sourceCode.ast.body[0]);
+      return {
+        Program(node) {
+          if (scope.block === node) context.report({ node, message: "scope" });
+          if (sourceCode.getScope(node).block === node) context.report({ node, message: "getScope" });
+          if (parent === node && node.body[0].parent === node) context.report({ node, message: "parent" });
+          const [variable] = sourceCode.getDeclaredVariables(node.body[0]);
+          if (variable.defs[0].node.parent === node.body[0]) context.report({ node, message: "definition" });
+          const chain = node.body[0].declarations[0].init;
+          if (chain.expression.parent.parent.parent === node.body[0]) context.report({ node, message: "chain" });
+        },
+      };
+    },
+    // Changes shape, so the runner starts over after the rule above.
+    shape: context => context.filename.endsWith("names.js")
+      ? { Identifier() {} } : { "Program:exit"() {}, Literal() {} },
+  });
+  const messages = ["scope", "getScope", "parent", "definition", "chain"];
+  await checkEveryOrder(plugin, ["scopes", "shape"], [
+    ["a.js", "let a = x?.y;", messages],
+    ["names.js", "let b = x?.y;", messages],
+    ["c.js", "let c = x?.y;", messages],
   ]);
 });
 
@@ -296,11 +376,13 @@ test("languageOptions from one file do not stay for the next", () => {
 // ── Handlers shared between files ───────────────────────────────
 
 // The runner reads .ez/rules from the working directory once per process.
-function runWithRuleCache(rules, script) {
+// `rules` are the cached records, or a function that writes the cache.
+function runWithRuleCache(rules, script, { share = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ez-rule-cache-"));
   try {
     fs.mkdirSync(path.join(dir, ".ez", "rules"), { recursive: true });
-    fs.writeFileSync(path.join(dir, ".ez", "rules", "test.json"), JSON.stringify({ plugin: "test", analyzerVersion: 1, rules }));
+    if (typeof rules === "function") rules(dir);
+    else fs.writeFileSync(path.join(dir, ".ez", "rules", "test.json"), JSON.stringify({ plugin: "test", analyzerVersion: 1, rules }));
     const file = path.join(dir, "run.cjs");
     fs.writeFileSync(file, `
       const { parseSource, getTagNames } = require(${JSON.stringify(require.resolve("../../js/index"))});
@@ -313,7 +395,7 @@ function runWithRuleCache(rules, script) {
         : items.flatMap((item, i) => orders(items.toSpliced(i, 1)).map(rest => [item, ...rest]));
       ${script}
     `);
-    const result = Bun.spawnSync([process.execPath, file], { cwd: dir, env: { ...process.env, EZ_DISABLE_TIER_A: "", EZ_DISABLE_RULE_METADATA: "" } });
+    const result = Bun.spawnSync([process.execPath, file], { cwd: dir, env: { ...process.env, EZ_DISABLE_TIER_A: "", EZ_DISABLE_RULE_METADATA: "", EZ_SHARE_RULE_HANDLERS: share ? "1" : "" } });
     expect(result.stderr.toString()).toBe("");
     return JSON.parse(result.stdout.toString());
   } finally {
@@ -321,9 +403,12 @@ function runWithRuleCache(rules, script) {
   }
 }
 
+// What tools/rule-analyzer.js records for a rule that reads nothing in create().
+const sharedRecord = { strategy: "shared-handlers", createReads: [], captures: [] };
+
 test("shared handlers are created once and report on every file", () => {
   for (const strategy of ["shared-handlers", "shared-handlers-via-rewrite"]) {
-    const { creates, runs } = runWithRuleCache({ shared: { strategy } }, `
+    const { creates, runs } = runWithRuleCache({ shared: { ...sharedRecord, strategy } }, `
       let creates = 0;
       const report = context => node => context.report({ node, message: context.filename + " " + node.name + " " + context.options[0] });
       const plugins = [
@@ -347,7 +432,7 @@ test("shared handlers are created once and report on every file", () => {
 });
 
 test("a rule marked as shared still runs after a file it throws or returns nothing on", () => {
-  const failures = runWithRuleCache({ shared: { strategy: "shared-handlers" } }, `
+  const failures = runWithRuleCache({ shared: sharedRecord }, `
     const failures = [];
     for (const skip of [() => { throw new Error("no"); }, () => ({})]) {
       for (const order of orders(["a.js", "skip.js", "b.js"])) {
@@ -370,7 +455,7 @@ test("a rule marked as shared still runs after a file it throws or returns nothi
 });
 
 test("handlers are not shared when create() reads a value that differs between files", () => {
-  const read = prop => ({ strategy: "shared-handlers", createReads: [{ prop, kind: "property-read", cls: "static" }] });
+  const read = prop => ({ ...sharedRecord, createReads: [{ prop, kind: "property-read", cls: "static" }] });
   const { filename, settings } = runWithRuleCache({
     filename: read("physicalFilename"), settings: read("settings"),
   }, `
@@ -387,4 +472,83 @@ test("handlers are not shared when create() reads a value that differs between f
   `);
   expect(filename).toEqual([['"a.js"'], ['"b.js"']]);
   expect(settings).toEqual([['{"x":1}'], ['{"x":2}']]);
+});
+
+// Rules the analyzer marks as safe to share although create() depends on the file.
+const misclassified = {
+  "derived": `create(context) {
+    const sourceCode = context.sourceCode;
+    const text = sourceCode.text;
+    return { Identifier(node) { context.report({ node, message: text + sourceCode.getText(node) }); } };
+  }`,
+  "early": `create(context) {
+    const sourceCode = context.sourceCode;
+    if (sourceCode.text.startsWith("skip")) return {};
+    return { Identifier(node) { context.report({ node, message: sourceCode.getText(node) }); } };
+  }`,
+  "helper": `create(context) {
+    const name = nameOf(context);
+    return { Identifier(node) { context.report({ node, message: name }); } };
+  }`,
+  "alias": `create(context) {
+    const ctx = context;
+    const name = ctx.filename;
+    return { Identifier(node) { context.report({ node, message: name }); } };
+  }`,
+};
+
+test("a rule cache alone does not make rules share handlers", () => {
+  const analyze = dir => {
+    const ruleDir = path.join(dir, "rules");
+    fs.mkdirSync(ruleDir);
+    for (const [name, source] of Object.entries(misclassified)) {
+      fs.writeFileSync(path.join(ruleDir, `${name}.js`), `function nameOf(ctx) { return ctx.filename; }\nmodule.exports = { ${source} };`);
+    }
+    const analyzer = path.join(__dirname, "../../tools/rule-analyzer.js");
+    const { exitCode } = Bun.spawnSync([process.execPath, analyzer, "--out", path.join(dir, ".ez/rules"), "--plugin", "test", ruleDir]);
+    expect(exitCode).toBe(0);
+  };
+  const { strategies, differences } = runWithRuleCache(analyze, `
+    const rules = ${JSON.stringify(Object.keys(misclassified))};
+    const records = require("./.ez/rules/test.json").rules;
+    const load = name => [{ meta: { name: "test/" + name }, create: require("./rules/" + name + ".js").create }];
+    const differences = [];
+    for (const name of rules) {
+      const files = ["a.js", "skip.js", "b.js"];
+      const alone = Object.fromEntries(files.map(file => [file, run(load(name), file, {})]));
+      for (const order of orders(files)) {
+        const plugins = load(name), config = {};
+        for (const file of order) {
+          const got = run(plugins, file, config);
+          if (got.join() !== alone[file].join()) differences.push([name, order, file, got, alone[file]]);
+        }
+      }
+    }
+    console.log(JSON.stringify({ strategies: rules.map(name => records[name].strategy), differences }));
+  `, { share: false });
+  // If this changes, the analyzer has learned about these rules (#105).
+  expect(strategies).not.toContain("fresh-per-file");
+  expect(differences).toEqual([]);
+});
+
+test("a cache record with missing or malformed fields does not share handlers", () => {
+  const { strategy, createReads, captures } = sharedRecord;
+  const records = {
+    none: { strategy }, reads: { strategy, captures }, captures: { strategy, createReads },
+    nulls: { strategy, createReads: null, captures: null },
+    text: { strategy, createReads: "", captures: {} },
+    entries: { strategy, createReads: [null], captures },
+    chain: { strategy, createReads, captures: [{ varName: "x" }] },
+  };
+  const creates = runWithRuleCache({ ...records, complete: sharedRecord }, `
+    const creates = {};
+    for (const name of ${JSON.stringify([...Object.keys(records), "complete"])}) {
+      creates[name] = 0;
+      const plugins = [{ meta: { name: "test/" + name }, create() { creates[name]++; return { Identifier() {} }; } }];
+      const config = {};
+      for (const file of ["a.js", "b.js"]) run(plugins, file, config);
+    }
+    console.log(JSON.stringify(creates));
+  `);
+  expect(creates).toEqual({ ...Object.fromEntries(Object.keys(records).map(name => [name, 2])), complete: 1 });
 });

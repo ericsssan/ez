@@ -1726,6 +1726,23 @@ class SourceCode {
   }
 
   /**
+   * Forget every object built for the current file, so that create() can run
+   * again for all rules and see a new Program. Nodes keep their parent, and
+   * scopes, variables and type services keep nodes, so all of them must go.
+   */
+  dropBuiltObjects() {
+    const ast = this._ast;
+    const globalReturn = this._globalReturn;
+    _closeTypeFacade(this);
+    ast._nodeCache.fill(undefined, 0, ast.nodeCount);
+    ast._chainCache = undefined;
+    _sharedCaches.delete(ast);
+    this._tsEnumScopeCache = null;
+    this.reset(ast, this.text, this._sourceType, this._ecmaVersion);
+    this._globalReturn = globalReturn;
+  }
+
+  /**
    * Token skip-list: build a sparse index over token start positions.
    * Enables O(log n) binary search for getTokenBefore/After by position
    * instead of linear scanning from the anchor token.
@@ -6059,15 +6076,20 @@ const _FILE_INDEPENDENT_READS = new Set(["options", "settings", "id", "parserPat
 const _REUSED_OBJECT_READS = new Set(["sourceCode", "getSourceCode"]);
 
 /**
- * Whether the rule metadata allows keeping one file's handlers for the next.
- * The analyzer's strategy also covers rules whose create() reads the filename
- * or languageOptions, or a value inside sourceCode, so check what it recorded.
+ * Whether one file's handlers may be kept for the next, given a rule's record
+ * in the `.ez/rules` cache. Only used with EZ_SHARE_RULE_HANDLERS=1.
+ *
+ * This rejects the records known to be unsafe. It does not prove the others
+ * safe: the analyzer misses values derived from sourceCode, early returns on
+ * them, a context passed to a helper and an alias of context (#105).
  */
-function _canShareHandlers({ strategy, bSubclass, createReads = [], captures = [] }) {
+function _canShareHandlers({ strategy, bSubclass, createReads, captures }) {
   if (strategy !== "shared-handlers" && strategy !== "shared-handlers-via-rewrite") return false;
+  if (!Array.isArray(createReads) || !Array.isArray(captures)) return false;
   return bSubclass !== "none"
-    && createReads.every(({ prop }) => _FILE_INDEPENDENT_READS.has(prop) || _REUSED_OBJECT_READS.has(prop))
-    && captures.every(({ chain }) => !_REUSED_OBJECT_READS.has(chain[0]) || chain.length === 1);
+    && createReads.every(read => _FILE_INDEPENDENT_READS.has(read?.prop) || _REUSED_OBJECT_READS.has(read?.prop))
+    && captures.every(capture => Array.isArray(capture?.chain)
+      && (!_REUSED_OBJECT_READS.has(capture.chain[0]) || capture.chain.length === 1));
 }
 
 function buildVisitorMap(plugins, context, ruleConfig = {}) {
@@ -6097,14 +6119,13 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     for (let pi = 0; pi < plugins.length && !mismatch; pi++) {
       const recipe = perPluginRecipe[pi];
 
-      // Tier A short-circuit: skip create() + slot rewire for shared-handlers rules
-      // when options haven't changed. Rule's cold-path visitors stay valid because
-      // the rule's create() only reads options/settings (classified by tools/rule-analyzer.js).
-      // Rewritten rules (`shared-handlers-via-rewrite`) get the same treatment — the
-      // rewriter has mechanically transformed their create() into Tier A shape (deleted
-      // file-state captures, inlined `context.X` reads at every reference site), so
-      // skipping create() is now safe. Tier B Proxy was tried (see git history) —
-      // overhead exceeded savings at realistic scale. Removed in favor of rewrite path.
+      // Tier A short-circuit (off unless EZ_SHARE_RULE_HANDLERS=1): skip create() +
+      // slot rewire for rules that tools/rule-analyzer.js marked as shared-handlers,
+      // when options and settings haven't changed. The analyzer can mark a rule whose
+      // create() does depend on the file (#105), and such a rule then reports with
+      // the first file's values. `shared-handlers-via-rewrite` rules are treated the
+      // same. Tier B Proxy was tried (see git history) — overhead exceeded savings
+      // at realistic scale. Removed in favor of rewrite path.
       // A rule that threw or returned no visitors last time has no handlers to share.
       if (!tierADisabled && sameConfig && sameSettings
           && perRuleCtxs[pi]._sharesHandlers && !pluginIdle[pi]) {
@@ -6136,7 +6157,10 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       try {
         if (globalThis.__EZ_BENCH_CREATE_COUNTER__) globalThis.__EZ_BENCH_CREATE_COUNTER__(pluginRuleIds[pi]);
         visitors = plugins[pi].create(fileCtx);
-      } catch { /* no visitors for this file */ }
+      } catch {
+        // No visitors for this file, not even those added with context.on().
+        fileCtx._onListeners = null;
+      }
       _activeRuleId = null;
       if (!visitors || typeof visitors !== 'object') visitors = {};
       // Merge context.on() listeners into visitors (used by unicorn / ESLint 9 rules).
@@ -6176,16 +6200,10 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       context._ruleErrors = Object.create(null);
       // The fast path's create() may have accessed sourceCode.ast, populating per-program
       // WeakMaps in third-party plugins (e.g. allVisitorBuilder in eslint-plugin-es-x's
-      // define-regexp-handler.js). Clearing _astObj alone is not enough: nodeView(ast, 0)
-      // caches the root node object in ast._nodeCache[0], so the cold rebuild's
-      // sourceCode.ast getter would return the SAME programNode identity — causing DRH
-      // lookups to hit the stale fast-path entry and return {} for all DRH rules.
-      // Clear the root cache entry to force a fresh programNode object in the cold rebuild.
-      if (context.sourceCode) {
-        const nc = context.sourceCode._ast?._nodeCache;
-        if (nc) nc[0] = undefined;
-        context.sourceCode._astObj = null;
-      }
+      // define-regexp-handler.js). With the same Program object, the cold rebuild's
+      // DRH lookups would hit the stale fast-path entry and return {} for all DRH rules.
+      // The other nodes, scopes and variables point at the old Program, so drop them too.
+      context.sourceCode?.dropBuiltObjects();
       return buildVisitorMap(plugins, context, ruleConfig);
     }
     _cachedVM.lastRuleConfig = ruleConfig;
@@ -6248,6 +6266,9 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     // EZ_DISABLE_RULE_METADATA=1 forces fresh-per-file for every rule (Tier
     // A/B short-circuits off) — diagnostic mode for tracing whether the
     // metadata-driven skip interacts with other rewrites.
+    // EZ_SHARE_RULE_HANDLERS=1 turns the Tier A short-circuit on. It is off by
+    // default, because a `.ez/rules` record can call a rule shareable when its
+    // create() depends on the file, and the rule then misreports (#105).
     const pluginKey = pluginKeyFromRuleId(ruleId);
     const ruleName = ruleNameFromRuleId(ruleId);
     const instantiationRecord = process.env.EZ_DISABLE_RULE_METADATA === "1"
@@ -6255,7 +6276,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       : metaIndex.describeRule(pluginKey, ruleName);
     perRuleCtx._instantiationStrategy = instantiationRecord.strategy || DEFAULT_STRATEGY;
     perRuleCtx._instantiationRecord = instantiationRecord;
-    perRuleCtx._sharesHandlers = _canShareHandlers(instantiationRecord);
+    perRuleCtx._sharesHandlers = process.env.EZ_SHARE_RULE_HANDLERS === "1" && _canShareHandlers(instantiationRecord);
     strategyHistogram[perRuleCtx._instantiationStrategy] =
       (strategyHistogram[perRuleCtx._instantiationStrategy] || 0) + 1;
 
@@ -6578,15 +6599,6 @@ function _fuseHandlers(handlers) {
  * Predicate hoisting: context._skipSet null check done ONCE outside the loop,
  * not N times inside.
  */
-// Hot inner loop, intentionally free of try/catch. V8/JSC don't inline rule
-// bodies through a `try` boundary; pulling the loop into a dedicated function
-// lets each engine pick the best optimisation tier for the inner calls. The
-// CALLER wraps `_runItemsBare(...)` in try/catch, but the inner function's
-// own optimisation is independent of whatever the caller does with its result.
-function _runItemsBare(inners, n, node) {
-  for (let h = 0; h < n; h++) inners[h](node);
-}
-
 // The plan and slots survive between walks, but buildVisitorMap replaces the
 // visitor closures. Refresh each handler array on its first use in a walk.
 let _walkGeneration = 0;
@@ -6606,38 +6618,9 @@ function _invokeFused(desc, node, nodeIdx, context) {
   // null._set is never reached because skip===null short-circuits first.
   const anySkipped = skip !== null && skip._count > 0;
 
-  if (!desc._fused) {
-    // Non-fused array of slots — all slots have _state set; call _state.inner directly.
-    const arr = desc;
-    const n = arr.length;
-    const inners = _currentInners(arr);
-    if (!anySkipped) {
-      // Hot loop is extracted into _runItemsBare (no per-iteration
-      // try/catch). The outer try wraps the function call. On a rule
-      // throw, snapshot+rollback keeps diagnostic correctness without
-      // duplicating reports.
-      const reportsBefore = context._reports.length;
-      try {
-        _runItemsBare(inners, n, node);
-      } catch (err) {
-        context._reports.length = reportsBefore;
-        for (let h = 0; h < n; h++) {
-          try { inners[h](node); }
-          catch (e) { context._reports.push({ ruleId: arr[h].ruleId, message: `Plugin error: ${e.message}` }); }
-        }
-      }
-    } else if (!skip._allSkipped) {
-      const skipArr = skip._arr;
-      for (let h = 0; h < n; h++) {
-        if (skipArr[arr[h]._ruleIdx]) continue;
-        try { inners[h](node); }
-        catch (err) { context._reports.push({ ruleId: arr[h].ruleId, message: `Plugin error: ${err.message}` }); }
-      }
-    }
-    return;
-  }
-
-  const items = desc.items;
+  // Either a fused descriptor or a plain array of slots. A callback that throws
+  // is not called again, and keeps the reports it made before, in both.
+  const items = desc._fused ? desc.items : desc;
   const itemsLen = items.length;
   const itemInners = _currentInners(items);
 
@@ -8086,9 +8069,8 @@ function _buildPlan(visitorMap, tagNames, tagCount, hasCodePath, hasMethodFn, ca
     }
   }
 
-  // Rule fusion + compiled dispatch
+  // Rule fusion: order the handlers that share a tag
   for (let t = 0; t < tagCount; t++) {
-    const tn = tagNames[t] || '';
     const enter = tagEnterHandlers[t];
     if (enter && enter.length > 1) {
       const fused = _fuseHandlers(enter);
