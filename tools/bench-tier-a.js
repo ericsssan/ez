@@ -11,6 +11,9 @@
 
 "use strict";
 
+// Sharing handlers is opt-in, and this tool measures it.
+process.env.EZ_SHARE_RULE_HANDLERS ??= "1";
+
 const path = require("node:path");
 const fs = require("node:fs");
 

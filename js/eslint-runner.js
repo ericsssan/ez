@@ -1726,6 +1726,23 @@ class SourceCode {
   }
 
   /**
+   * Forget every object built for the current file, so that create() can run
+   * again for all rules and see a new Program. Nodes keep their parent, and
+   * scopes, variables and type services keep nodes, so all of them must go.
+   */
+  dropBuiltObjects() {
+    const ast = this._ast;
+    const globalReturn = this._globalReturn;
+    _closeTypeFacade(this);
+    ast._nodeCache.fill(undefined, 0, ast.nodeCount);
+    ast._chainCache = undefined;
+    _sharedCaches.delete(ast);
+    this._tsEnumScopeCache = null;
+    this.reset(ast, this.text, this._sourceType, this._ecmaVersion);
+    this._globalReturn = globalReturn;
+  }
+
+  /**
    * Token skip-list: build a sparse index over token start positions.
    * Enables O(log n) binary search for getTokenBefore/After by position
    * instead of linear scanning from the anchor token.
@@ -5773,7 +5790,6 @@ class RuleContext {
     sc._typeInfoRequested = options.typeInfoRequested;
     this.sourceCode = sc;
     if (options.parserServices) sc.parserServices = options.parserServices;
-    sc._hasLiveParserServices = !!options.parserServices;
     this._ruleErrors = Object.create(null);
     this._errorBudget = options.errorBudget || DEFAULT_ERROR_BUDGET;
   }
@@ -5835,13 +5851,11 @@ class RuleContext {
     // case's parserOptions (the differential harness).
     this.sourceCode._typeInfoRequested = options.typeInfoRequested;
     if (options.parserServices) this.sourceCode.parserServices = options.parserServices;
-    // Mirror of `parserServices != null` that the Proxy-wrapped value trips when
-    // read via prop access. Lets buildVisitorMap skip empty-recipe rules on JS
-    // files without eagerly booting ts-services for every TS file.
-    this.sourceCode._hasLiveParserServices = !!options.parserServices;
     // Reset parserOptions to baseline before applying case-specific options to prevent
     // leakage (e.g. ecmaFeatures.impliedStrict from one case bleeding into the next).
     this.languageOptions.parserOptions = { ecmaFeatures: { jsx: true } };
+    this.languageOptions.sourceType = 'module';
+    this.languageOptions.ecmaVersion = 2022;
     this._applyLanguageOptions(lo, options.globalReturn);
     if (options.sourceType) this.languageOptions.sourceType = options.sourceType;
     if (options.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(options.ecmaVersion);
@@ -6047,22 +6061,46 @@ function _samePluginSet(a, b) {
   return true;
 }
 
+// Stands in for the handlers of a rule that has no visitors for the current file.
+function _idleHandler() {}
+
+// runPlugins defaults `settings` to a new {} per call.
+function _sameSettings(a, b) {
+  return a === b || (Object.keys(a).length === 0 && Object.keys(b).length === 0);
+}
+
+// Context properties whose value in create() cannot differ between two files
+// with the same rule options and settings.
+const _FILE_INDEPENDENT_READS = new Set(["options", "settings", "id", "parserPath", "cwd", "getCwd"]);
+// These return the same objects for every file, so a captured reference stays valid.
+const _REUSED_OBJECT_READS = new Set(["sourceCode", "getSourceCode"]);
+
+/**
+ * Whether one file's handlers may be kept for the next, given a rule's record
+ * in the `.ez/rules` cache. Only used with EZ_SHARE_RULE_HANDLERS=1.
+ *
+ * This rejects the records known to be unsafe. It does not prove the others
+ * safe: the analyzer misses values derived from sourceCode, early returns on
+ * them, a context passed to a helper and an alias of context (#105).
+ */
+function _canShareHandlers({ strategy, bSubclass, createReads, captures }) {
+  if (strategy !== "shared-handlers" && strategy !== "shared-handlers-via-rewrite") return false;
+  if (!Array.isArray(createReads) || !Array.isArray(captures)) return false;
+  return bSubclass !== "none"
+    && createReads.every(read => _FILE_INDEPENDENT_READS.has(read?.prop) || _REUSED_OBJECT_READS.has(read?.prop))
+    && captures.every(capture => Array.isArray(capture?.chain)
+      && (!_REUSED_OBJECT_READS.has(capture.chain[0]) || capture.chain.length === 1));
+}
+
 function buildVisitorMap(plugins, context, ruleConfig = {}) {
   if (_cachedVMPlugins === plugins && _cachedVM) {
-    const { map, selectorHandlers, handlerSlots, selectorSlots, perRuleCtxs, perPluginRecipe, pluginRuleIds, pluginShortNames } = _cachedVM;
+    const { map, selectorHandlers, handlerSlots, selectorSlots, perRuleCtxs, perPluginRecipe, pluginIdle, pluginRuleIds, pluginShortNames } = _cachedVM;
     // Skip all option-recompute work when ruleConfig reference is stable.
     // WeakMap cache in api.js makes _resolvedConfig stable across lint() calls
     // with the same config literal, so this skips 1240+ split/lookup/merge
     // calls per file — ~200ms/1000 files on core+plugins.
     const sameConfig = _cachedVM.lastRuleConfig === ruleConfig;
-    // Rules with empty recipes (create() threw or returned nothing previously) are
-    // typically type-aware @typescript-eslint rules needing parserServices.program.
-    // Skip empty-recipe rules only when parserServices is absent (JS files, no TS
-    // support). Never read `.program` — that trips the lazy Proxy's get trap and
-    // eagerly boots the full TypeScript LanguageService per file, which turned a
-    // 100ms JS-scope workload into 10s+ on .ts corpus files.
-    const hasParserServices = context.sourceCode.parserServices && context.sourceCode._hasLiveParserServices;
-    const canSkipEmptyRecipes = sameConfig && !hasParserServices;
+    const sameSettings = _sameSettings(_cachedVM.lastSettings, context.settings);
 
     // No short-circuit on stable ruleConfig: rule.create() captures
     // context.sourceCode (and sometimes sourceCode.ast directly) in
@@ -6080,20 +6118,17 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     const tierADisabled = process.env.EZ_DISABLE_TIER_A === "1";
     for (let pi = 0; pi < plugins.length && !mismatch; pi++) {
       const recipe = perPluginRecipe[pi];
-      if (!recipe) continue;
-      if (recipe.length === 0 && canSkipEmptyRecipes) continue;
 
-      // Tier A short-circuit: skip create() + slot rewire for shared-handlers rules
-      // when options haven't changed. Rule's cold-path visitors stay valid because
-      // the rule's create() only reads options/settings (classified by tools/rule-analyzer.js).
-      // Rewritten rules (`shared-handlers-via-rewrite`) get the same treatment — the
-      // rewriter has mechanically transformed their create() into Tier A shape (deleted
-      // file-state captures, inlined `context.X` reads at every reference site), so
-      // skipping create() is now safe. Tier B Proxy was tried (see git history) —
-      // overhead exceeded savings at realistic scale. Removed in favor of rewrite path.
-      const strategy = perRuleCtxs[pi]._instantiationStrategy;
-      if (!tierADisabled && sameConfig
-          && (strategy === "shared-handlers" || strategy === "shared-handlers-via-rewrite")) {
+      // Tier A short-circuit (off unless EZ_SHARE_RULE_HANDLERS=1): skip create() +
+      // slot rewire for rules that tools/rule-analyzer.js marked as shared-handlers,
+      // when options and settings haven't changed. The analyzer can mark a rule whose
+      // create() does depend on the file (#105), and such a rule then reports with
+      // the first file's values. `shared-handlers-via-rewrite` rules are treated the
+      // same. Tier B Proxy was tried (see git history) — overhead exceeded savings
+      // at realistic scale. Removed in favor of rewrite path.
+      // A rule that threw or returned no visitors last time has no handlers to share.
+      if (!tierADisabled && sameConfig && sameSettings
+          && perRuleCtxs[pi]._sharesHandlers && !pluginIdle[pi]) {
         for (let r = 0; r < recipe.length; r++) {
           const step = recipe[r];
           if (step.sel) selIdx++;
@@ -6122,28 +6157,30 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       try {
         if (globalThis.__EZ_BENCH_CREATE_COUNTER__) globalThis.__EZ_BENCH_CREATE_COUNTER__(pluginRuleIds[pi]);
         visitors = plugins[pi].create(fileCtx);
-      } catch { /* empty-recipe match */ }
+      } catch {
+        // No visitors for this file, not even those added with context.on().
+        fileCtx._onListeners = null;
+      }
       _activeRuleId = null;
       if (!visitors || typeof visitors !== 'object') visitors = {};
       // Merge context.on() listeners into visitors (used by unicorn / ESLint 9 rules).
       if (fileCtx._onListeners) Object.assign(visitors, fileCtx._onListeners);
       _wrapVisitorsForFacade(visitors, pluginRuleIds[pi]);
-      if (Object.keys(visitors).length === 0) {
-        if (recipe.length !== 0) { mismatch = true; break; }
-        continue;
-      }
+      let vkCount = 0;
+      for (const k in visitors) if (typeof visitors[k] === 'function') vkCount++;
+      // No visitors for this file, because create() threw or because of the
+      // filename, settings or source. That says nothing about the next file, so
+      // keep the recipe and only silence its handlers. create() runs again next time.
+      const idle = pluginIdle[pi] = vkCount === 0;
       // Enforce cached visitor shape. If current create() returns a different number of
       // function-valued keys than the cached recipe wires up, extras/missing keys would
       // silently drop — force a cold rebuild. Fires when rule configs change visitor shape
       // per case (e.g. jsdoc rules with `contexts`, comma-style with `exceptions`) or
       // when rules gate visitors on filename (.ts vs .js) rather than options.
-      let vkCount = 0;
-      for (const k in visitors) if (typeof visitors[k] === 'function') vkCount++;
-      if (vkCount !== recipe.length) { mismatch = true; break; }
-      if (recipe.length === 0) continue; // empty recipe, empty visitors — nothing to wire
+      if (!idle && vkCount !== recipe.length) { mismatch = true; break; }
       for (let r = 0; r < recipe.length && !mismatch; r++) {
         const step = recipe[r];
-        const handler = visitors[step.visitorKey];
+        const handler = idle ? _idleHandler : visitors[step.visitorKey];
         if (typeof handler !== 'function') { mismatch = true; break; }
         if (step.sel) {
           selectorSlots[selIdx++].handler = handler;
@@ -6157,21 +6194,20 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     if (mismatch) {
       _cachedVMPlugins = null;
       _cachedVM = null;
+      // create() runs again for every rule below, and may report by itself (the
+      // React Compiler rules do), so drop what it has reported so far.
+      context._reports.length = 0;
+      context._ruleErrors = Object.create(null);
       // The fast path's create() may have accessed sourceCode.ast, populating per-program
       // WeakMaps in third-party plugins (e.g. allVisitorBuilder in eslint-plugin-es-x's
-      // define-regexp-handler.js). Clearing _astObj alone is not enough: nodeView(ast, 0)
-      // caches the root node object in ast._nodeCache[0], so the cold rebuild's
-      // sourceCode.ast getter would return the SAME programNode identity — causing DRH
-      // lookups to hit the stale fast-path entry and return {} for all DRH rules.
-      // Clear the root cache entry to force a fresh programNode object in the cold rebuild.
-      if (context.sourceCode) {
-        const nc = context.sourceCode._ast?._nodeCache;
-        if (nc) nc[0] = undefined;
-        context.sourceCode._astObj = null;
-      }
+      // define-regexp-handler.js). With the same Program object, the cold rebuild's
+      // DRH lookups would hit the stale fast-path entry and return {} for all DRH rules.
+      // The other nodes, scopes and variables point at the old Program, so drop them too.
+      context.sourceCode?.dropBuiltObjects();
       return buildVisitorMap(plugins, context, ruleConfig);
     }
     _cachedVM.lastRuleConfig = ruleConfig;
+    _cachedVM.lastSettings = context.settings;
     return { map, selectorHandlers };
   }
 
@@ -6183,6 +6219,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
   const pluginOptions = [];
   const perRuleCtxs = []; // cached per-rule contexts (item 4)
   const perPluginRecipe = []; // fast-path recipe: per-plugin ordered list of {visitorKey, sel, numSlots}
+  const pluginIdle = []; // true when create() gave no visitors for the last file it ran on
   const pluginRuleIds = []; // cached rule ids (avoids meta?.name? lookup in hot path)
   const pluginShortNames = []; // cached short names (avoids split('/') in hot path)
   // Per-plugin AST-tag bitset extracted from visitor keys (oxlint-style
@@ -6229,6 +6266,9 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     // EZ_DISABLE_RULE_METADATA=1 forces fresh-per-file for every rule (Tier
     // A/B short-circuits off) — diagnostic mode for tracing whether the
     // metadata-driven skip interacts with other rewrites.
+    // EZ_SHARE_RULE_HANDLERS=1 turns the Tier A short-circuit on. It is off by
+    // default, because a `.ez/rules` record can call a rule shareable when its
+    // create() depends on the file, and the rule then misreports (#105).
     const pluginKey = pluginKeyFromRuleId(ruleId);
     const ruleName = ruleNameFromRuleId(ruleId);
     const instantiationRecord = process.env.EZ_DISABLE_RULE_METADATA === "1"
@@ -6236,6 +6276,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       : metaIndex.describeRule(pluginKey, ruleName);
     perRuleCtx._instantiationStrategy = instantiationRecord.strategy || DEFAULT_STRATEGY;
     perRuleCtx._instantiationRecord = instantiationRecord;
+    perRuleCtx._sharesHandlers = process.env.EZ_SHARE_RULE_HANDLERS === "1" && _canShareHandlers(instantiationRecord);
     strategyHistogram[perRuleCtx._instantiationStrategy] =
       (strategyHistogram[perRuleCtx._instantiationStrategy] || 0) + 1;
 
@@ -6247,7 +6288,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     try {
       if (globalThis.__EZ_BENCH_CREATE_COUNTER__) globalThis.__EZ_BENCH_CREATE_COUNTER__(ruleId);
       visitors = plugin.create(perRuleCtx);
-    } catch { _activeRuleId = null; perPluginRecipe.push(recipe); pluginTagBitsets.push(null); continue; }
+    } catch { _activeRuleId = null; perPluginRecipe.push(recipe); pluginIdle.push(true); pluginTagBitsets.push(null); continue; }
     _activeRuleId = null;
     if (!visitors || typeof visitors !== 'object') visitors = {};
     // Merge context.on() listeners (used by unicorn and ESLint 9 rules) into visitors.
@@ -6255,6 +6296,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     _wrapVisitorsForFacade(visitors, ruleId);
     if (Object.keys(visitors).length === 0) {
       perPluginRecipe.push(recipe);
+      pluginIdle.push(true);
       pluginTagBitsets.push(null); // empty visitors — no tags, but we don't skip empty rules
       continue;
     }
@@ -6322,10 +6364,11 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       }
     }
     perPluginRecipe.push(recipe);
+    pluginIdle.push(recipe.length === 0);
   }
 
   _cachedVMPlugins = plugins;
-  _cachedVM = { map, selectorHandlers, handlerSlots, selectorSlots, pluginOptions, perRuleCtxs, perPluginRecipe, pluginRuleIds, pluginShortNames, pluginTagBitsets, lastRuleConfig: ruleConfig };
+  _cachedVM = { map, selectorHandlers, handlerSlots, selectorSlots, pluginOptions, perRuleCtxs, perPluginRecipe, pluginIdle, pluginRuleIds, pluginShortNames, pluginTagBitsets, lastRuleConfig: ruleConfig, lastSettings: context.settings };
   // Cold-path rebuild creates fresh safeHandlers with new `_state` objects AND fresh selector
   // slot objects. All downstream plan caches reference the OLD handler/slot identities —
   // invalidate them so plans reconstruct against the fresh objects.
@@ -6447,7 +6490,7 @@ const _handlerAnalysisCache = new Map();
 function _analyzeHandler(handler) {
   let src;
   try { src = handler.toString(); } catch {
-    return { cost: 2, parentGuard: null, isTrivial: false, ruleAccess: 'independent' };
+    return { cost: 2, isTrivial: false, ruleAccess: 'independent' };
   }
   let cached = _handlerAnalysisCache.get(src);
   if (cached) return cached;
@@ -6459,12 +6502,6 @@ function _analyzeHandler(handler) {
   else if (src.includes('getToken') || src.includes('.parent.') ||
       src.includes('getText') || src.includes('sourceCode')) cost = 2;
   else cost = 1;
-
-  // Parent guard extraction
-  const m = src.match(
-    /if\s*\(\s*node\.parent\??\.type\s*!==?\s*["']([A-Z][A-Za-z]+)["']\s*\)\s*return\b/
-  );
-  const parentGuard = m ? { parentType: m[1] } : null;
 
   // Trivial handler detection
   let isTrivial = false;
@@ -6482,67 +6519,35 @@ function _analyzeHandler(handler) {
       src.includes('.references') || src.includes('.variables')) ruleAccess = 'reader';
   else ruleAccess = 'independent';
 
-  cached = { cost, parentGuard, isTrivial, ruleAccess };
+  cached = { cost, isTrivial, ruleAccess };
   _handlerAnalysisCache.set(src, cached);
   return cached;
 }
 
 // Thin wrappers for backward compatibility / tests
 function _estimateHandlerCost(handler) { return _analyzeHandler(handler).cost; }
-function _extractParentGuard(handler) { return _analyzeHandler(handler).parentGuard; }
 function _isTrivialHandler(handler) { return _analyzeHandler(handler).isTrivial; }
 
 /**
- * Dead handler elimination: check if a handler's visitor type can actually
- * appear as a child of certain parent types based on JS/TS grammar constraints.
- * Returns false if the handler's parent guard specifies an impossible combination.
- *
- * Grammar constraints (subset — covers most common cases):
- */
-const _VALID_PARENTS = {
-  // BreakStatement can only appear inside loops or switch
-  BreakStatement: new Set(['ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement',
-    'DoWhileStatement', 'SwitchCase', 'BlockStatement', 'LabeledStatement']),
-  // ContinueStatement can only appear inside loops
-  ContinueStatement: new Set(['ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement',
-    'DoWhileStatement', 'BlockStatement', 'LabeledStatement']),
-  // CatchClause can only be child of TryStatement
-  CatchClause: new Set(['TryStatement']),
-  // SwitchCase can only be child of SwitchStatement
-  SwitchCase: new Set(['SwitchStatement']),
-  // ClassBody can only be child of ClassDeclaration/ClassExpression
-  ClassBody: new Set(['ClassDeclaration', 'ClassExpression']),
-  // MethodDefinition/PropertyDefinition are direct children of ClassBody
-  MethodDefinition: new Set(['ClassBody']),
-  // PropertyDefinition same as MethodDefinition
-  PropertyDefinition: new Set(['ClassBody']),
-};
-
-function _isDeadHandler(typeName, parentGuard) {
-  if (!parentGuard) return false;
-  const validParents = _VALID_PARENTS[typeName];
-  if (!validParents) return false; // no constraint known — keep handler
-  return !validParents.has(parentGuard.parentType);
-}
-
-/**
  * Fuse multiple handlers for the same tag into an optimized execution plan.
- * Applies cost-based ordering, predicate pushdown, handler inlining,
- * and dead handler elimination.
+ * Applies cost-based ordering.
+ *
+ * Checks inside a handler, such as `if (node.parent.type !== 'X') return`, are
+ * left to the handler. The plan outlives the file it was built from, and a
+ * rule may return a callback with a different check for the next file.
  *
  * Returns a "fused handler descriptor" object with:
- *   .items: sorted array of { handler, ruleId, ruleMeta, ruleOptions, cost, parentGuard }
+ *   .items: sorted array of { handler, ruleId, ruleMeta, ruleOptions, cost }
  *   .length: number of items (for compatibility check in hot loop)
  *   ._fused: true (marker so _invokeFused knows this is fused)
  */
-function _fuseHandlers(handlers, typeName) {
+function _fuseHandlers(handlers) {
   const items = [];
   for (let i = 0; i < handlers.length; i++) {
     const h = handlers[i];
     // Analyze the actual visitor function (inner), not the safeHandler wrapper
     const inner = h._state ? h._state.inner : h.handler;
     const analysis = _analyzeHandler(inner);
-    if (_isDeadHandler(typeName, analysis.parentGuard)) continue;
     items.push({
       _state: h._state || null, // direct mutable state ref; inner called via _state.inner
       handler: h.handler,       // kept for compatibility (selectors, remapPlan fallback)
@@ -6551,13 +6556,10 @@ function _fuseHandlers(handlers, typeName) {
       ruleMeta: h.ruleMeta,
       ruleOptions: h.ruleOptions,
       cost: analysis.isTrivial ? 0 : analysis.cost,
-      parentGuard: analysis.parentGuard,
     });
   }
   items.sort((a, b) => a.cost - b.cost);
-  const desc = { items, length: items.length, _fused: true };
-  // Compiled dispatch is attached lazily after coalescing (see _buildPlan)
-  return desc;
+  return { items, length: items.length, _fused: true };
 }
 
 /**
@@ -6575,17 +6577,14 @@ function _fuseHandlers(handlers, typeName) {
  * The generated function captures `stateRefs` (the array of _state objects).
  * `stateRefs[i].inner` is read at call time, so per-file visitor updates propagate.
  *
- * Only compiled for descriptors with no parent guards and no coalesced guards
- * (i.e., the simple majority-case dispatch).
- *
  * Max 512 handlers to keep generated code size reasonable.
  */
 // _handleError removed — unused dead code (error handling is inlined in _invokeFused)
 
 /**
  * Invoke a fused handler descriptor against a node.
- * Applies predicate pushdown only — skipSet check and try/catch are baked
- * into each safeHandler wrapper, keeping this loop free of both (items 1+2).
+ * The skipSet check and try/catch are baked into each safeHandler wrapper,
+ * keeping this loop free of both (items 1+2).
  */
 /**
  * Invoke a fused handler descriptor against a node.
@@ -6600,15 +6599,6 @@ function _fuseHandlers(handlers, typeName) {
  * Predicate hoisting: context._skipSet null check done ONCE outside the loop,
  * not N times inside.
  */
-// Hot inner loop, intentionally free of try/catch. V8/JSC don't inline rule
-// bodies through a `try` boundary; pulling the loop into a dedicated function
-// lets each engine pick the best optimisation tier for the inner calls. The
-// CALLER wraps `_runItemsBare(...)` in try/catch, but the inner function's
-// own optimisation is independent of whatever the caller does with its result.
-function _runItemsBare(inners, n, node) {
-  for (let h = 0; h < n; h++) inners[h](node);
-}
-
 // The plan and slots survive between walks, but buildVisitorMap replaces the
 // visitor closures. Refresh each handler array on its first use in a walk.
 let _walkGeneration = 0;
@@ -6628,57 +6618,17 @@ function _invokeFused(desc, node, nodeIdx, context) {
   // null._set is never reached because skip===null short-circuits first.
   const anySkipped = skip !== null && skip._count > 0;
 
-  if (!desc._fused) {
-    // Non-fused array of slots — all slots have _state set; call _state.inner directly.
-    const arr = desc;
-    const n = arr.length;
-    const inners = _currentInners(arr);
-    if (!anySkipped) {
-      // Hot loop is extracted into _runItemsBare (no per-iteration
-      // try/catch). The outer try wraps the function call. On a rule
-      // throw, snapshot+rollback keeps diagnostic correctness without
-      // duplicating reports.
-      const reportsBefore = context._reports.length;
-      try {
-        _runItemsBare(inners, n, node);
-      } catch (err) {
-        context._reports.length = reportsBefore;
-        for (let h = 0; h < n; h++) {
-          try { inners[h](node); }
-          catch (e) { context._reports.push({ ruleId: arr[h].ruleId, message: `Plugin error: ${e.message}` }); }
-        }
-      }
-    } else if (!skip._allSkipped) {
-      const skipArr = skip._arr;
-      for (let h = 0; h < n; h++) {
-        if (skipArr[arr[h]._ruleIdx]) continue;
-        try { inners[h](node); }
-        catch (err) { context._reports.push({ ruleId: arr[h].ruleId, message: `Plugin error: ${err.message}` }); }
-      }
-    }
-    return;
-  }
-
-  const items = desc.items;
+  // Either a fused descriptor or a plain array of slots. A callback that throws
+  // is not called again, and keeps the reports it made before, in both.
+  const items = desc._fused ? desc.items : desc;
   const itemsLen = items.length;
   const itemInners = _currentInners(items);
-  const parentType = node.parent ? node.parent.type : null;
-  let lastGuardKey = undefined;
-  let lastGuardResult = false;
 
   if (!anySkipped) {
     // Fast path: one try/catch for all handlers (SQL operator-level error handling)
     let h = 0;
     try {
-      for (; h < itemsLen; h++) {
-        const item = items[h];
-        if (item.parentGuard) {
-          const guardKey = item._coalescedGuard !== undefined ? item._coalescedGuard : item.parentGuard.parentType;
-          if (guardKey !== lastGuardKey) { lastGuardKey = guardKey; lastGuardResult = parentType === guardKey; }
-          if (!lastGuardResult) continue;
-        }
-        itemInners[h](node);
-      }
+      for (; h < itemsLen; h++) itemInners[h](node);
     } catch (err) {
       context._reports.push({ ruleId: items[h].ruleId, message: `Plugin error: ${err.message}` });
       for (let k = h + 1; k < itemsLen; k++) {
@@ -6694,11 +6644,6 @@ function _invokeFused(desc, node, nodeIdx, context) {
     for (let h = 0; h < itemsLen; h++) {
       const item = items[h];
       if (skipArr[item._ruleIdx]) continue;
-      if (item.parentGuard) {
-        const guardKey = item._coalescedGuard !== undefined ? item._coalescedGuard : item.parentGuard.parentType;
-        if (guardKey !== lastGuardKey) { lastGuardKey = guardKey; lastGuardResult = parentType === guardKey; }
-        if (!lastGuardResult) continue;
-      }
       try { itemInners[h](node); }
       catch (err) { context._reports.push({ ruleId: item.ruleId, message: `Plugin error: ${err.message}` }); }
     }
@@ -6807,7 +6752,7 @@ function _extractBatchScannable(visitorMap, tagNames, tagCount, tagEnterHandlers
       } else if (keepHandlers.length === 1) {
         tagEnterHandlers[t] = keepHandlers;
       } else {
-        tagEnterHandlers[t] = _fuseHandlers(keepHandlers, tn);
+        tagEnterHandlers[t] = _fuseHandlers(keepHandlers);
       }
     }
   }
@@ -6837,40 +6782,6 @@ function _sortByDependency(items) {
     if (orderDiff !== 0) return orderDiff;
     return a.cost - b.cost;
   });
-}
-
-// ── Rule Query Optimizer: visitor coalescing ────────────────────
-//
-// When multiple handlers for the same tag share the same parent-type guard,
-// coalesce them into a single group with one shared guard check.
-// This eliminates redundant node.parent.type lookups in the hot loop.
-
-function _coalesceByParentGuard(items) {
-  if (items.length <= 1) return items;
-  // Group items by parentGuard.parentType (null = no guard)
-  const groups = new Map(); // parentType|null → item[]
-  for (const item of items) {
-    const key = item.parentGuard ? item.parentGuard.parentType : null;
-    let group = groups.get(key);
-    if (!group) { group = []; groups.set(key, group); }
-    group.push(item);
-  }
-  // If no coalescing opportunity (all different guards), return as-is
-  if (groups.size === items.length) return items;
-  // Rebuild items: coalesced groups with shared guard
-  const result = [];
-  for (const [parentType, group] of groups) {
-    if (group.length === 1) {
-      result.push(group[0]);
-    } else {
-      // Mark group items with a shared guard so _invokeFused can batch them
-      for (const item of group) {
-        item._coalescedGuard = parentType; // shared guard key
-        result.push(item);
-      }
-    }
-  }
-  return result;
 }
 
 // ── Rule Query Optimizer: rule skip bitmap ──────────────────────
@@ -7198,7 +7109,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagEnterHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep, 'Program');
+      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
     }
   }
 
@@ -7215,7 +7126,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagExitHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagExitHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep, 'Program:exit');
+      tagExitHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
     }
   }
 
@@ -8158,21 +8069,18 @@ function _buildPlan(visitorMap, tagNames, tagCount, hasCodePath, hasMethodFn, ca
     }
   }
 
-  // Rule fusion + compiled dispatch
+  // Rule fusion: order the handlers that share a tag
   for (let t = 0; t < tagCount; t++) {
-    const tn = tagNames[t] || '';
     const enter = tagEnterHandlers[t];
     if (enter && enter.length > 1) {
-      const fused = _fuseHandlers(enter, tn);
+      const fused = _fuseHandlers(enter);
       _sortByDependency(fused.items);
-      fused.items = _coalesceByParentGuard(fused.items);
       tagEnterHandlers[t] = fused;
     }
     const exit = tagExitHandlers[t];
     if (exit && exit.length > 1) {
-      const fused = _fuseHandlers(exit, tn + ':exit');
+      const fused = _fuseHandlers(exit);
       _sortByDependency(fused.items);
-      fused.items = _coalesceByParentGuard(fused.items);
       tagExitHandlers[t] = fused;
     }
   }
@@ -8202,7 +8110,7 @@ function _buildTemplate(tagEnterHandlers, tagExitHandlers, tagCount, fileLevelEn
     if (!desc) return null;
     if (desc._fused) {
       return { _fused: true, items: desc.items.map(it => ({
-        ruleId: it.ruleId, cost: it.cost, parentGuard: it.parentGuard, _coalescedGuard: it._coalescedGuard
+        ruleId: it.ruleId, cost: it.cost
       }))};
     }
     return desc.map(it => ({ ruleId: it.ruleId }));
@@ -8239,7 +8147,7 @@ function _remapPlan(cachedPlan, visitorMap, tagNames, tagCount) {
       for (let i = 0; i < template.items.length; i++) {
         const t = template.items[i];
         const fresh = handlerByKey.get(t.ruleId + '|' + tagName);
-        if (fresh) items.push({ _state: fresh._state || null, handler: fresh.handler, ruleId: t.ruleId, ruleMeta: fresh.ruleMeta, ruleOptions: fresh.ruleOptions, cost: t.cost, parentGuard: t.parentGuard, _coalescedGuard: t._coalescedGuard });
+        if (fresh) items.push({ _state: fresh._state || null, handler: fresh.handler, ruleId: t.ruleId, ruleMeta: fresh.ruleMeta, ruleOptions: fresh.ruleOptions, cost: t.cost });
       }
       return items.length > 0 ? { items, length: items.length, _fused: true } : null;
     }
