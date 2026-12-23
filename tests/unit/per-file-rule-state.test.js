@@ -375,6 +375,9 @@ test("languageOptions from one file do not stay for the next", () => {
 
 // ── Handlers shared between files ───────────────────────────────
 
+// These tests start new processes, which can take over 5 s on a slow machine.
+const SUBPROCESS_TIMEOUT = 30_000;
+
 // The runner reads .ez/rules from the working directory once per process.
 // `rules` are the cached records, or a function that writes the cache.
 function runWithRuleCache(rules, script, { share = true } = {}) {
@@ -429,7 +432,7 @@ test("shared handlers are created once and report on every file", () => {
       return Array(4).fill(`${name}.js ${name} ${option}`);
     }));
   }
-});
+}, SUBPROCESS_TIMEOUT);
 
 test("a rule marked as shared still runs after a file it throws or returns nothing on", () => {
   const failures = runWithRuleCache({ shared: sharedRecord }, `
@@ -452,7 +455,7 @@ test("a rule marked as shared still runs after a file it throws or returns nothi
     console.log(JSON.stringify(failures));
   `);
   expect(failures).toEqual([]);
-});
+}, SUBPROCESS_TIMEOUT);
 
 test("handlers are not shared when create() reads a value that differs between files", () => {
   const read = prop => ({ ...sharedRecord, createReads: [{ prop, kind: "property-read", cls: "static" }] });
@@ -472,7 +475,7 @@ test("handlers are not shared when create() reads a value that differs between f
   `);
   expect(filename).toEqual([['"a.js"'], ['"b.js"']]);
   expect(settings).toEqual([['{"x":1}'], ['{"x":2}']]);
-});
+}, SUBPROCESS_TIMEOUT);
 
 // Rules the analyzer marks as safe to share although create() depends on the file.
 const misclassified = {
@@ -529,7 +532,7 @@ test("a rule cache alone does not make rules share handlers", () => {
   // If this changes, the analyzer has learned about these rules (#105).
   expect(strategies).not.toContain("fresh-per-file");
   expect(differences).toEqual([]);
-});
+}, SUBPROCESS_TIMEOUT);
 
 test("a cache record with missing or malformed fields does not share handlers", () => {
   const { strategy, createReads, captures } = sharedRecord;
@@ -551,4 +554,4 @@ test("a cache record with missing or malformed fields does not share handlers", 
     console.log(JSON.stringify(creates));
   `);
   expect(creates).toEqual({ ...Object.fromEntries(Object.keys(records).map(name => [name, 2])), complete: 1 });
-});
+}, SUBPROCESS_TIMEOUT);
