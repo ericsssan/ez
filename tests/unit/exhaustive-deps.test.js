@@ -44,6 +44,15 @@ const inspectBoth = (source, filename, inspect) => {
   if (out.length !== 2) throw new Error(JSON.stringify(messages));
   return { ez: out[0], eslint: out[1] };
 };
+
+// Reports of ESLint's own implementation of \`rules\`, in ez and in ESLint. lintSource() uses ez's native ones.
+const reportsOfBoth = (source, filename, prefix, rules) => {
+  const ids = Object.fromEntries(Object.keys(rules).map(name => [prefix + name, "error"]));
+  const pick = m => [m.ruleId, m.line ?? m.loc.start.line, m.column ?? m.loc.start.column + 1, m.message];
+  const reports = runPlugins(parseSource(source, { filename }), Object.entries(rules).map(([name, { meta, create, defaultOptions }]) =>
+    ({ meta: { ...meta, name: prefix + name }, create, defaultOptions })), { filename, sourceType: "module", tagNames: getTagNames() });
+  return { ez: (reports.reports ?? reports).map(pick).sort(), eslint: eslint(source, filename, prefix ? { [prefix.slice(0, -1)]: { rules } } : {}, ids).map(pick).sort() };
+};
 `;
 
 function run(command, args, options) {
@@ -197,12 +206,30 @@ const A = function A({ a = 1, ...rest }, [b]) {
   return <x.y s={a} {...rest}>text{f(b)}<br/></x.y>;
 };
 if (x) { label: while (!A) { break label; } } else delete x.y;
+const C = ({ a = 1 }) => a;
+({ a = 1, A } = x);
+const o = { m() { return 1; }, get g() { return 2; }, async *n() {}, A };
+`;
+const VARIED_TS = `
+@d() class K { @m() a(@p b, @p() c = 1) { return b + c; } @m b = 1; @m accessor e = 2; @m static get f() { return 1; } @m set f(v) {} constructor(@p private readonly g: string, @p { h }) {} }
+@a.b class L { @m c?: string; @m d; }
+@a @b export class M extends K {}
+export abstract class N<T> { abstract p: T; private q = <T>x; declare r: number; }
+const enum E { A, B = 1 }
+function gen<const U extends string = "a", V = U>(this: Window, v?: U): v is U { return v!; }
+interface I<in T, out U> extends J.K<T> { (a: string): U; new (b): I; readonly [i: string]: any; p?(): void }
+type Y<T> = T extends (infer R)[] ? { [k in E]?: R } : [a: string, ...b: T[]] | typeof import("m") | \`a\${string}\`;
+namespace S.T { export const u = x as unknown satisfies any; }
+declare module "z" { export function w(): void; }
 `;
 
 describe("what the rule reads", () => {
   test("nodes have ESLint's keys, and no walk through them goes back up", () => {
+    // Without what .tsx does not allow, and what ez has other nodes for: an
+    // extended interface, a dotted namespace, `typeof import()` and the rest of a tuple.
+    const comparable = VARIED_TS.replace("<T>x", "x as T").replace(" extends J.K<T>", "").replace("S.T", "S").replace(', ...b: T[]] | typeof import("m")', "]");
     const results = inChild(`
-      print(input.map(filename => inspectBoth(${JSON.stringify(VARIED)}, filename, program => {
+      print(input.map(([filename, source]) => inspectBoth(source, filename, program => {
         // The keys of each node type, following every key except \`parent\`.
         const keys = {};
         const seen = new Set();
@@ -222,7 +249,7 @@ describe("what the rule reads", () => {
           }
         }
         return { keys, upward };
-      })));`, ["component.jsx", "component.tsx"]);
+      })));`, [["component.jsx", VARIED], ["component.tsx", VARIED], ["component.tsx", comparable]]);
     for (const { ez, eslint } of results) {
       expect(Object.keys(eslint.keys).length).toBeGreaterThan(40);
       expect(ez).toEqual(eslint);
@@ -253,7 +280,7 @@ describe("what the rule reads", () => {
         const id = scope => scope && (scope.upper === null || scope.type === "module" ? "top" : scope.type + " " + at(scope.block));
         const scopes = {};
         const visit = scope => {
-          const s = scopes[id(scope)] ??= { upper: null, set: [], variables: [], references: [], children: [] };
+          const s = scopes[id(scope)] ??= { upper: null, set: [], variables: [], references: [], through: [], children: [] };
           if (id(scope) !== "top") s.upper = id(scope.upper);
           for (const [name, v] of scope.set) if (v.defs.length) s.set.push(name);
           for (const v of scope.variables) if (v.defs.length) s.variables.push([v.name, id(v.scope),
@@ -264,6 +291,7 @@ describe("what the rule reads", () => {
             s.references.push([at(r.identifier), id(r.from), r.isRead(), r.isWrite(),
             r.resolved?.defs.length ? [r.resolved.name, id(r.resolved.scope)] : null]);
           }
+          if (id(scope) !== "top") s.through = scope.through.map(r => at(r.identifier));
           for (const child of scope.childScopes) {
             if (child.upper !== scope) throw new Error("child scope with another upper scope");
             if (id(child) !== "top") s.children.push(id(child));
@@ -279,8 +307,213 @@ describe("what the rule reads", () => {
       "function A(props, [b]) { const { c } = props; if (c) { let d = b; f(d); } try { f(c); } catch (e) { f(e); } class B { m(x) { return x; } } return new B(c); }",
       "function A(p, q = () => p) { const a = p; { let b = a; } function f() { return a; } return () => { const c = f(q); }; }",
       "const a = function a() { let a = 1; return a; }; const b = function b() { return b; }; (function c() { function c() {} c(); })();",
+      // References to the name of a function expression, from its own and nested functions.
+      "const a = function b() { let c; return function c() { return b + c } }",
+      "const a = function b() { return function c() { return function d() { return b + c + d; }; }; };",
+      // A local with that name.
+      "const a = function b() { var b = 1; b = 2; return b; }",
+      "const a = function b(x = b, y = () => b) { { var b = 1; } return () => b; }",
+      "const a = function b(b) { b = 2; return b; }",
     ]);
-    expect(results.length).toBe(8);
+    expect(results.length).toBe(18);
     for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
+  test("references to a local with the name of its function expression", () => {
+    const source = "const a = function b() { var b = 1; b = 2; return b; }; a();";
+    const { ez, eslint } = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const names = ["no-func-assign", "no-unused-vars", "no-redeclare", "no-shadow"];
+      print(reportsOfBoth(input, "a.jsx", "", Object.fromEntries(names.map(name => [name, builtinRules.get(name)]))));`, source);
+    expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
+  test("`arguments` references are in source order", () => {
+    const { ez, eslint } = inChild(`
+      print(inspectBoth(input, "a.jsx", (program, sourceCode) =>
+        sourceCode.getScope(program.body[0]).set.get("arguments").references.map(r => r.identifier.range[0])));`,
+    "function f() { if (arguments.length) { g(arguments[0]); } return arguments; }");
+    expect(ez).toEqual([19, 41, 65]);
+    expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
+  test("walks through the keys end, with core and plugin rules running", () => {
+    const fixtures = path.join(__dirname, "../fixtures");
+    const inputs = [
+      ["varied.js", VARIED.replace(/^  return <.*$/m, "")], ["varied.jsx", VARIED], ["varied.tsx", VARIED],
+      ["varied.ts", VARIED_TS], ["decorator.ts", "@(a.b()) class A { @m.obs x = 1; @a @b() [y] = 1; }"],
+      ...fs.readdirSync(fixtures).filter(f => f.endsWith(".js")).map(f => [f, fs.readFileSync(path.join(fixtures, f), "utf8")]),
+    ];
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const plugins = [...builtinRules].map(([name, rule]) => ({ meta: { ...rule.meta, name }, create: rule.create }));
+      for (const [prefix, pkg] of [["unicorn", "eslint-plugin-unicorn"], ["react", "eslint-plugin-react"], ["@typescript-eslint", "@typescript-eslint/eslint-plugin"], ["react-hooks", "eslint-plugin-react-hooks"]]) {
+        for (const [name, rule] of Object.entries((req(pkg).default ?? req(pkg)).rules)) {
+          if (rule.create) plugins.push({ meta: { ...rule.meta, name: prefix + "/" + name }, create: rule.create });
+        }
+      }
+      const { log } = console;
+      console.log = console.warn = () => {}; // two rules tell that they are deprecated
+      const settings = { react: { version: "19.0" } };
+      const results = input.map(([filename, source]) => {
+        const result = { filename, walks: [], again: [], internal: [] };
+        const walk = program => {
+          const seen = new Set([program]);
+          const queue = [program];
+          for (const node of queue) for (const key of Object.keys(node)) {
+            if (key.startsWith("_")) result.internal.push(node.type + "." + key);
+            if (key === "parent" || key === "tokens" || key === "comments") continue;
+            for (const child of [node[key]].flat()) {
+              if (typeof child?.type !== "string") continue;
+              // ez has one node for both names in the shorthand \`{ a }\`, where ESLint has two.
+              if (seen.has(child)) { if (!shared(node, child)) result.again.push(node.type + "." + key); continue; }
+              seen.add(child);
+              queue.push(child);
+            }
+          }
+          result.walks.push(seen.size);
+        };
+        const shared = (node, child) => (node.type === "Property" && node.shorthand && node.key === child)
+          || (node.type === "AssignmentPattern" && node.parent.type === "Property" && node.parent.shorthand && node.left === child);
+        const walker = { meta: { name: "test/walk" }, create: () => ({ Program: walk, "Program:exit": walk }) };
+        runPlugins(parseSource(source, { filename }), [walker, ...plugins], { filename, settings, tagNames: getTagNames() });
+        return result;
+      });
+      console.log = log;
+      print(results);`, inputs);
+    expect(results.length).toBeGreaterThan(8);
+    for (const { filename, walks, again, internal } of results) {
+      expect({ filename, again, internal, walks: walks.length }).toEqual({ filename, again: [], internal: [], walks: 2 });
+      expect(walks[0]).toBeGreaterThan(5);
+      expect(walks[1]).toBe(walks[0]);
+    }
+  }, TEST_TIMEOUT);
+
+  test("the copied identifier of a shorthand default has its own keys", () => {
+    const copies = inChild(`
+      const found = [];
+      const create = () => ({ Identifier(node) { if (node.name === "a" && node.parent.type === "Property") found.push([Object.keys(node), node.type, node.name]); } });
+      runPlugins(parseSource("const f = ({ a = 1 }) => 1;", { filename: "a.js" }), [{ meta: { name: "test/keys" }, create }], { filename: "a.js", tagNames: getTagNames() });
+      print(found);`, null);
+    expect(copies).toEqual([[expect.arrayContaining(["type", "name", "range", "parent"]), "Identifier", "a"]]);
+  }, TEST_TIMEOUT);
+
+  test("decorators are only on what they decorate", () => {
+    const decorated = inChild(`
+      const list = program => {
+        const out = [];
+        const queue = [program];
+        for (const node of queue) {
+          for (const { range } of node.decorators ?? []) out.push([node.type, node.name ?? node.key?.name ?? node.id?.name ?? null, input.slice(...range)].join(" "));
+          for (const [key, value] of Object.entries(node)) if (key !== "parent" && key !== "tokens" && key !== "comments") {
+            for (const child of [value].flat()) if (typeof child?.type === "string") queue.push(child);
+          }
+        }
+        return out.sort();
+      };
+      print(inspectBoth(input, "a.tsx", list));`,
+    "@d() class K { @m() a(@p b, @p() c = 1, @p ...r) {} @m.obs b = 1; @m accessor e = 2; @m static get f() { return 1; } constructor(@p private readonly g: string, @p { h }) {} }\n@a.b class L { @m c?: string; @m d; }\n@a @b export class M {}\nfoo()\nbar");
+    expect(decorated.eslint.length).toBeGreaterThan(13);
+    expect(decorated.ez).toEqual(decorated.eslint);
+  }, TEST_TIMEOUT);
+
+  test("the decorators of an identifier do not scan the statements before it", () => {
+    const [small, large] = inChild(`
+      const work = lines => {
+        const ast = parseSource("foo()\\n".repeat(lines), { filename: "a.ts" });
+        getTagNames();
+        let reads = 0;
+        const { source } = ast;
+        Object.defineProperty(ast, "source", { value: { slice(...a) { reads++; return source.slice(...a); } } });
+        for (const { expression } of ast.root().body) if (expression.callee.decorators.length) throw new Error("decorated");
+        return reads;
+      };
+      print([work(200), work(400)]);`, null);
+    expect(small).toBeGreaterThan(0);
+    expect(large).toBeLessThan(small * 2.2);
+  }, TEST_TIMEOUT);
+
+  test("reading a list again does not complete its nodes again", () => {
+    const N = 3000;
+    const results = inChild(`
+      const { completeNode } = req("./node-keys");
+      getTagNames();
+      print(input.map(([key, source]) => {
+        const ast = parseSource(source, { filename: "a.js" });
+        const find = node => key in node && Array.isArray(node[key]) && node[key].length >= ${N} ? node
+          : [node.body, node.expression].flat().filter(Boolean).map(find).find(Boolean);
+        const node = find(completeNode(ast.root(), ast));
+        const list = node[key];
+        let reads = 0;
+        // Every pass over the list reads its elements.
+        const first = list[0];
+        Object.defineProperty(list, 0, { get() { reads++; return first; } });
+        for (const child of list.slice(1)) if (child.parent[key].length !== list.length) throw new Error(key);
+        return [key, reads];
+      }));`, [
+      ["body", "a;".repeat(N)], ["elements", `([${"1,".repeat(N)}])`],
+      ["properties", `({${"a:1,".repeat(N)}})`], ["arguments", `f(${"1,".repeat(N)})`],
+    ]);
+    expect(results.map(([key]) => key)).toEqual(["body", "elements", "properties", "arguments"]);
+    for (const [key, reads] of results) expect({ key, few: reads < 5 }).toEqual({ key, few: true });
+  }, TEST_TIMEOUT);
+
+  test("every node type of the parser has its keys", () => {
+    const missing = inChild(`
+      const { nodeKeys } = req("./node-keys");
+      const { AST_NODE_TYPES } = req("@typescript-eslint/types");
+      print([...new Set([...getTagNames(), ...Object.values(AST_NODE_TYPES)])].filter(type => nodeKeys(type, true) === null).sort());`, null);
+    // nodeView() returns what is in the parentheses, and the others are not in the tree that rules get.
+    const never = ["ErrorNode", "FormalParameters", "ParenthesizedExpression", "TSParenthesizedType"];
+    expect(missing.filter(type => !/^TS(Abstract|Async|Declare|Export|Private|Protected|Public|Readonly|Static)Keyword$/.test(type))).toEqual(never);
+  }, TEST_TIMEOUT);
+
+  test("keys that are modifiers in TypeScript", () => {
+    const { ez, eslint } = inChild(`
+      print(inspectBoth("const enum E {} enum F {} function f<const T, U>() {} interface I<in T, in out U> {}", "a.tsx", program => program.body.map(node =>
+        [node.const, ...(node.typeParameters?.params ?? []).map(p => [p.const, p.in, p.out])])));`, null);
+    expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
+  test("cost analysis sees the rule's own callback", () => {
+    const access = inChild(`
+      const { completeVisitorNodes } = req("./node-keys");
+      const { _classifyRuleAccess } = req("./eslint-runner");
+      const visitors = completeVisitorNodes({ A(node) { node.eslintUsed = true; }, B(node) { return node.references; }, C() {} }, {});
+      print(["A", "B", "C"].map(key => _classifyRuleAccess(visitors[key])));`, null);
+    expect(access).toEqual(["writer", "reader", "independent"]);
+  }, TEST_TIMEOUT);
+});
+
+describe("binding kinds", () => {
+  test("no-unused-vars accepts the members of an exported enum", () => {
+    const { ez, eslint } = inChild(`
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      print(reportsOfBoth(input, "a.tsx", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"] }));`, "export enum A{B,C}\nenum D{E}");
+    expect(ez).toEqual(eslint);
+    expect(ez.length).toBe(1);
+  }, TEST_TIMEOUT);
+
+  test("definition types are those of @typescript-eslint/scope-manager", () => {
+    const { defTypes, known, enumMember, types } = inChild(`
+      const { _readBindingKinds } = req("./eslint-runner");
+      const names = req("./index").getBindingKindNames();
+      const { DefinitionType } = req("@typescript-eslint/scope-manager");
+      const { ez, eslint } = inspectBoth("type A<T> = T; function f<U>(a: U) {} enum E { M } namespace N {} interface I {} class C {} ", "a.tsx", (program, { scopeManager }) =>
+        scopeManager.scopes.flatMap(s => s.variables).flatMap(v => v.defs.map(d => [v.name, d.type, d.node.type, d.name.type].join(" "))).sort());
+      const { defTypes, kinds } = _readBindingKinds(names);
+      print({ defTypes, known: Object.values(DefinitionType), enumMember: [defTypes[kinds.enum_member], DefinitionType.TSEnumMember], types: { ez, eslint } });`, null);
+    expect(defTypes.filter(type => !known.includes(type))).toEqual([]);
+    expect(enumMember[0]).toBe(enumMember[1]);
+    expect(types.ez).toEqual(types.eslint);
+  }, TEST_TIMEOUT);
+
+  test("a missing or unknown kind name is an error", () => {
+    const messages = inChild(`
+      const { _readBindingKinds } = req("./eslint-runner");
+      const names = req("./index").getBindingKindNames();
+      const messageOf = list => { try { _readBindingKinds(list); return null; } catch (e) { return e.message; } };
+      print([messageOf(names), messageOf(names.filter(n => n !== "enum_member")), messageOf([...names, "new_kind"])]);`, null);
+    expect(messages).toEqual([null, expect.stringContaining('"enum_member"'), expect.stringContaining('"new_kind"')]);
   }, TEST_TIMEOUT);
 });

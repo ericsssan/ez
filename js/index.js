@@ -572,6 +572,15 @@ function getTagNames() {
   return _cachedTagNames;
 }
 
+/** es-parser's names for the values in `_symKinds`, indexed by value. */
+function getBindingKindNames() {
+  const { bindingKindNames } = loadBinding();
+  if (typeof bindingKindNames !== "function") {
+    throw new Error("ez: the native binding does not match js/index.js. Run `make napi` to rebuild it.");
+  }
+  return bindingKindNames();
+}
+
 // ── Public API ───────────────────────────────────────────────────
 
 /**
@@ -997,4 +1006,4 @@ function parseSourceLean(source, options = {}) {
     b.parseLean(buf, sourceStart, sourceLen, lang | _sourceTypeBits(options) | _decoratorBits(options)));
 }
 
-module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };
+module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, getBindingKindNames, detectLang, LANG, HEADER_SIZE, MAGIC };

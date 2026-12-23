@@ -2003,6 +2003,7 @@ pub export fn napi_register_module_v1(env: n.Env, exports: n.Value) n.Value {
     registerFn(env, exports, "getNativeRules", napiGetNativeRules);
     registerFn(env, exports, "tagCount", napiTagCount);
     registerFn(env, exports, "tagName", napiTagName);
+    registerFn(env, exports, "bindingKindNames", napiBindingKindNames);
     registerFn(env, exports, "zigMemoryUsed", napiZigMemoryUsed);
     registerFn(env, exports, "bufferLayout", napiBufferLayout);
     registerFn(env, exports, "setMaxBufferBytes", napiSetMaxBufferBytes);
@@ -2776,3 +2777,19 @@ fn napiTagName(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     return result;
 }
 
+// ── bindingKindNames() → string[] ───────────────────────────────
+
+/// Names of es-parser's BindingKind, indexed by the values in the buffer's
+/// symbol_kinds section. JS looks its constants up here instead of copying them.
+fn napiBindingKindNames(env: n.Env, _: n.CallbackInfo) callconv(.c) ?n.Value {
+    var result: n.Value = undefined;
+    const kinds = std.enums.values(parser.symbol.BindingKind);
+    if (n.napi_create_array_with_length(env, kinds.len, &result) != n.OK) return null;
+    for (kinds) |kind| {
+        const kind_name = @tagName(kind);
+        var name: n.Value = undefined;
+        if (n.napi_create_string_utf8(env, kind_name.ptr, kind_name.len, &name) != n.OK) return null;
+        if (n.napi_set_element(env, result, @intFromEnum(kind), name) != n.OK) return null;
+    }
+    return result;
+}

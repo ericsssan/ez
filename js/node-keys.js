@@ -9,10 +9,11 @@
 // because of that (#106).
 //
 // completeNode() gives a node the keys that espree, or @typescript-eslint/parser
-// for TypeScript, puts on it, and hides the internal ones. It costs several
-// microseconds per node, so nodes are completed when a rule that may list keys
-// receives them. The accessors complete what they return, so everything reached
-// from a completed node is complete too.
+// for TypeScript, puts on it, and hides the internal ones. Nodes with keys of
+// their own no longer share one hidden class, which makes every read slower, so
+// only nodes that reach a rule that may list keys are completed. The accessors
+// complete the nodes and lists they return. Tokens, comments and other objects
+// stay as they are, and so do nodes that such a rule never reads.
 
 // In the order the parsers create them. `type`, `start`, `end`, `loc`, `range`
 // and `parent` are left out because every node has them.
@@ -240,6 +241,7 @@ const TS_KEYS = {
   TSTupleType: "elementTypes",
   TSTypeAliasDeclaration: "declare id typeAnnotation typeParameters",
   TSTypeAnnotation: "typeAnnotation",
+  TSTypeAssertion: "expression typeAnnotation",
   TSTypeLiteral: "members",
   TSTypeOperator: "operator typeAnnotation",
   TSTypeParameter: "const constraint default in name out",
@@ -278,6 +280,8 @@ const FALSE_BY_DEFAULT = new Set([
 
 const INTERNAL_KEYS = ["_ast", "_i", "_tag", "_parent", "_loc", "_range", "_cachedName"];
 const HIDDEN = { enumerable: false };
+// A property of the node, as reading it is faster than looking the node up in a set.
+const COMPLETED = { value: true };
 
 /** Own enumerable keys of a node of `type`, or null if the parsers have no such type. */
 function nodeKeys(type, typescript) {
@@ -293,8 +297,11 @@ function _plainKey(key) {
 
 /** Complete what `holder[key]` returned: a node, a list of nodes or a plain value. */
 function _completeValue(value, typescript, holder) {
-  if (value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object" || value._completed === true) return value;
   if (Array.isArray(value)) {
+    if (value.length === 0) return value;
+    // A getter returns the same list each time, so its nodes are completed once.
+    Object.defineProperty(value, "_completed", COMPLETED);
     for (let i = 0; i < value.length; i++) _completeValue(value[i], typescript, holder);
   } else if (typeof value.type === "string") {
     _complete(value, typescript, holder);
@@ -302,16 +309,16 @@ function _completeValue(value, typescript, holder) {
   return value;
 }
 
+/** The accessor for `key`, which completes what `d` returns. */
 function _completing(d, key, typescript) {
   const { get, set } = d;
-  return {
-    get: key === "parent"
-      ? function () { return _completeValue(get.call(this), typescript); }
-      : function () { return _completeValue(get.call(this), typescript, this); },
-    set,
-    enumerable: true,
-    configurable: true,
+  const hasHolder = key !== "parent";
+  const accessor = function () {
+    const value = get.call(this);
+    return value === null || typeof value !== "object" || value._completed === true ? value
+      : _completeValue(value, typescript, hasHolder ? this : undefined);
   };
+  return { get: accessor, set, enumerable: true, configurable: true };
 }
 
 // ── Nodes backed by the parse buffer ────────────────────────────
@@ -332,7 +339,7 @@ function _shapeFor(proto, type, typescript) {
   if (byType === undefined) byProto.set(proto, byType = new Map());
   let shape = byType.get(type);
   if (shape !== undefined) return shape;
-  const descriptors = {};
+  const descriptors = { _completed: COMPLETED };
   const optional = [];
   for (const key of INTERNAL_KEYS) descriptors[key] = HIDDEN;
   for (const key of nodeKeys(type, typescript) ?? ["loc", "range", "parent"]) {
@@ -361,10 +368,8 @@ function _completeBufferNode(node, typescript) {
 
 // ── Nodes the adapter builds as plain objects ───────────────────
 
-const _completedObjects = new WeakSet();
-
 function _completeObjectNode(node, typescript, holder) {
-  _completedObjects.add(node);
+  Object.defineProperty(node, "_completed", COMPLETED);
   const keys = nodeKeys(node.type, typescript);
   if (holder !== undefined && node.parent == null) node.parent = holder;
   for (const key of Object.keys(node)) {
@@ -375,7 +380,13 @@ function _completeObjectNode(node, typescript, holder) {
     if (key === "type") continue;
     const d = Object.getOwnPropertyDescriptor(node, key);
     if (d === undefined) {
-      if (!(key in node) && !OPTIONAL_KEYS.has(key)) Object.defineProperty(node, key, _plainKey(key));
+      if (!(key in node)) {
+        if (!OPTIONAL_KEYS.has(key)) Object.defineProperty(node, key, _plainKey(key));
+      } else if (!OPTIONAL_KEYS.has(key) || node[key] !== undefined) {
+        // Inherited, in the copy of an identifier or property for the shorthand `{ a }`.
+        const original = Object.getPrototypeOf(node);
+        Object.defineProperty(node, key, _completing({ get: () => original[key], set(v) { original[key] = v; } }, key, typescript));
+      }
     } else if (d.get !== undefined) {
       Object.defineProperty(node, key, _completing(d, key, typescript));
     } else if (d.value !== null && typeof d.value === "object" && key !== "loc" && key !== "range") {
@@ -388,11 +399,8 @@ function _completeObjectNode(node, typescript, holder) {
 }
 
 function _complete(node, typescript, holder) {
-  if (Object.hasOwn(node, "_cachedName")) {
-    if (!Object.hasOwn(node, "range")) _completeBufferNode(node, typescript);
-  } else if (!_completedObjects.has(node)) {
-    _completeObjectNode(node, typescript, holder);
-  }
+  if (Object.hasOwn(node, "_cachedName")) _completeBufferNode(node, typescript);
+  else _completeObjectNode(node, typescript, holder);
 }
 
 /** Give a node of `ast` the own enumerable keys it has in ESLint. Returns the node. */
@@ -413,15 +421,28 @@ function completeVisitorNodes(visitors, context) {
   for (const key in visitors) {
     const callback = visitors[key];
     if (typeof callback !== "function") continue;
-    wrapped[key] = function (a, b, c) {
-      const ast = context._ast;
-      completeNode(a, ast);
-      if (b !== undefined) completeNode(b, ast);
-      if (c !== undefined) completeNode(c, ast);
+    const withCompletedNodes = function (a, b, c) {
+      if (a?._completed !== true) completeNode(a, context._ast);
+      if (b !== undefined) completeNode(b, context._ast);
+      if (c !== undefined) completeNode(c, context._ast);
       return callback.call(this, a, b, c);
     };
+    originalCallbacks.set(withCompletedNodes, callback);
+    wrapped[key] = withCompletedNodes;
   }
   return wrapped;
 }
 
-module.exports = { completeNode, completeVisitorNodes };
+const originalCallbacks = new WeakMap();
+
+/** The rule's own callback, for a callback from completeVisitorNodes(). */
+function originalCallback(callback) {
+  return originalCallbacks.get(callback) ?? callback;
+}
+
+/** Set an internal property that rules must not see. */
+function setHidden(node, key, value) {
+  Object.defineProperty(node, key, { value, writable: true, enumerable: false, configurable: true });
+}
+
+module.exports = { nodeKeys, setHidden, completeNode, completeVisitorNodes, originalCallback };

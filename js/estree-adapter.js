@@ -1259,6 +1259,120 @@ function _computeNodeType(ast, index, tag) {
   return TAG_NAMES ? TAG_NAMES[tag] : String(tag);
 }
 
+const _TYPE_PARAM_WORDS = new Set(["const", "in", "out"]);
+
+/** Whether `word` is one of the modifiers right before the main token. */
+function _hasWordBefore(node, word) {
+  const ast = node._ast;
+  for (let i = node.mainToken - 1; i >= 0; i--) {
+    const text = ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
+    if (text === word) return true;
+    if (!_TYPE_PARAM_WORDS.has(text)) return false;
+  }
+  return false;
+}
+
+const _DECORATED_TAGS = new Set([
+  T.method_def, T.computed_method_def, T.property_def, T.computed_property_def, T.getter_def, T.setter_def,
+  T.computed_getter_def, T.computed_setter_def, T.constructor_def, T.class_decl, T.class_expr, T.ts_parameter_property,
+]);
+// These are decorated as the parameter of a method only.
+const _DECORATED_PARAM_TAGS = new Set([
+  T.identifier, T.binding_ident, T.object_pattern, T.array_pattern, T.assignment_pattern, T.rest_element,
+]);
+const _WORDS_AFTER_DECORATORS = new Set([
+  "static", "async", "get", "set", "*", "public", "private", "protected", "readonly", "abstract", "declare",
+  "override", "accessor", "export", "default",
+]);
+const _CLOSING = { ")": "(", ">": "<" };
+
+function _decoratorsBefore(node) {
+  const isParam = _DECORATED_PARAM_TAGS.has(node._tag);
+  if (!isParam && !_DECORATED_TAGS.has(node._tag)) return [];
+  const ast = node._ast;
+  // `@d a = 1` decorates the whole parameter.
+  const parentIdx = ast._parentData ? ast._parentData[node._i] : NONE;
+  if (isParam && parentIdx !== NONE && ast._nodeTags[parentIdx] === T.assignment_pattern) return [];
+  const text = i => i < 0 ? "" : ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
+  const isNamePart = i => text(i - 1) === "@" || text(i - 1) === ".";
+  let last = node.mainToken - 1;
+  const found = [];
+  for (;;) {
+    while (!isParam && _WORDS_AFTER_DECORATORS.has(text(last)) && !isNamePart(last)) last--;
+    const at = _decoratorStart(text, last);
+    if (at < 0) break;
+    found.push([at, last]);
+    last = at - 1;
+  }
+  // The key of a class member also follows the member's decorators.
+  if (isParam && text(last) !== "(" && text(last) !== ",") return [];
+  return found.reverse().map(([first, end]) => _decorator(node, first, end));
+}
+
+/** The token index of the `@` of a decorator that ends with token `last`, or -1. */
+function _decoratorStart(text, last) {
+  let i = last;
+  while (i > 0) {
+    for (let close = text(i); close in _CLOSING; close = text(i)) {
+      const open = _CLOSING[close];
+      for (let depth = 1; depth > 0;) {
+        if (--i < 0) return -1;
+        const token = text(i);
+        if (token === close) depth++;
+        else if (token === open) depth--;
+        else if (close === ">" && (token === ";" || token === "{")) return -1; // a comparison
+      }
+      if (text(--i) === "@") return i;
+    }
+    // `i` is at a name now.
+    if (text(i - 1) === "@") return i - 1;
+    if (text(i - 1) !== ".") return -1;
+    i -= 2;
+  }
+  return -1;
+}
+
+function _decorator(node, at, last) {
+  const ast = node._ast;
+  const start = ast._tokStarts[at], end = ast._tokEnds[last];
+  const lineStarts = ast._lineStarts();
+  const position = offset => {
+    const line = ast._findLineIdx(offset);
+    return { line: line + 1, column: offset - lineStarts[line] };
+  };
+  const expression = _expressionAt(ast, ast._tokStarts[at + 1], end);
+  const decorator = {
+    type: "Decorator", start, end, range: [start, end], expression,
+    loc: { start: position(start), end: position(end) }, parent: node,
+  };
+  if (expression) expression._parent = decorator;
+  return decorator;
+}
+
+/**
+ * The node from `start` to `end`, without parentheses around it. For
+ * `@a.b` and `@a()` on a class member the parser only has the names, and for a
+ * parameter nothing. The first name is returned then, or undefined.
+ */
+function _expressionAt(ast, start, end) {
+  const nodes = ast._sortedByStart, starts = ast._nodeStartPosArr;
+  if (!nodes || !starts || !ast._nodeEndPosArr) return undefined;
+  // The start of a decorated class or member was moved to its first decorator
+  // after sorting. Its main token is still in order.
+  const sortKey = idx => _DECORATED_TAGS.has(ast._nodeTags[idx]) ? ast._tokStarts[ast._mainTokens[idx]] : starts[idx];
+  let lo = 0, hi = nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sortKey(nodes[mid]) < start) lo = mid + 1; else hi = mid;
+  }
+  if (lo === nodes.length || starts[nodes[lo]] !== start) return undefined;
+  let found = nodes[lo];
+  for (let i = lo; i < nodes.length && starts[nodes[i]] === start; i++) {
+    if (ast._nodeEndPosArr[nodes[i]] === end) { found = nodes[i]; break; }
+  }
+  return nodeView(ast, found);
+}
+
 const NodeProto = {
   // ── Low-level ez accessors (existing) ──────────────────────
 
@@ -2461,123 +2575,12 @@ const NodeProto = {
   },
 
   /**
-   * node.decorators — TS/proposal decorators array.
-   * Detected by scanning backward from the method/property for @ tokens.
+   * node.decorators — read from the tokens before the node, because the parser
+   * does not link decorators to what they decorate.
    */
   get decorators() {
     const _synthBundle = _getSynth(this);
-    if (_synthBundle.dec !== undefined) return _synthBundle.dec;
-    const t = this._tag;
-    // TS param/pattern nodes can have decorators (TSParameterProperty), return [] when none.
-    // Also allow identifier/binding-pattern parameters: the scan stops at '(' so false
-    // positives are prevented. This handles `constructor(@Foo foo: string)` where foo is
-    // a plain identifier (not a TSParameterProperty) but still carries a decorator.
-    if (t !== T.method_def && t !== T.computed_method_def && t !== T.property_def &&
-        t !== T.computed_property_def && t !== T.getter_def && t !== T.setter_def &&
-        t !== T.computed_getter_def && t !== T.computed_setter_def && t !== T.constructor_def &&
-        t !== T.class_decl && t !== T.class_expr && t !== T.ts_parameter_property &&
-        t !== T.identifier && t !== T.binding_ident && t !== T.object_pattern &&
-        t !== T.array_pattern) {
-      _synthBundle.dec = [];
-      return [];
-    }
-    const ast = this._ast;
-    const mt = this.mainToken;
-    // Scan backward for @ tokens
-    const decorators = [];
-    let _pendingArgEnd = -1; // end position of ')' for @dec(args) — captured on ')' branch
-    for (let i = mt - 1; i >= 0; i--) {
-      const val = ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
-      if (val === '@') {
-        // @ followed by decorator name. For @dec(args), use the closing ')' end captured
-        // when we scanned past the argument list; otherwise use end of the identifier.
-        const decEnd = _pendingArgEnd >= 0 ? _pendingArgEnd
-          : (i + 1 < ast.tokenCount) ? ast._tokEnds[i + 1] : ast._tokEnds[i];
-        _pendingArgEnd = -1;
-        const decStart = ast._tokStarts[i];
-        const _ls = this._ast._lineStarts();
-        const _sL = this._ast._findLineIdx(decStart);
-        const _eL = this._ast._findLineIdx(decEnd > decStart ? decEnd - 1 : decStart);
-        // Find the decorator expression AST node: starts right after '@', ends at decEnd.
-        // Multiple nodes may share the same start position (e.g. Identifier inside CallExpression);
-        // matching both start AND end uniquely identifies the outermost expression.
-        let exprNode = undefined;
-        if (i + 1 < ast.tokenCount) {
-          const exprStart = ast._tokStarts[i + 1];
-          const ends = ast._nodeEndPosArr;
-          const sbs = ast._sortedByStart;
-          const starts = ast._nodeStartPosArr;
-          if (sbs && starts && ends) {
-            let lo = 0, hi = sbs.length - 1;
-            // Binary-search for first node with start === exprStart.
-            let first = -1;
-            while (lo <= hi) {
-              const mid = (lo + hi) >> 1;
-              const s = starts[sbs[mid]];
-              if (s === exprStart) { first = mid; hi = mid - 1; }
-              else if (s < exprStart) lo = mid + 1; else hi = mid - 1;
-            }
-            if (first >= 0) {
-              // Scan all nodes at this start position; pick the one ending at decEnd.
-              for (let k = first; k < sbs.length && starts[sbs[k]] === exprStart; k++) {
-                const ni = sbs[k];
-                if (ends[ni] === decEnd) { exprNode = nodeView(ast, ni); break; }
-              }
-              // Fallback: use the last (outermost by scan order) at this start.
-              if (!exprNode) exprNode = nodeView(ast, sbs[first]);
-            }
-          }
-        }
-        decorators.push({ type: 'Decorator', start: decStart, end: decEnd, range: [decStart, decEnd],
-          expression: exprNode,
-          loc: { start: { line: _sL + 1, column: decStart - _ls[_sL] }, end: { line: _eL + 1, column: decEnd - _ls[_eL] } } });
-      } else if (val === ')') {
-        // Skip decorator arguments: @dec(args) — walk back to matching '('
-        const _argEnd = ast._tokEnds[i]; // end of closing ')'
-        let depth = 1;
-        i--;
-        while (i >= 0 && depth > 0) {
-          const c = ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
-          if (c === ')') depth++;
-          else if (c === '(') depth--;
-          i--;
-        }
-        // i now points before '(' — check if this is a decorator name
-        if (i >= 0) {
-          const nameVal = ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
-          // Decorator name or member expression: skip so loop continues to find '@'
-          if (nameVal !== '@') { _pendingArgEnd = _argEnd; continue; }
-          // It's '@' directly before '(' — parameterless decorator with parens? Re-process.
-          i++; // undo so the loop will see '@' next iteration
-        }
-      } else if (val === 'static' || val === 'async' || val === 'get' || val === 'set' || val === '*' ||
-                 val === 'public' || val === 'private' || val === 'protected' || val === 'readonly' ||
-                 val === 'abstract' || val === 'declare' || val === 'override' ||
-                 val === 'export' || val === 'default') {
-        continue; // skip modifiers and export keywords between decorator and class name
-      } else if (val === '.') {
-        // Member expression in decorator: @ns.Dec — skip dot and continue
-        continue;
-      } else {
-        // Could be a decorator name/identifier — peek backward past dots and identifiers to find '@'
-        let isDecoratorPart = false;
-        let j = i - 1;
-        while (j >= 0) {
-          const prev = ast.source.slice(ast._tokStarts[j], ast._tokEnds[j]);
-          if (prev === '.') { j--; continue; }  // skip dots in member expressions
-          if (prev === '@') { isDecoratorPart = true; break; }
-          // Another identifier in the chain (e.g. 'ns' in @ns.Dec)
-          if (/^[_$a-zA-Z]/.test(prev)) { j--; continue; }
-          break;
-        }
-        if (isDecoratorPart) continue; // part of a decorator expression, keep scanning
-        break; // not a decorator or modifier
-      }
-    }
-    if (decorators.length > 1) decorators.reverse(); // backward scan → reverse to source order
-    const result = decorators.length > 0 ? decorators : [];
-    _synthBundle.dec = result;
-    return result;
+    return _synthBundle.dec ??= _decoratorsBefore(this);
   },
 
   /**
@@ -3538,6 +3541,11 @@ const NodeProto = {
   /**
    * node.abstract — true for TS abstract class members / abstract classes.
    */
+  // `const enum`, and the modifiers of a type parameter.
+  get const() { return this._tag === T.ts_enum_decl || this._tag === T.ts_type_parameter ? _hasWordBefore(this, "const") : undefined; },
+  get in()    { return this._tag === T.ts_type_parameter ? _hasWordBefore(this, "in") : undefined; },
+  get out()   { return this._tag === T.ts_type_parameter ? _hasWordBefore(this, "out") : undefined; },
+
   get abstract() {
     const t = this._tag;
     if (t !== T.method_def && t !== T.computed_method_def && t !== T.property_def &&

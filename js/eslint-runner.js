@@ -1,7 +1,8 @@
 "use strict";
 
 const { nodeView, _nodeViewRaw, NONE, effectiveTypeName, T, getChainExprIfOutermost } = require("./estree-adapter");
-const { completeNode, completeVisitorNodes } = require("./node-keys");
+const { completeNode, completeVisitorNodes, originalCallback, setHidden } = require("./node-keys");
+const { getBindingKindNames } = require("./index");
 const { RuleMetadataIndex, DEFAULT_STRATEGY } = require("./rule-metadata");
 
 // Rules verified to work with the native type facade (js/ts-type-facade.js) at
@@ -205,6 +206,19 @@ function _wrapVisitorsForFacade(visitors, ruleId) {
 // so they get nodes with the own keys that ESLint's parsers put there.
 const _mayListNodeKeys = ruleId => ruleId !== undefined && ruleId.includes("/");
 
+/** A second node for the same source, with another parent. The other fields are inherited. */
+function _copyNode(node, parent) {
+  const copy = Object.create(node, {
+    type: { value: node.type, enumerable: true, configurable: true, writable: true },
+    parent: { get: () => parent, configurable: true },
+    // Not inherited from the node (see js/node-keys.js).
+    _completed: { value: false, configurable: true },
+  });
+  const { name } = node;
+  if (name !== undefined) Object.defineProperty(copy, 'name', { value: name, enumerable: true, configurable: true, writable: true });
+  return copy;
+}
+
 // Monkey-patch @typescript-eslint/utils' getParserServices so rules that gate
 // on parserServices.esTreeNodeToTSNodeMap (TS-aware rules with the
 // allowWithoutFullTypeInformation=true flag) can run against ez's light
@@ -258,25 +272,58 @@ function ruleNameFromRuleId(ruleId) {
 }
 
 // ── Symbol BindingKind → ESLint def.type mapping ───────────────
-// Must match BindingKind enum in es-parser src/symbol.zig (values in enum order).
-// Indices match BindingKind enum order in symbol.zig:
-// 0=var, 1=let, 2=const, 3=function_decl, 4=function_decl_annex_b, 5=class_decl, 6=parameter, 7=catch_param,
-// 8=import_binding, 9=type_import_binding, 10=implicit_global,
-// 11=type_decl, 12=interface_decl, 13=enum_decl, 14=enum_member, 15=namespace_decl,
-// 16=fn_expr_name (named function-expression binding), 17=class_expr_name (named class-expression binding),
-// 18=type_param
-// TS def type strings match @typescript-eslint/scope-manager DefinitionType values:
-// 'Type' for type aliases/interfaces, 'TSEnumName' for enums, 'TSModuleName' for namespaces
-const _DEF_TYPE_FROM_KIND = ['Variable','Variable','Variable','FunctionName','FunctionName','ClassName','Parameter','CatchClause','ImportBinding','ImportBinding','Variable','Type','Type','TSEnumName','TSEnumMember','TSModuleName','FunctionName','ClassName','TypeParameter'];
-const BK_FN_EXPR_NAME = 16;
-const BK_CLASS_EXPR_NAME = 17;
-const BK_TYPE_PARAM = 18;
+// By es-parser's name for the kind. The numbers come from the native binding, so
+// a kind added to es-parser cannot shift them. The types are the values of
+// DefinitionType in @typescript-eslint/scope-manager.
+const _DEF_TYPE_BY_KIND_NAME = {
+  var: 'Variable',
+  let: 'Variable',
+  const: 'Variable',
+  function_decl: 'FunctionName',
+  function_decl_annex_b: 'FunctionName',
+  class_decl: 'ClassName',
+  parameter: 'Parameter',
+  catch_param: 'CatchClause',
+  import_binding: 'ImportBinding',
+  type_import_binding: 'ImportBinding',
+  implicit_global: 'Variable',
+  type_decl: 'Type',
+  interface_decl: 'Type',
+  enum_decl: 'TSEnumName',
+  enum_member: 'TSEnumMemberName',
+  namespace_decl: 'TSModuleName',
+  fn_expr_name: 'FunctionName',
+  class_expr_name: 'ClassName',
+  type_param: 'Type',
+};
+
+/** The number es-parser gives each kind above, and the definition type by number. */
+function _readBindingKinds(names) {
+  const kinds = {};
+  for (const name in _DEF_TYPE_BY_KIND_NAME) {
+    kinds[name] = names.indexOf(name);
+    if (kinds[name] < 0) throw new Error(`ez: es-parser has no binding kind "${name}"`);
+  }
+  const defTypes = names.map(name => {
+    if (kinds[name] === undefined) throw new Error(`ez: no definition type for es-parser's binding kind "${name}"`);
+    return _DEF_TYPE_BY_KIND_NAME[name];
+  });
+  return { kinds, defTypes };
+}
+const { kinds: BINDING_KIND, defTypes: _DEF_TYPE_FROM_KIND } = _readBindingKinds(getBindingKindNames());
+const BK_FUNCTION_DECL = BINDING_KIND.function_decl;
+const BK_FUNCTION_DECL_ANNEX_B = BINDING_KIND.function_decl_annex_b;
+const BK_ENUM_MEMBER = BINDING_KIND.enum_member;
+const BK_PARAMETER = BINDING_KIND.parameter;
+const BK_IMPLICIT_GLOBAL = BINDING_KIND.implicit_global;
+const BK_FN_EXPR_NAME = BINDING_KIND.fn_expr_name;
+const BK_TYPE_PARAM = BINDING_KIND.type_param;
 // Definition.isVariableDefinition / .isTypeDefinition, mirroring
 // @typescript-eslint/scope-manager's per-DefinitionType getters. A value binding
 // is a variable def (catch params included — only-throw-error's allowRethrowing
 // filters defs by isVariableDefinition); pure type-space bindings are type defs.
-const _VAR_DEF_TYPES = new Set(['Variable','Parameter','CatchClause','FunctionName','ClassName','ImportBinding','TSEnumName','TSEnumMember','TSModuleName','ImplicitGlobalVariable']);
-const _TYPE_DEF_TYPES = new Set(['ClassName','ImportBinding','TSEnumName','TSEnumMember','TSModuleName','Type','TypeParameter']);
+const _VAR_DEF_TYPES = new Set(['Variable','Parameter','CatchClause','FunctionName','ClassName','ImportBinding','TSEnumName','TSEnumMemberName','TSModuleName','ImplicitGlobalVariable']);
+const _TYPE_DEF_TYPES = new Set(['ClassName','ImportBinding','TSEnumName','TSEnumMemberName','TSModuleName','Type']);
 const _SCOPE_KIND_NAMES = ['global','module','function','block','class','catch','switch','static_block','with','class-field-initializer',null/*elided*/,'function'/*arrow_function*/];
 let _tsServices = null;
 function tsServices() {
@@ -613,7 +660,7 @@ const _SCOPE_CREATING_TYPES = new Set([
   'Program', 'FunctionDeclaration', 'FunctionExpression',
   'ArrowFunctionExpression', 'ClassDeclaration', 'ClassExpression',
   'BlockStatement', 'SwitchStatement',
-  'ForStatement', 'ForInStatement', 'ForOfStatement',
+  'ForStatement', 'ForInStatement', 'ForOfStatement', 'TSEnumDeclaration',
 ]);
 
 // Apply JSON schema `default` values to rule options.
@@ -989,7 +1036,8 @@ function _findDefNode(declNode, defType) {
     }
     return declNode;
   }
-  if (defType === 'TSEnumName' || defType === 'TypeParameter') return declNode;
+  if (defType === 'TSEnumName') return declNode;
+  if (defType === 'TSEnumMemberName') return declNode.type === 'Identifier' ? declNode.parent : declNode;
   if (defType === 'TSModuleName') {
     let c = declNode.parent;
     while (c) {
@@ -1316,12 +1364,12 @@ const _varProto = {
   get isValueVariable() {
     const d = this.defs;
     const t = d.length > 0 ? d[0].type : undefined;
-    return t !== 'Type' && t !== 'TypeParameter';
+    return t !== 'Type';
   },
   get isTypeVariable() {
     const d = this.defs;
     const t = d.length > 0 ? d[0].type : undefined;
-    return t === 'Type' || t === 'TypeParameter';
+    return t === 'Type';
   },
   // writeable / eslintImplicitGlobalSetting are mutable (env-globals and
   // /*global*/ comment-directive logic overwrite them). Initialized as data
@@ -1621,14 +1669,22 @@ const _fenScopeProto = {
     this._fenInnerScope._ensureVarsSet();
     if (this._vars === null) { this._vars = []; this._set = new Map(); }
   },
-  // No-op: FEN scope has no refs of its own (refs live in `_fenInnerScope`).
-  // Provided so parent scopes' bubble-up loop can call this uniformly across
-  // every child. The own through arrays were initialized empty at construction.
-  _ensureRefsThrough() {},
+  // It has no references of its own, and only those to the function's name end here.
+  _ensureRefsThrough() {
+    if (this._throughResolved !== null) return;
+    const inner = this._fenInnerScope;
+    inner._ensureRefsThrough();
+    this._throughResolved = inner._throughResolved.filter(ref => ref.resolved?.scope !== this);
+    this._throughUnresolved = inner._throughUnresolved;
+  },
 };
 Object.defineProperties(_fenScopeProto, {
   variables:   { get() { this._ensureVarsSet(); return this._vars; }, configurable: true, enumerable: true },
   set:         { get() { this._ensureVarsSet(); return this._set;  }, configurable: true, enumerable: true },
+  through:     { get() {
+    this._ensureRefsThrough();
+    return this._through ??= [...this._throughResolved, ...this._throughUnresolved];
+  }, configurable: true, enumerable: true },
   childScopes: { get() { return [this._fenInnerScope]; }, configurable: true, enumerable: true },
 });
 
@@ -1676,6 +1732,7 @@ class SourceCode {
     // patch distinguish ez's services from a real @typescript-eslint/parser's.
     this.parserServices = _makeLightParserServices(this);
     _activeBuilder = this;
+    this._moveReferencesToLocalVars();
   }
 
   reset(ast, sourceText, sourceType, ecmaVersion) {
@@ -1706,6 +1763,7 @@ class SourceCode {
       this._eslintUsedBits = new Uint8Array(ast._semSymbolCount || 256);
     }
     _activeBuilder = this;
+    this._moveReferencesToLocalVars();
     this._tokenSkipList = null;
     this._jsxTextTokFlags = null;
     this._jsxGapRanges = undefined;
@@ -2733,14 +2791,27 @@ class SourceCode {
     const built = this._buildScope(scopeId);
     // @typescript-eslint/scope-manager creates a dedicated `tsEnum` scope for
     // each TSEnumDeclaration, nested under the scope that holds the enum's
-    // (possibly merged) name binding. es-parser doesn't emit an enum scope, so
-    // getScope(enumNode) returns the parent scope directly — one level too
-    // shallow. Rules like no-mixed-enums read `scope.upper.set` to find earlier
-    // merged declarations, so synthesize the intermediate scope here.
+    // (possibly merged) name binding. es-parser gives the enum node the scope
+    // around it, so getScope(enumNode) would be one level too shallow. Rules
+    // like no-mixed-enums read `scope.upper.set` to find earlier merged
+    // declarations, so synthesize the intermediate scope here.
     if (nodeIdx >= 0 && node.type === 'TSEnumDeclaration') {
       return this._buildTsEnumScope(nodeIdx, node, built);
     }
     return built;
+  }
+
+  /** The parser's scope with the members, by enum node. The scope itself does not name its node. */
+  _findEnumMemberScopes() {
+    const ast = this._ast;
+    const scopeIds = new Map();
+    if (!ast._symKinds) return scopeIds;
+    for (let symId = ast._symKinds.indexOf(BK_ENUM_MEMBER); symId >= 0; symId = ast._symKinds.indexOf(BK_ENUM_MEMBER, symId + 1)) {
+      let nodeIdx = ast._symDeclNodes[symId];
+      while (nodeIdx !== NONE && ast._nodeTags[nodeIdx] !== T.ts_enum_decl) nodeIdx = ast._parentData[nodeIdx];
+      if (nodeIdx !== NONE) scopeIds.set(nodeIdx, ast._symScopeIds[symId]);
+    }
+    return scopeIds;
   }
 
   // Synthetic `tsEnum` scope (see getScope). All backing arrays are
@@ -2755,6 +2826,7 @@ class SourceCode {
     if (!this._tsEnumScopeCache || this._tsEnumScopeCacheAst !== this._ast) {
       this._tsEnumScopeCache = new Map();
       this._tsEnumScopeCacheAst = this._ast;
+      this._enumMemberScopeIds = this._findEnumMemberScopes();
     }
     const cached = this._tsEnumScopeCache.get(nodeIdx);
     if (cached) return cached;
@@ -2781,6 +2853,12 @@ class SourceCode {
     scope._fenScope = null;
     scope._fenVarRef = null;
     scope.variableScope = upper ? (upper.variableScope || upper) : scope;
+    const memberScopeId = this._enumMemberScopeIds.get(nodeIdx);
+    if (memberScopeId !== undefined) {
+      const memberScope = this._buildScope(memberScopeId);
+      scope._vars = memberScope.variables;
+      scope._set = memberScope.set;
+    }
     this._tsEnumScopeCache.set(nodeIdx, scope);
     return scope;
   }
@@ -2928,6 +3006,77 @@ class SourceCode {
     const nodeIdx = ast._scopeNodeIds[scopeId];
     return nodeIdx !== NONE && ast._nodeTags[nodeIdx] === T.block_stmt
       && ast._parentData[nodeIdx] === ast._scopeNodeIds[parentId];
+  }
+
+  /** The symbol for the name of a function expression, which es-parser binds in the function's scope. */
+  _functionNameSymId(scopeId) {
+    const ast = this._ast;
+    if (!ast._symKinds || !ast._scopeBindCount) return NONE;
+    const start = ast._scopeBindStart[scopeId];
+    for (let i = start; i < start + ast._scopeBindCount[scopeId]; i++) {
+      const symId = ast._scopeSymIds ? ast._scopeSymIds[i] : i;
+      if (ast._symKinds[symId] === BK_FN_EXPR_NAME) return symId;
+    }
+    return NONE;
+  }
+
+  /**
+   * In `function b() { var b; b; }` es-parser resolves the references in the body
+   * to the function's name. Move them to the `var`. Those in the parameters stay.
+   */
+  _moveReferencesToLocalVars() {
+    const ast = this._ast;
+    if (ast._localVarRefsMoved) return;
+    ast._localVarRefsMoved = true;
+    const kinds = ast._symKinds;
+    if (!kinds || !ast._symRefBySym || !ast._scopeBindCount) return;
+    for (let nameId = kinds.indexOf(BK_FN_EXPR_NAME); nameId >= 0; nameId = kinds.indexOf(BK_FN_EXPR_NAME, nameId + 1)) {
+      const refStart = ast._symRefStarts[nameId], refEnd = ast._symRefEnds[nameId];
+      if (refStart === refEnd) continue;
+      const fnScopeId = ast._symScopeIds[nameId];
+      const bodyScopeId = this._functionBodyScopeId(fnScopeId);
+      if (bodyScopeId === NONE) continue;
+      const localId = this._symIdInScopes(ast._symName(nameId), nameId, fnScopeId, bodyScopeId);
+      if (localId === NONE) continue;
+      const inBody = refId => {
+        let scopeId = ast._refScopeIds[refId];
+        while (scopeId !== NONE && scopeId !== fnScopeId && scopeId !== bodyScopeId) scopeId = ast._scopeParents[scopeId];
+        return scopeId === bodyScopeId;
+      };
+      const refIds = ast._symRefBySym.subarray(refStart, refEnd);
+      const moved = refIds.filter(inBody);
+      if (moved.length === 0) continue;
+      if (!ast._ownsReferenceTables) {
+        // Views on the parse buffer until now.
+        ast._ownsReferenceTables = true;
+        for (const key of ["_refSymbolIds", "_symRefStarts", "_symRefEnds"]) ast[key] = ast[key].slice();
+      }
+      const local = ast._symRefBySym.subarray(ast._symRefStarts[localId], ast._symRefEnds[localId]);
+      const kept = refIds.filter(refId => !inBody(refId));
+      const all = ast._symRefBySym;
+      const lists = new Uint32Array(all.length + moved.length + local.length + kept.length);
+      lists.set(all);
+      lists.set([...local, ...moved].sort((a, b) => a - b), all.length);
+      lists.set(kept, all.length + local.length + moved.length);
+      ast._symRefBySym = lists;
+      ast._symRefStarts[localId] = all.length;
+      ast._symRefEnds[localId] = ast._symRefStarts[nameId] = all.length + local.length + moved.length;
+      ast._symRefEnds[nameId] = lists.length;
+      for (const refId of moved) ast._refSymbolIds[refId] = localId;
+    }
+  }
+
+  /** Another symbol called `name` in one of two scopes, or NONE. */
+  _symIdInScopes(name, exceptId, ...scopeIds) {
+    const ast = this._ast;
+    for (const scopeId of scopeIds) {
+      const start = ast._scopeBindStart[scopeId];
+      for (let i = start; i < start + ast._scopeBindCount[scopeId]; i++) {
+        const symId = ast._scopeSymIds ? ast._scopeSymIds[i] : i;
+        if (symId !== exceptId && ast._symName(symId) === name) return symId;
+      }
+    }
+    return NONE;
   }
 
   /** The scope of the function's body, for a function scope with a braced body. Else NONE. */
@@ -3078,14 +3227,9 @@ class SourceCode {
       fenScope._vars = null;
       fenScope._set = null;
       fenScope.references = [];
-      fenScope.through = [];
-      // Mirror the split-through arrays on the FEN scope so parent scopes'
-      // bubble-up loop reads `_throughUnresolved` directly without a method
-      // call (FEN scope has no `_ensureRefsThrough`). Always empty: a FEN
-      // wrapper scope contains no refs of its own — refs live in the inner
-      // body scope which sits below it.
-      fenScope._throughResolved = [];
-      fenScope._throughUnresolved = [];
+      fenScope._through = null;
+      fenScope._throughResolved = null;
+      fenScope._throughUnresolved = null;
 
       // Re-parent the body scope under the FEN wrapper, and expose the wrapper
       // to `_buildScopeChildren` so the parent's childScopes includes the FEN.
@@ -3242,7 +3386,7 @@ class SourceCode {
           for (let sj = 0; sj < bsc; sj++) {
             const rawSymId = _ssi[bss + sj];
             const bk = _smk[rawSymId];
-            if (bk !== 3 && bk !== 4) continue; // only FunctionName (fn_decl)
+            if (bk !== BK_FUNCTION_DECL && bk !== BK_FUNCTION_DECL_ANNEX_B) continue; // only FunctionName (fn_decl)
             if (set.has(ast._symName(rawSymId))) continue;
             const v = this._buildVariable(rawSymId);
             set.set(v.name, v);
@@ -3542,21 +3686,6 @@ class SourceCode {
       // crash when iterating references with null identifiers (e.g., implicit globals with no AST node).
       if (!ref.identifier) continue;
       references.push(ref);
-      // FEN (Function Expression Name) workaround: Zig binds the FEN symbol in
-      // the function's own scope (fn_expr_name, class_expr_name), but
-      // eslint-scope puts it in a synthetic parent FEN scope — so rules expect
-      // these refs in `through`. Zig's through CSR (computed from target==ref.scope)
-      // won't classify these as through, so patch here.
-      if (!hasZigThrough) continue;
-      const refSymId = _refSymbolIds[refId];
-      if (refSymId === NONE32) continue;
-      if (_symScopeIds[refSymId] !== scopeId) continue;
-      const symKind = ast._symKinds ? ast._symKinds[refSymId] : 0;
-      if ((symKind === BK_FN_EXPR_NAME || symKind === BK_CLASS_EXPR_NAME) && ast._scopeNodeIds) {
-        const scopeNodeTag = ast._nodeTags[ast._scopeNodeIds[scopeId]];
-        // FEN refs are resolved (to the FEN var) — go in the resolved bucket.
-        if (scopeNodeTag >= 63 && scopeNodeTag <= 66) throughResolved.push(ref);
-      }
     }
 
     // Through refs from Zig precomputed CSR — these are RESOLVED at some ancestor
@@ -3587,6 +3716,7 @@ class SourceCode {
     // JS may resolve them via scope.set injection (e.g. var hoisting, injected
     // globals). Handle via bubble-up from children's UNRESOLVED through.
     const set = scope.set; // triggers ensureVarsSet lazily
+    const resolvedHere = new Set();
     if (hasZigThrough) {
       // Own unresolved refs first
       for (const refId of ownRefIds) {
@@ -3610,34 +3740,21 @@ class SourceCode {
           const name = ref.identifier?.name;
           const variable = name ? set.get(name) : undefined;
           if (variable) {
-            if (ref.resolved === null) variable.references.push(ref);
+            if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
             ref.resolved = variable;
           } else if (ref.resolved === null) {
             throughUnresolved.push(ref);
           }
         }
       }
-      // FEN patch: eslint-scope puts fn_expr_name/class_expr_name in a synthetic parent
-      // "function-name" scope, so refs to them appear in the function body scope's `through`.
-      // Zig binds FEN symbols in the fn_expr scope itself, but the refs live in a child
-      // block scope. Scan child throughResolved for FEN refs resolved here and add to our
-      // throughResolved so no-loop-func's `isFunctionReferenced` check works.
-      if (ast._symKinds && _symScopeIds && ast._scopeNodeIds && ast._nodeTags) {
-        const fenNodeTag = ast._nodeTags[ast._scopeNodeIds[scopeId]];
-        if (fenNodeTag >= 63 && fenNodeTag <= 66) {
-          for (const child of childScopes) {
-            child._ensureRefsThrough();
-            const childResolved = child._throughResolved;
-            if (!childResolved) continue;
-            for (let k = 0; k < childResolved.length; k++) {
-              const ref = childResolved[k];
-              const refSymId = ref.resolved?._symId;
-              if (refSymId == null || refSymId === NONE32) continue;
-              if (_symScopeIds[refSymId] !== scopeId) continue;
-              const symKind = ast._symKinds[refSymId];
-              if (symKind === BK_FN_EXPR_NAME || symKind === BK_CLASS_EXPR_NAME) throughResolved.push(ref);
-            }
-          }
+      // es-parser binds the name of a function expression in the function's own
+      // scope. ESLint has a scope around it for the name, so every reference to
+      // the name, also from nested functions, goes through this one.
+      const nameSymId = scope._fenScope ? this._functionNameSymId(scopeId) : NONE;
+      if (nameSymId !== NONE) {
+        for (let j = ast._symRefStarts[nameSymId]; j < ast._symRefEnds[nameSymId]; j++) {
+          const ref = this._buildReference(ast._symRefBySym ? ast._symRefBySym[j] : j);
+          if (ref.identifier) throughResolved.push(ref);
         }
       }
     } else {
@@ -3649,7 +3766,7 @@ class SourceCode {
           const name = ref.identifier?.name;
           const variable = name ? set.get(name) : undefined;
           if (variable) {
-            if (ref.resolved === null) variable.references.push(ref);
+            if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
             ref.resolved = variable;
           } else {
             throughUnresolved.push(ref);
@@ -3669,11 +3786,16 @@ class SourceCode {
         const name = ref.identifier?.name;
         const variable = name ? set.get(name) : undefined;
         if (variable) {
-          if (ref.resolved === null) variable.references.push(ref);
+          if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
           ref.resolved = variable;
           throughUnresolved.splice(k, 1);
         }
       }
+    }
+
+    // Nested scopes came first above. ESLint lists references in source order.
+    for (const { references: refs } of resolvedHere) {
+      if (refs.length > 1) refs.sort((a, b) => a.identifier.range[0] - b.identifier.range[0]);
     }
 
     return [references, throughResolved, throughUnresolved];
@@ -3867,7 +3989,7 @@ class SourceCode {
           if (refKinds[refId] !== 5 /* type_read */) continue;
           const symId = refSymIds[refId];
           if (symId === NONE32) continue;
-          if (symKinds[symId] !== 6 /* parameter */) continue;
+          if (symKinds[symId] !== BK_PARAMETER) continue;
           const paramScopeId = symScopeIds[symId];
           if (paramScopeId === NONE32) continue;
           const refScopeId = refScopeIds[refId];
@@ -4048,8 +4170,9 @@ class SourceCode {
       if (local && local.type === 'Identifier') identNode = local;
     }
 
-    let defNode = _findDefNode(declNode, defType);
-    if ((defType === 'Type' || defType === 'TSEnumName' || defType === 'TSModuleName') && declNode.type !== 'Identifier') {
+    const isTypeParam = ast._symKinds !== null && ast._symKinds[symId] === BK_TYPE_PARAM;
+    let defNode = isTypeParam ? declNode : _findDefNode(declNode, defType);
+    if (!isTypeParam && (defType === 'Type' || defType === 'TSEnumName' || defType === 'TSModuleName') && declNode.type !== 'Identifier') {
       const tsId = declNode.id;
       if (tsId && tsId.type === 'Identifier') {
         tsId.parent = declNode;
@@ -4059,7 +4182,7 @@ class SourceCode {
     // For TypeParameter def nodes (TSTypeParameter), def.name should be the
     // synthetic Identifier node for the param name (just the name, not including
     // constraint/default), not the TSTypeParameter itself which has a wider range.
-    if (defType === 'TypeParameter' && declNode.type === 'TSTypeParameter') {
+    if (isTypeParam && declNode.type === 'TSTypeParameter') {
       const nameId = declNode.name;
       if (nameId && nameId.type === 'Identifier') {
         nameId.parent = declNode;
@@ -4088,10 +4211,10 @@ class SourceCode {
     const symScopeId = ast._symScopeIds ? ast._symScopeIds[symId] : NONE;
     if (symScopeId === undefined || symScopeId === NONE32) return this._stubScope();
     const scope = this._buildScope(symScopeId);
-    // Implicit globals (kind=10) must report scope.type='global' even when
+    // Implicit globals must report scope.type='global' even when
     // they live in a 'module' scope (single-scope module files). Wrapped via
     // Proxy so identity checks still work.
-    const isImplicitGlobal = ast._symKinds ? (ast._symKinds[symId] === 10) : ((flags16 & 0x2000) !== 0);
+    const isImplicitGlobal = ast._symKinds ? (ast._symKinds[symId] === BK_IMPLICIT_GLOBAL) : ((flags16 & 0x2000) !== 0);
     const _cg = this._configGlobals;
     return (isImplicitGlobal && scope.type !== 'global' && !(_cg && _cg[v.name] === 'off'))
       ? new Proxy(scope, { get(t, p) { return p === 'type' ? 'global' : Reflect.get(t, p); } })
@@ -6380,7 +6503,7 @@ const _handlerAnalysisCache = new Map();
 
 function _analyzeHandler(handler) {
   let src;
-  try { src = handler.toString(); } catch {
+  try { src = originalCallback(handler).toString(); } catch {
     return { cost: 2, isTrivial: false, ruleAccess: 'independent' };
   }
   let cached = _handlerAnalysisCache.get(src);
@@ -8501,8 +8624,8 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
     // `getTokensBetween(key, value)` to locate the `]` of computed keys; if
     // value.range starts at the method's `[` they get an empty between-range
     // and the fix crashes.
-    fnExpr._ast = ast;
-    fnExpr._i = methodNodeIdx;
+    setHidden(fnExpr, '_ast', ast);
+    setHidden(fnExpr, '_i', methodNodeIdx);
     // Synthesize onCodePathStart/End for object-literal shorthand methods that lack a Zig code path.
     // Class methods already have CFG entries (scope_open emitted by the parser); only synthesize
     // for object literal methods (type='Property') where no CFG code path was created.
@@ -8517,7 +8640,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
         catch (e) { context._reports.push({ ruleId: cpStartH[h].ruleId, message: `Plugin error: ${e.message}` }); }
       }
       // Stash the synthetic code path on the fnExpr so we can pop it on exit.
-      fnExpr._synthCp = synthCp;
+      setHidden(fnExpr, '_synthCp', synthCp);
     }
     if (hasDirectHandler) invokeHandlersWithNode(fnKey, fnExpr, methodNodeIdx);
     if (hasSelectorInterest) {
@@ -8562,7 +8685,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
           try { cpEndH[h]._state.inner(cpToEnd, fnExpr); }
           catch (e) { context._reports.push({ ruleId: cpEndH[h].ruleId, message: `Plugin error: ${e.message}` }); }
         }
-        fnExpr._synthCp = null;
+        setHidden(fnExpr, '_synthCp', null);
       }
     }
   }
@@ -8589,8 +8712,8 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
   // Fire the visitor(s) of a node's synthetic type-param wrapper(s). The wrapper
   // borrows the host's node index; its `.parent` is the host (set by the getter).
   function _fireTypeParamSynthVisitor(synthNode, hostIdx, hostNode, isExit, typeName) {
-    synthNode._ast = ast;
-    synthNode._i = hostIdx;
+    setHidden(synthNode, '_ast', ast);
+    setHidden(synthNode, '_i', hostIdx);
     if (synthNode.parent == null) synthNode.parent = hostNode;
     const key = isExit ? typeName + ':exit' : typeName;
     if (visitorMap.has(key)) invokeHandlersWithNode(key, synthNode, hostIdx);
@@ -9559,7 +9682,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
         if (_parentIdx !== NONE && (_parentIdx < ast.nodeCount) &&
             (nodeTags[_parentIdx] === T.ts_module_decl || nodeTags[_parentIdx] === T.ts_namespace_decl)) {
           const _mbNode = nodeView(ast, idx);
-          _mbNode._type = 'TSModuleBlock';
+          setHidden(_mbNode, '_type', 'TSModuleBlock');
           _invokeFused(_tsModuleBlockEnterH, _mbNode, idx, context);
         }
       }
@@ -9641,9 +9764,8 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
             const _keyNode = nodeView(ast, _apLhs);
             let _keyShadow = _propNode._shorthandKeyDefaultShadow;
             if (_keyShadow === undefined) {
-              _keyShadow = Object.create(_keyNode);
-              Object.defineProperty(_keyShadow, 'parent', { get() { return _propNode; }, configurable: true });
-              _propNode._shorthandKeyDefaultShadow = _keyShadow;
+              _keyShadow = _copyNode(_keyNode, _propNode);
+              setHidden(_propNode, '_shorthandKeyDefaultShadow', _keyShadow);
             }
             const _identEnterH = visitorMap.get('Identifier');
             if (_identEnterH) _invokeFused(_identEnterH, _keyShadow, _apLhs, context);
@@ -9671,12 +9793,11 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
                                method: false, shorthand: true, computed: false,
                                start: _apNode.start, end: _apNode.end,
                                range: _apNode.range, loc: _apNode.loc, parent: _opNode };
-                _apNode._objectPatternSynthProp = _synthProp;
+                setHidden(_apNode, '_objectPatternSynthProp', _synthProp);
               }
-              _keyShadow = Object.create(_keyNode);
-              Object.defineProperty(_keyShadow, 'parent', { get() { return _synthProp; }, configurable: true });
+              _keyShadow = _copyNode(_keyNode, _synthProp);
               _synthProp.key = _keyShadow;
-              _apNode._assignTargetSynthKey = _keyShadow;
+              setHidden(_apNode, '_assignTargetSynthKey', _keyShadow);
             }
             const _identEnterH = visitorMap.get('Identifier');
             if (_identEnterH) _invokeFused(_identEnterH, _keyShadow, _apLhs, context);
@@ -9735,13 +9856,11 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
           // Create and cache the shadow + parentWrapper on the property node object
           let _shadow = _propNode._shorthandShadow;
           if (_shadow === undefined) {
-            const _parentWrapper = Object.create(_propNode);
-            _shadow = Object.create(_realNode);
-            // Override shadow.parent to return the wrapper
-            Object.defineProperty(_shadow, 'parent', { get() { return _parentWrapper; }, configurable: true });
-            // Override wrapper.value to return the shadow (wrapper.key still delegates to propNode.key = realNode)
+            const _parentWrapper = _copyNode(_propNode, _propNode.parent);
+            _shadow = _copyNode(_realNode, _parentWrapper);
+            // wrapper.key still is the real node.
             Object.defineProperty(_parentWrapper, 'value', { get() { return _shadow; }, configurable: true });
-            _propNode._shorthandShadow = _shadow;
+            setHidden(_propNode, '_shorthandShadow', _shadow);
           }
           const _identEnterH = visitorMap.get('Identifier');
           const _identExitH = visitorMap.get('Identifier:exit');
@@ -9844,7 +9963,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
         if (_parentIdx !== NONE && (_parentIdx < ast.nodeCount) &&
             (nodeTags[_parentIdx] === T.ts_module_decl || nodeTags[_parentIdx] === T.ts_namespace_decl)) {
           const _mbNode2 = nodeView(ast, idx);
-          if (!_mbNode2._type) _mbNode2._type = 'TSModuleBlock';
+          if (!_mbNode2._type) setHidden(_mbNode2, '_type', 'TSModuleBlock');
           _invokeFused(_tsModuleBlockExitH, _mbNode2, idx, context);
         }
       }
@@ -10277,6 +10396,8 @@ module.exports = {
   // The type-facade allowlist (mutable) — the facade audit harness adds the full
   // type-aware universe to it to measure every rule against the oracle at once.
   _TYPE_FACADE_RULES,
+  // For tests.
+  _classifyRuleAccess, _readBindingKinds,
   computeGlobals,
   applyDisableDirectives,
   DEFAULT_ERROR_BUDGET,
