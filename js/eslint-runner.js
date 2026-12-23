@@ -5763,8 +5763,7 @@ class RuleContext {
     this.parserPath = '@typescript-eslint/parser';
     const lo = options.languageOptions;
     this._applyLanguageOptions(lo, options.globalReturn);
-    const ruleSourceType = options.ruleSourceType ?? options.sourceType;
-    if (ruleSourceType) this.languageOptions.sourceType = ruleSourceType;
+    if (options.sourceType) this.languageOptions.sourceType = options.sourceType;
     if (options.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(options.ecmaVersion);
     const effectiveSrcType = options.sourceType || lo?.sourceType;
     const effectiveEcmaVer = options.ecmaVersion || lo?.ecmaVersion;
@@ -5844,8 +5843,7 @@ class RuleContext {
     // leakage (e.g. ecmaFeatures.impliedStrict from one case bleeding into the next).
     this.languageOptions.parserOptions = { ecmaFeatures: { jsx: true } };
     this._applyLanguageOptions(lo, options.globalReturn);
-    const ruleSourceType = options.ruleSourceType ?? options.sourceType;
-    if (ruleSourceType) this.languageOptions.sourceType = ruleSourceType;
+    if (options.sourceType) this.languageOptions.sourceType = options.sourceType;
     if (options.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(options.ecmaVersion);
     this.settings = options.settings || {};
   }
@@ -10282,7 +10280,7 @@ let _nodeCachePoolUsed = 0;
 function runPlugins(ast, plugins, options = {}) {
   const {
     filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget,
-    sourceType, ruleSourceType, globalReturn, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {},
+    sourceType, globalReturn, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {},
   } = options;
   // Tri-state, computed from the caller's ORIGINAL options (before the `{}`
   // default above): `undefined` when no languageOptions were passed (CLI / LSP
@@ -10343,7 +10341,7 @@ function runPlugins(ast, plugins, options = {}) {
 
   // Items 4+5: Reuse master RuleContext; stable prototype for cached perRuleCtxs.
   const contextOptions = {
-    parserServices, errorBudget, sourceType, ruleSourceType, globalReturn, ecmaVersion,
+    parserServices, errorBudget, sourceType, globalReturn, ecmaVersion,
     envGlobals, settings, languageOptions, typeInfoRequested,
   };
   let context;

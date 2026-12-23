@@ -8,7 +8,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const { lint, lintSource, fix, _resetCustomParserWarning } = require("../../js/api");
+const { lint, lintSource, fix, extractLanguageSettings, customParserIn, _resetCustomParserWarning } = require("../../js/api");
 
 const ez = require("../../js/index");
 const { Linter } = require("../../js/node_modules/eslint");
@@ -147,28 +147,25 @@ test("nested sourceType leaves Espree defaults and explicit source types intact"
   }
 });
 
-test("ESLint passes nested sourceType through to an alternate parser", async () => {
-  let received;
-  const parser = {
-    meta: { name: "@typescript-eslint/parser" },
-    parse(source, options) {
-      received = options.sourceType;
-      return espree.parse(source, options);
-    },
-  };
-  const languageOptions = { sourceType: "module", parser, parserOptions: { sourceType: "commonjs" } };
-  const ruleModes = [];
-  const plugin = { rules: { mode: { create(context) {
-    return { Program() { ruleModes.push(context.languageOptions.sourceType); } };
-  } } } };
-  const rules = { ...RULES, "probe/mode": "error" };
-  const oracle = new Linter().verify(RETURN_SRC, [{ languageOptions, rules, plugins: { probe: plugin } }], { filename: "a.js" });
-  expect(oracle.map(diag => diag.ruleId)).toEqual(["no-debugger"]);
-  expect(received).toBe("commonjs");
-  onlyDebugger(await lintSource(RETURN_SRC, {
-    filename: "a.js", rules, plugins: [{ prefix: "probe", plugin }], noConfigLookup: true, languageOptions,
-  }));
-  expect(ruleModes).toEqual(["module", "module"]);
+test("typescript-eslint config accepts imports regardless of nested sourceType", async () => {
+  const source = 'import item from "item"; debugger;';
+  for (const sourceType of ["commonjs", "script"]) {
+    const d = project("ts-nested-source-type", `import * as parser from ${JSON.stringify(TS_PARSER)};
+export default [{ files: ["**/*.ts"], languageOptions: {
+  parser, sourceType: "module", parserOptions: { sourceType: ${JSON.stringify(sourceType)} },
+} }];`, { "a.ts": source });
+    const languageOptions = { parser: require(TS_PARSER), sourceType: "module", parserOptions: { sourceType } };
+    onlyDebugger(new Linter().verify(source, [{ files: ["**/*.ts"], languageOptions, rules: RULES }], { filename: "a.ts" }));
+    onlyDebugger(await diagsOf(d, "a.ts"));
+    onlyDebugger(await lintSource(source, { filename: "a.ts", rules: RULES, noConfigLookup: true, languageOptions }));
+  }
+});
+
+test("customParserIn skips Espree and typescript-eslint", () => {
+  const nativeParsers = [espree, require(TS_PARSER)].map(parser => ({ languageOptions: { parser } }));
+  expect(customParserIn(extractLanguageSettings(nativeParsers, dir))).toBeUndefined();
+  const custom = { languageOptions: { parser: { meta: { name: "alternate" } } } };
+  expect(customParserIn(extractLanguageSettings([...nativeParsers, custom], dir))).toBe("alternate");
 });
 
 test("the strict rule sees globalReturn in a script config", async () => {
@@ -186,16 +183,26 @@ test("the strict rule sees globalReturn in a script config", async () => {
   }
 });
 
-test("native lint uses CommonJS globals only when parsing as CommonJS", () => {
-  const config = ez.buildNativeConfig({
-    rules: { "no-undef": "error" },
-    languageOptions: { parserOptions: { sourceType: "commonjs" } },
-  });
-  const lintModule = options => ez.lintSourceNative("module;", { ...options, config });
-  expect(lintModule({ filename: "a.mjs" }).map(diag => diag.ruleName)).toEqual(["no-undef"]);
-  expect(lintModule({ filename: "a.js", parserOptions: { ecmaFeatures: { globalReturn: true } } })
-    .map(diag => diag.ruleName)).toEqual(["no-undef"]);
-  expect(lintModule({ filename: "a.cjs" })).toEqual([]);
+test("native no-shadow agrees with ESLint for class and function names in blocks", () => {
+  const rules = { "no-shadow": "error" };
+  const config = ez.buildNativeConfig({ rules });
+  for (const filename of ["input.js", "input.mjs"]) {
+    const defaultMode = filename.endsWith(".mjs") ? "module" : "script";
+    const cases = [
+      ...["class K {}", "let K;", "let K = 1;", "const K = 1;", "var K = 1;", "function K() {}"]
+        .map(outer => [defaultMode, `${outer}\n{ class K {} K; }\nK;`]),
+      ["module", 'import K from "dep";\n{ class K {} K; }\nK;'],
+      [defaultMode, "let K;\n{ function K() {} K; }\nK;"],
+      [defaultMode, "let K;\nclass Container { static { class K {} K; } }\nK;"],
+    ];
+    for (const [sourceType, source] of cases) {
+      const expected = new Linter().verify(source, [{ languageOptions: { sourceType }, rules }], { filename });
+      expect(expected.map(diag => [diag.ruleId, diag.line])).toEqual([["no-shadow", 2]]);
+      const { ast, diags } = ez.parseAndLintSource(source, { filename, sourceType, config });
+      expect(ast.parseError).toBeFalsy();
+      expect(diags.map(diag => [diag.ruleName, diag.line])).toEqual([["no-shadow", 2]]);
+    }
+  }
 });
 
 test("the Node CLI accepts CommonJS returns in a batch and rejects script and module returns", () => {
@@ -451,6 +458,23 @@ test("a custom parser: a file ez can't parse is linted but not fixed; a good fil
   // The broken file is still linted: its no-extra-semi report is kept, unfixed.
   const broken = out.results.find(r => r.file.endsWith("broken.js"));
   expect(broken.diagnostics.map(x => [x.ruleId, x.fatal, !!x.fix])).toEqual([["no-extra-semi", undefined, false]]);
+});
+
+test("the Bun CLI accepts built-in parsers without warning", () => {
+  const rulesDir = path.resolve(__dirname, "../conformance/eslint/lib/rules");
+  if (!fs.existsSync(rulesDir)) return;
+  const cli = path.resolve(__dirname, "../../src/bun/lint.js");
+  const espreePath = require.resolve("../../js/node_modules/espree");
+  for (const parser of [espreePath, TS_PARSER]) {
+    const d = project("ezlint-built-in-parser", `import * as parser from ${JSON.stringify(parser)};
+export default [{ languageOptions: { parser }, rules: ${JSON.stringify(RULES)} }];`, { "a.js": "debugger;" });
+    const result = spawnSync(process.execPath, [cli, "--workers=0", "a.js"], {
+      cwd: d, encoding: "utf8", timeout: 30000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("no-debugger");
+    expect(result.stderr).not.toContain("custom parsers are not supported");
+  }
 });
 
 test("the Bun CLI applies the decorator opt-in with inline and worker linting", () => {

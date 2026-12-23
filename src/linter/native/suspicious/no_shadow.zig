@@ -419,7 +419,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const outer_decl = syms.getDeclNode(outer);
         if (outer_decl == .none and !outer_is_global) continue;
 
-        // Skip class_expr_name that shadows the same class's outer class_decl binding.
+        // A class's inner and outer bindings do not shadow one another.
         if (isSameClassBinding(ctx, inner_decl, inner_kind, outer_decl, outer_kind)) continue;
 
         // isFunctionNameInitializerException
@@ -440,9 +440,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             if (isInTypeLevelFunctionScope(ctx, scopes, inner_scope)) continue;
         }
 
-        // isExternalDeclarationMerging
-        if (inner_kind == .namespace_decl or inner_kind == .class_decl or
-            inner_kind == .function_decl or inner_kind == .function_decl_annex_b)
+        // External declaration merging does not apply to declarations in blocks.
+        if (inner_scope_kind != .block and (inner_kind == .namespace_decl or inner_kind == .class_decl or
+            inner_kind == .function_decl or inner_kind == .function_decl_annex_b))
         {
             const parent_of_inner = scopes.parent(inner_scope);
             if (parent_of_inner.isValid()) {
