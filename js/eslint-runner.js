@@ -1664,8 +1664,8 @@ Object.defineProperties(_scopeProto, {
 /**
  * The references that are not to a parameter like `a` in `{ a = 1 }`, for which
  * es-parser has no binding, except in function declarations. Without this they
- * would look like undefined globals. It can go once ez uses an es-parser with
- * these bindings (es-parser #144).
+ * would look like undefined globals. Types of the same name stay. It can go
+ * once ez uses an es-parser with these bindings (es-parser #144).
  */
 function _withoutUnboundParams(refs, fn) {
   if (refs.length === 0 || !fn?.params?.length) return refs;
@@ -1684,7 +1684,7 @@ function _withoutUnboundParams(refs, fn) {
     }
   };
   fn.params.forEach(visit);
-  return names === null ? refs : refs.filter(ref => !names.has(ref.identifier?.name));
+  return names === null ? refs : refs.filter(ref => ref.isTypeReference || !names.has(ref.identifier?.name));
 }
 
 const _fenScopeProto = {

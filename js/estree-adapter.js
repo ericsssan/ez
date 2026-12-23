@@ -1295,10 +1295,11 @@ function _hasWordBefore(node, word) {
   return false;
 }
 
-const _DECORATED_TAGS = new Set([
+const _MEMBER_TAGS = new Set([
   T.method_def, T.computed_method_def, T.property_def, T.computed_property_def, T.getter_def, T.setter_def,
-  T.computed_getter_def, T.computed_setter_def, T.constructor_def, T.class_decl, T.class_expr, T.ts_parameter_property,
+  T.computed_getter_def, T.computed_setter_def, T.constructor_def,
 ]);
+const _DECORATED_TAGS = new Set([..._MEMBER_TAGS, T.class_decl, T.class_expr, T.ts_parameter_property]);
 // These are decorated as the parameter of a method only.
 const _DECORATED_PARAM_TAGS = new Set([
   T.identifier, T.binding_ident, T.object_pattern, T.array_pattern, T.assignment_pattern, T.rest_element,
@@ -1337,7 +1338,7 @@ function _decoratorSpans(ast, mainToken, isParam) {
     if (at !== undefined) {
       spans.push([at, last]);
       last = at - 1;
-    } else if (!isParam && _WORDS_AFTER_DECORATORS.has(_tokenText(ast, last))) {
+    } else if (!isParam && _WORDS_AFTER_DECORATORS.has(_tokenText(ast, last)) && !_memberNames(ast).has(last)) {
       last--;
       words++;
     } else break;
@@ -1345,6 +1346,16 @@ function _decoratorSpans(ast, mainToken, isParam) {
   // The key of a class member also follows the member's decorators.
   if (isParam && ast._tokTags[last] !== TOK_L_PAREN && ast._tokTags[last] !== TOK_COMMA) return [];
   return spans.reverse();
+}
+
+/** The name tokens of the class members. In `@a default` a line before `@b c` the word is a field, not a modifier. */
+function _memberNames(ast) {
+  if (ast._memberNameTokens) return ast._memberNameTokens;
+  const names = new Set();
+  for (let i = 0; i < ast.nodeCount; i++) {
+    if (_MEMBER_TAGS.has(ast._nodeTags[i])) names.add(ast._mainTokens[i]);
+  }
+  return ast._memberNameTokens = names;
 }
 
 /** The `@` token of each decorator in the file, by the decorator's last token. */
@@ -1441,9 +1452,21 @@ function _moveDecoratedStarts(ast) {
     const spans = _decoratorSpans(ast, mainToken, false);
     // The class in `@d export class K {}` starts after `export`.
     if (spans.length === 0 || ast._tokTags.subarray(spans.at(-1)[1], mainToken).includes(TOK_KW_EXPORT)) continue;
-    const start = ast._tokStarts[spans[0][0]];
-    if (start < ast._nodeStartPosArr[i]) ast._nodeStartPosArr[i] = start;
+    const first = spans[0][0];
+    const start = ast._tokStarts[first];
+    // js_buffer.zig also takes a field called `async` or `accessor` right before for a modifier.
+    if (start < ast._nodeStartPosArr[i] || _memberNames(ast).has(first - 1)) ast._nodeStartPosArr[i] = start;
   }
+}
+
+/** After a syntax error the parser can put a member inside its own decorator. */
+function _isInside(node, ancestor) {
+  const parents = node._ast._parentData;
+  if (!parents) return false;
+  for (let i = node._i, n = parents.length; i !== NONE && n > 0; i = parents[i], n--) {
+    if (i === ancestor._i) return true;
+  }
+  return false;
 }
 
 function _decorator(node, at, last) {
@@ -1459,7 +1482,7 @@ function _decorator(node, at, last) {
     type: "Decorator", start, end, range: [start, end], expression,
     loc: { start: position(start), end: position(end) }, parent: node,
   };
-  if (expression) expression._parent = decorator;
+  if (expression && !_isInside(node, expression)) expression._parent = decorator;
   return decorator;
 }
 

@@ -499,6 +499,55 @@ describe("what the rule reads", () => {
   // es-parser splits the last token wrongly in `@d<A<B>>()`. Its text is ">(".
   test.todo("decorators with type arguments that end in >>");
 
+  test("decorators in a file with a syntax error make no parent cycle", () => {
+    const { depths, linted } = inChild(`
+      const { nodeView } = req("./estree-adapter");
+      const depths = input.map(source => {
+        const ast = parseSource(source, { filename: "a.ts" });
+        getTagNames();
+        for (let i = 1; i < ast.nodeCount; i++) nodeView(ast, i)?.decorators;
+        let longest = 0;
+        for (let i = 1; i < ast.nodeCount; i++) {
+          let depth = 0;
+          for (let n = nodeView(ast, i); n && depth < 1000; n = n.parent) depth++;
+          longest = Math.max(longest, depth);
+        }
+        return longest;
+      });
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      console.error = process.stderr.write = () => true; // ez warns that it does not use the parser
+      await lintSource(input[0], { noConfigLookup: true, filename: "a.ts", plugins: [{ prefix: "@typescript-eslint", plugin: { rules } }],
+        languageOptions: { parser: { ...tsParser, meta: { name: "@babel/eslint-parser" } } },
+        rules: { "@typescript-eslint/explicit-member-accessibility": "error", "no-loop-func": "error", "no-shadow": "error" } });
+      print({ depths, linted: true });`, ["class S{@c w(){}", "class S { @c w() { x = { } }", "@@d class A {}", "class S { @c w() {} }"]);
+    for (const longest of depths) expect(longest).toBeLessThan(1000);
+    expect(linted).toBe(true);
+  }, TEST_TIMEOUT);
+
+  // es-parser rejects the other modifiers here. For typescript-eslint `default` is a modifier of `name`.
+  for (const field of ["default", "async", "accessor"]) {
+    test(`a decorated field called ${field} is not a modifier of the next one`, () => {
+      const source = `class A {\n  @Prop() ${field}\n  @Prop() name: string\n}`;
+      const { members, reports } = inChild(`
+        const { builtinRules } = req("eslint/use-at-your-own-risk");
+        let members;
+        const inspect = { meta: { name: "test/inspect" }, create: () => ({ ClassBody(node) {
+          members = node.body.map(m => [m.key.name, m.range, m.decorators.map(d => d.range)]);
+        } }) };
+        const rule = builtinRules.get("lines-between-class-members");
+        const options = { filename: "a.ts", tagNames: getTagNames() };
+        runPlugins(parseSource(input, options), [inspect], options);
+        const found = runPlugins(parseSource(input, options), [{ meta: { ...rule.meta, name: "lines-between-class-members" }, create: rule.create }], options);
+        print({ members, reports: (found.reports ?? found).map(m => m.message) });`, source);
+      const second = source.lastIndexOf("@");
+      expect(members).toEqual([
+        [field, [12, 20 + field.length], [[12, 19]]],
+        ["name", [second, second + 20], [[second, second + 7]]],
+      ]);
+      expect(reports).toEqual(["Expected blank line between class members."]);
+    }, TEST_TIMEOUT);
+  }
+
   test("the type annotation of a pattern is its own", () => {
     const { ez, eslint } = inChild(`
       print(inspectBoth(input, "a.tsx", (program, sourceCode) => program.body.flatMap(node =>
@@ -616,6 +665,17 @@ describe("what the rule reads", () => {
       const visitors = completeVisitorNodes({ A(node) { node.eslintUsed = true; }, B(node) { return node.references; }, C() {} }, {});
       print(["A", "B", "C"].map(key => _classifyRuleAccess(visitors[key])));`, null);
     expect(access).toEqual(["writer", "reader", "independent"]);
+  }, TEST_TIMEOUT);
+});
+
+describe("a parameter name without a binding", () => {
+  test("no-undef reports a type of the same name", () => {
+    const { ez, eslint } = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      print(reportsOfBoth(input, "a.ts", "", { "no-undef": builtinRules.get("no-undef") }));`,
+    "(({ T = 1 }: { T: T }) => { let x: T; T; })");
+    expect(ez).toEqual(eslint);
+    expect(ez.length).toBe(2);
   }, TEST_TIMEOUT);
 });
 
