@@ -19,6 +19,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).
+- A rule whose `create()` throws, returns no visitors or reports by itself for
+  one file is called again for the next one, so its reports there are no longer
+  lost. This affected `@typescript-eslint/no-useless-empty-export`,
+  `@typescript-eslint/naming-convention` and the React Compiler rules (#98).
+- A parent type check at the start of a rule callback is no longer read from the
+  first file and applied to the callbacks of later files. Callbacks that check
+  for a parent ez did not expect, or that report before the check, now run
+  too (#100).
 - CommonJS files accept top-level `return` in the CLI and JavaScript API.
   The es-parser update also fixes false parse errors for function expressions
   named `get`, trailing hyphens after Unicode regex class escapes,

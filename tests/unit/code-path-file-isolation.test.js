@@ -84,15 +84,32 @@ test("the JavaScript versions of all bundled code-path rules agree too", async (
 });
 
 test("a throwing code-path rule leaves later files unaffected", async () => {
+  const rules = {
+    throwing: {
+      create(context) {
+        let functions = 0;
+        return {
+          onCodePathStart(codePath) {
+            if (codePath.origin !== "function") return;
+            functions++;
+            if (context.sourceCode.text.startsWith("boom")) throw new Error("callback failed");
+          },
+          "Program:exit"(node) { context.report({ node, message: `${functions} functions` }); },
+        };
+      },
+    },
+  };
   await checkFileOrders([
-    ["a.tsx", fs.readFileSync(path.join(__dirname, "../../bench/fixtures/app-render.tsx"), "utf8")],
+    ["a.js", "boom; function f() {}\n"],
     ["b.js", "function f(a) { let x = 1; x = 2; return a; }\n"],
-    ["c.mjs", "export function g() { return 1; }\n"],
-  ], ["no-useless-assignment", "consistent-return", "no-useless-return"], ([throwing, ...clean]) => {
-    expect(throwing.filter(d => d.message.startsWith("Plugin error:")).map(d => d.ruleId))
-      .toEqual(["no-useless-assignment"]);
-    expect(clean).toEqual([[], []]);
-  });
+    ["c.mjs", "export function g() { return () => 1; }\n"],
+  ], ["test/throwing", "consistent-return", "no-useless-return"], groups => {
+    expect(groups.map(diagnostics => diagnostics.map(d => d.message).sort())).toEqual([
+      ["1 functions", "Plugin error: callback failed"],
+      ["1 functions"],
+      ["2 functions"],
+    ]);
+  }, [{ prefix: "test", plugin: { rules } }]);
 });
 
 test("synthetic body selector slots stay aligned with following rules", async () => {
