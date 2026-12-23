@@ -207,6 +207,34 @@ pub fn isModuleFile(path: []const u8) bool {
     return false;
 }
 
+/// Native CLI source type, with explicit config taking precedence over extensions.
+pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.Value, experimental_decorators: bool) @import("es_parser").Parser.ParseOptions {
+    const parser_options = jsonField(language_options, "parserOptions");
+    const source_type = sourceType(language_options);
+    const is_module = if (source_type) |st| st == .module else isModuleFile(path);
+    const is_commonjs = if (source_type) |st| st == .commonjs else std.mem.endsWith(u8, path, ".cjs");
+    const global_return = jsonField(jsonField(parser_options, "ecmaFeatures"), "globalReturn");
+    return .{
+        .language = Language.fromExtension(path) orelse .js,
+        .is_module = is_module,
+        .global_return = !is_module and (is_commonjs or (if (global_return) |flag| flag.* == .bool and flag.bool else false)),
+        .experimental_decorators = experimental_decorators,
+        .emit_events = true,
+    };
+}
+
+fn jsonField(value: ?*const std.json.Value, key: []const u8) ?*const std.json.Value {
+    const object = value orelse return null;
+    return if (object.* == .object) object.object.getPtr(key) else null;
+}
+
+const SourceType = enum { script, module, commonjs };
+
+fn sourceType(value: ?*const std.json.Value) ?SourceType {
+    const field = jsonField(value, "sourceType") orelse return null;
+    return if (field.* == .string) std.meta.stringToEnum(SourceType, field.string) else null;
+}
+
 /// Returns `true` if the directory name should always be skipped.
 fn shouldSkipDir(name: []const u8) bool {
     // Hidden directories (starting with '.').

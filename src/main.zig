@@ -309,12 +309,20 @@ pub fn main(init: std.process.Init) !void {
     };
     defer allocator.free(source);
 
-    // Detect language for all modes
-    const lang = Language.fromExtension(file_path) orelse .js;
+    var resolver = ConfigResolver.init(allocator);
+    defer resolver.deinit();
+    const config = if (no_config) null else if (config_path) |cp|
+        resolver.resolveFromPath(io, cp) catch |err| {
+            std.debug.print("ez: cannot load config '{s}': {}\n", .{ cp, err });
+            std.process.exit(2);
+        }
+    else
+        resolver.resolveForFile(io, file_path);
+    const parse_options = parseOptionsForFile(file_path, if (config) |cfg| cfg.language_options else null, experimental_decorators);
 
     // ── Dump tokens mode ─────────────────────────────────────
     if (dump_tokens) {
-        var lex_result = try Lexer.tokenizeWithOptions(allocator, source, lang, isModuleFile(file_path));
+        var lex_result = try Lexer.tokenizeWithOptions(allocator, source, parse_options.language, parse_options.is_module);
         defer lex_result.deinit(allocator);
         const tok_tags = lex_result.tokens.items(.tag);
         const tok_starts = lex_result.tokens.items(.start);
@@ -333,16 +341,10 @@ pub fn main(init: std.process.Init) !void {
 
     // ── Dump AST mode (default) ──────────────────────────────
     if (dump_ast) {
-        const is_module = isModuleFile(file_path);
-        var lex = try Lexer.tokenizeWithOptions(allocator, source, lang, is_module);
+        var lex = try Lexer.tokenizeWithOptions(allocator, source, parse_options.language, parse_options.is_module);
         defer lex.deinit(allocator);
 
-        var tree = try parser.Parser.parseWithOptions(allocator, source, lex.tokens.slice(), .{
-            .language = lang,
-            .is_module = is_module,
-            .experimental_decorators = experimental_decorators,
-            .emit_events = true,
-        });
+        var tree = try parser.Parser.parseWithOptions(allocator, source, lex.tokens.slice(), parse_options);
         defer tree.deinit(allocator);
 
         const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -429,20 +431,13 @@ fn lintSingleFile(
     };
     defer allocator.free(source);
 
-    // Detect language from file extension
-    const lang = Language.fromExtension(file_path) orelse .js;
-
-    const is_module = isModuleFile(file_path);
-    var lex_result = try Lexer.tokenizeWithOptions(allocator, source, lang, is_module);
+    const parse_options = parseOptionsForFile(file_path, if (config) |cfg| cfg.language_options else null, experimental_decorators);
+    const lang = parse_options.language;
+    var lex_result = try Lexer.tokenizeWithOptions(allocator, source, lang, parse_options.is_module);
     defer lex_result.deinit(allocator);
     var tokens = lex_result.tokens;
 
-    var tree = try parser.Parser.parseWithOptions(allocator, source, tokens.slice(), .{
-        .language = lang,
-        .is_module = is_module,
-        .experimental_decorators = experimental_decorators,
-        .emit_events = true,
-    });
+    var tree = try parser.Parser.parseWithOptions(allocator, source, tokens.slice(), parse_options);
     defer tree.deinit(allocator);
 
     const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -505,8 +500,7 @@ fn lintSingleFile(
 const json_diag = @import("cli/json_diag.zig");
 const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
-const isModuleFile = @import("cli/file_discovery.zig").isModuleFile;
-const Language = Token.Language;
+const parseOptionsForFile = @import("cli/file_discovery.zig").parseOptionsForFile;
 const isTokenChar = Token.isIdentChar;
 const Config = linter_root.config.Config;
 const ConfigResolver = linter_root.config_resolver.ConfigResolver;

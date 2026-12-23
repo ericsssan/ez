@@ -46,7 +46,6 @@
 //! per-stage CPU sharing.
 
 const std = @import("std");
-const isModuleFile = @import("file_discovery.zig").isModuleFile;
 const ParallelRunner = @import("parallel.zig").ParallelRunner;
 const FileResult = @import("parallel.zig").FileResult;
 const Io = std.Io;
@@ -226,21 +225,14 @@ fn handlePhase1Load(ctx: *PoolCtx, file_idx: u32) void {
 fn handlePhase2Parse(ctx: *PoolCtx, file_idx: u32) void {
     const state = &ctx.states[file_idx];
     const arena = state.arena.?.allocator();
-    const lang = Language.fromExtension(state.file_path) orelse .js;
-    const is_module = isModuleFile(state.file_path);
-
-    state.lex_result = Lexer.tokenizeWithOptions(arena, state.source, lang, is_module) catch {
+    const parse_options = ctx.runner.parseOptions(state.file_path);
+    state.lex_result = Lexer.tokenizeWithOptions(arena, state.source, parse_options.language, parse_options.is_module) catch {
         state.failure_msg = "tokenization failed";
         ctx.queue.push(.sem_and_rules, file_idx);
         return;
     };
 
-    state.tree = Parser.parseWithOptions(arena, state.source, state.lex_result.?.tokens.slice(), .{
-        .language = lang,
-        .is_module = is_module,
-        .experimental_decorators = ctx.runner.experimental_decorators,
-        .emit_events = true,
-    }) catch {
+    state.tree = Parser.parseWithOptions(arena, state.source, state.lex_result.?.tokens.slice(), parse_options) catch {
         state.failure_msg = "parsing failed";
         ctx.queue.push(.sem_and_rules, file_idx);
         return;

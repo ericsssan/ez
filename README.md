@@ -197,6 +197,17 @@ load, or a `--config` path that does not exist, is a run failure (exit 2) with
 the file named in the message. If no config file is found, ez lints with its
 default rules; ESLint 9 exits 2 in that case instead.
 
+CommonJS files allow top-level `return`. Set
+`languageOptions.sourceType: "commonjs"` in the lint config. Among file
+extensions, only `.cjs` defaults to CommonJS. Files with `sourceType: "script"`
+can opt in with `languageOptions.parserOptions.ecmaFeatures.globalReturn: true`.
+The native CLI reads the same settings from `ez.config.json` and treats `.js`
+files as scripts by default. Only `languageOptions.sourceType` sets the source
+type in config, and `parserOptions.sourceType` is ignored. JavaScript parse
+helpers take `sourceType` and `parserOptions.ecmaFeatures.globalReturn` directly
+in their options. For `.cts`, select `commonjs` explicitly when you need
+CommonJS parsing.
+
 ### Legacy TypeScript decorators
 
 To parse legacy TypeScript syntax such as constructor parameter decorators,

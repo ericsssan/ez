@@ -114,7 +114,7 @@ fn registerCtx(ctx: *TypeCtx) !usize {
     return g_handles.items.len;
 }
 
-fn openImpl(source_ptr: [*]const u8, source_len: u32, lang_val: u8, is_module: u8) !usize {
+fn openImpl(source_ptr: [*]const u8, source_len: u32, lang_val: u8, source_flags: u8) !usize {
     const gpa = std.heap.page_allocator;
     const ctx = try gpa.create(TypeCtx);
     errdefer gpa.destroy(ctx);
@@ -122,12 +122,12 @@ fn openImpl(source_ptr: [*]const u8, source_len: u32, lang_val: u8, is_module: u
     errdefer ctx.arena.deinit();
     const a = ctx.arena.allocator();
     const lang: Language = @enumFromInt(lang_val);
-    const mod = is_module != 0;
+    const mod = (source_flags & 1) != 0;
 
     const src = try a.dupe(u8, source_ptr[0..source_len]);
     var lex = try Lexer.tokenizeWithLanguage(a, src, lang);
     ctx.ast = try Parser.parseWithOptions(a, src, lex.tokens.slice(), .{
-        .language = lang, .is_module = mod, .emit_events = true,
+        .language = lang, .is_module = mod, .global_return = (source_flags & 2) != 0, .emit_events = true,
     });
     ctx.sem = try semantic.SemanticAnalyzer.analyzeWithOptions(a, &ctx.ast, .{
         .is_module = mod, .globals = &.{}, .build_parents = true,
@@ -137,10 +137,10 @@ fn openImpl(source_ptr: [*]const u8, source_len: u32, lang_val: u8, is_module: u
 }
 
 /// Open a type-query handle for `source`.  Returns a handle (>=1) or 0 on
-/// failure.  `lang_val` matches `token.Language`; `is_module` toggles module
-/// scope.  Caller must `ez_type_close`.
-pub export fn ez_type_open(source_ptr: [*]const u8, source_len: u32, lang_val: u8, is_module: u8) callconv(.c) usize {
-    return openImpl(source_ptr, source_len, lang_val, is_module) catch 0;
+/// failure. `lang_val` matches `token.Language`; source flags select module
+/// scope (bit 0) and global return (bit 1). Caller must `ez_type_close`.
+pub export fn ez_type_open(source_ptr: [*]const u8, source_len: u32, lang_val: u8, source_flags: u8) callconv(.c) usize {
+    return openImpl(source_ptr, source_len, lang_val, source_flags) catch 0;
 }
 
 fn openReuseImpl(gen: u32) !usize {

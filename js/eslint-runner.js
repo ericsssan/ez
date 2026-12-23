@@ -5762,13 +5762,13 @@ class RuleContext {
     // Satisfy ESLint v8 parserPath check used by getParserServices
     this.parserPath = '@typescript-eslint/parser';
     const lo = options.languageOptions;
-    this._applyLanguageOptions(lo);
+    this._applyLanguageOptions(lo, options.globalReturn);
     if (options.sourceType) this.languageOptions.sourceType = options.sourceType;
     if (options.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(options.ecmaVersion);
     const effectiveSrcType = options.sourceType || lo?.sourceType;
     const effectiveEcmaVer = options.ecmaVersion || lo?.ecmaVersion;
     const sc = new SourceCode(ast, sourceText, effectiveSrcType, effectiveEcmaVer, options.envGlobals, lo?.globals ?? null);
-    sc._globalReturn = !!(lo?.parserOptions?.ecmaFeatures?.globalReturn);
+    sc._globalReturn = !!(options.globalReturn ?? lo?.parserOptions?.ecmaFeatures?.globalReturn);
     sc._impliedStrict = !!(lo?.parserOptions?.ecmaFeatures?.impliedStrict);
     sc._typeInfoRequested = options.typeInfoRequested;
     this.sourceCode = sc;
@@ -5778,11 +5778,18 @@ class RuleContext {
     this._errorBudget = options.errorBudget || DEFAULT_ERROR_BUDGET;
   }
 
-  _applyLanguageOptions(lo) {
+  _applyLanguageOptions(lo, globalReturn) {
+    if (globalReturn !== undefined) {
+      const parserOptions = lo?.parserOptions;
+      this.languageOptions.parserOptions = {
+        ...this.languageOptions.parserOptions, ...parserOptions,
+        ecmaFeatures: { ...this.languageOptions.parserOptions.ecmaFeatures, ...parserOptions?.ecmaFeatures, globalReturn },
+      };
+    }
     if (!lo) return;
     if (lo.sourceType) this.languageOptions.sourceType = lo.sourceType;
     if (lo.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(lo.ecmaVersion);
-    if (lo.parserOptions) this.languageOptions.parserOptions = { ...this.languageOptions.parserOptions, ...lo.parserOptions };
+    if (lo.parserOptions && globalReturn === undefined) this.languageOptions.parserOptions = { ...this.languageOptions.parserOptions, ...lo.parserOptions };
     // Expose configured globals via context.languageOptions.globals so rules like
     // unicorn/isolated-functions that build allowedGlobals from this field work correctly.
     this.languageOptions.globals = lo.globals ?? null;
@@ -5814,7 +5821,7 @@ class RuleContext {
     this.sourceCode.reset(ast, sourceText, effectiveSrcType, effectiveEcmaVer);
     this.sourceCode._envGlobals = options.envGlobals !== undefined ? options.envGlobals : true;
     this.sourceCode._configGlobals = lo?.globals ?? null;
-    this.sourceCode._globalReturn = !!(lo?.parserOptions?.ecmaFeatures?.globalReturn);
+    this.sourceCode._globalReturn = !!(options.globalReturn ?? lo?.parserOptions?.ecmaFeatures?.globalReturn);
     this.sourceCode._impliedStrict = !!(lo?.parserOptions?.ecmaFeatures?.impliedStrict);
     // Whether the case actually requested full type information (a TS project /
     // projectService / program). Type-aware rules — @typescript-eslint AND
@@ -5835,7 +5842,7 @@ class RuleContext {
     // Reset parserOptions to baseline before applying case-specific options to prevent
     // leakage (e.g. ecmaFeatures.impliedStrict from one case bleeding into the next).
     this.languageOptions.parserOptions = { ecmaFeatures: { jsx: true } };
-    this._applyLanguageOptions(lo);
+    this._applyLanguageOptions(lo, options.globalReturn);
     if (options.sourceType) this.languageOptions.sourceType = options.sourceType;
     if (options.ecmaVersion) this.languageOptions.ecmaVersion = _normalizeEcmaVersion(options.ecmaVersion);
     this.settings = options.settings || {};
@@ -10271,7 +10278,10 @@ let _nodeCachePoolOwner = null;
 let _nodeCachePoolUsed = 0;
 
 function runPlugins(ast, plugins, options = {}) {
-  const { filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget, sourceType, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {} } = options;
+  const {
+    filename = "<input>", tagNames, ruleConfig = {}, ruleSeverities = null, errorBudget,
+    sourceType, globalReturn, ecmaVersion, envGlobals = true, settings = {}, languageOptions = {},
+  } = options;
   // Tri-state, computed from the caller's ORIGINAL options (before the `{}`
   // default above): `undefined` when no languageOptions were passed (CLI / LSP
   // through api.js) so the facade stays on for allowlisted rules, otherwise
@@ -10330,12 +10340,16 @@ function runPlugins(ast, plugins, options = {}) {
   // No JS-side lazy scans needed.
 
   // Items 4+5: Reuse master RuleContext; stable prototype for cached perRuleCtxs.
+  const contextOptions = {
+    parserServices, errorBudget, sourceType, globalReturn, ecmaVersion,
+    envGlobals, settings, languageOptions, typeInfoRequested,
+  };
   let context;
   if (_cachedContext) {
-    _cachedContext.reset(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
+    _cachedContext.reset(ast, filename, ast.source, contextOptions);
     context = _cachedContext;
   } else {
-    context = new RuleContext(ast, filename, ast.source, { parserServices, errorBudget, sourceType, ecmaVersion, envGlobals, settings, languageOptions, typeInfoRequested });
+    context = new RuleContext(ast, filename, ast.source, contextOptions);
     _cachedContext = context;
   }
   // Stash configured severities on the context so _execReport can stamp the right

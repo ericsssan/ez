@@ -228,7 +228,11 @@ function makeFacade(source, lang = "ts", isModule = true, parseGen = 0, ctx = nu
   // back to a fresh parse when the tagged parse isn't available (streaming/big
   // files, stale generation, or Node without the stash).
   let h = (parseGen && tf.openReuse) ? tf.openReuse(parseGen) : null;
-  if (!h) h = tf.open(source, lang, isModule);
+  if (!h) {
+    const sc = ctx?.sourceCode;
+    const globalReturn = !isModule && (sc?._sourceType === "commonjs" || sc?._globalReturn);
+    h = tf.open(source, lang, isModule, globalReturn);
+  }
   if (!h) return null;
 
   const typeCache = new Map(); // typeId → Type object
