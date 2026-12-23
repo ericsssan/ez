@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Rules that keep state per file, including plugin rules and code-path rules
+  such as `no-unreachable` and `consistent-return`, no longer reuse the first
+  file's state on later files in a multi-file run (#96, #17).
 - CommonJS files accept top-level `return` in the CLI and JavaScript API.
   The es-parser update also fixes false parse errors for function expressions
   named `get`, trailing hyphens after Unicode regex class escapes,

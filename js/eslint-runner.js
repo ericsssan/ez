@@ -6097,7 +6097,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         for (let r = 0; r < recipe.length; r++) {
           const step = recipe[r];
           if (step.sel) selIdx++;
-          else slotIdx += step.numSlots;
+          slotIdx += step.numSlots;
         }
         continue;
       }
@@ -6147,11 +6147,10 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         if (typeof handler !== 'function') { mismatch = true; break; }
         if (step.sel) {
           selectorSlots[selIdx++].handler = handler;
-        } else {
-          // numSlots >= 1 for union keys (e.g. "Foo, Bar:exit" → 2 slots with same handler)
-          for (let k = 0; k < step.numSlots; k++) {
-            handlerSlots[slotIdx++].handler._state.inner = handler;
-          }
+        }
+        // Union keys use one slot per type. Selectors use one per synthetic body type, usually none.
+        for (let k = 0; k < step.numSlots; k++) {
+          handlerSlots[slotIdx++].handler._state.inner = handler;
         }
       }
     }
@@ -6281,7 +6280,8 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         const slot = { selector, parsedSelector, isExit, handler, ruleId, _ruleIdx: pluginIdx, ruleMeta, ruleOptions };
         selectorSlots.push(slot);
         selectorHandlers.push(slot);
-        recipe.push({ visitorKey, sel: true, numSlots: 1 });
+        const step = { visitorKey, sel: true, numSlots: 0 };
+        recipe.push(step);
         // Synthetic body nodes (TSInterfaceBody, …) aren't real DFS tags, so the
         // selector engine never sees them — they fire only via a visitorMap key
         // lookup. A pure `:matches(A, B, C)` (no attributes/combinators) where a
@@ -6301,6 +6301,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
               safe._state.inner = handler;
               const mslot = { handler: safe, _state: safe._state, ruleId, _ruleIdx: pluginIdx, ruleMeta, ruleOptions };
               handlerSlots.push(mslot);
+              step.numSlots++;
               map.get(mapKey).push(mslot);
             }
           }
@@ -6608,6 +6609,18 @@ function _runItemsBare(inners, n, node) {
   for (let h = 0; h < n; h++) inners[h](node);
 }
 
+// The plan and slots survive between walks, but buildVisitorMap replaces the
+// visitor closures. Refresh each handler array on its first use in a walk.
+let _walkGeneration = 0;
+function _currentInners(slots) {
+  const inners = slots._inners ??= new Array(slots.length);
+  if (slots._innersGeneration !== _walkGeneration) {
+    for (let i = 0; i < slots.length; i++) inners[i] = slots[i]._state.inner;
+    slots._innersGeneration = _walkGeneration;
+  }
+  return inners;
+}
+
 function _invokeFused(desc, node, nodeIdx, context) {
   context._currentNodeIdx = nodeIdx;
   const skip = context._skipSet;
@@ -6619,18 +6632,7 @@ function _invokeFused(desc, node, nodeIdx, context) {
     // Non-fused array of slots — all slots have _state set; call _state.inner directly.
     const arr = desc;
     const n = arr.length;
-    // Pre-flatten the per-slot `_state.inner` into a parallel Function[] so
-    // the hot loop reads ONE property (`inners[h]`) instead of three
-    // (`arr[h]._state.inner`). _state.inner is stable per linter run —
-    // _buildPlan sets it once at plan-finalize time. Cache lazily on the
-    // descriptor; invalidates only on a fresh plan rebuild (which would
-    // produce a new `arr`).
-    let inners = arr._inners;
-    if (inners === undefined || inners.length !== n) {
-      inners = new Array(n);
-      for (let i = 0; i < n; i++) inners[i] = arr[i]._state.inner;
-      arr._inners = inners;
-    }
+    const inners = _currentInners(arr);
     if (!anySkipped) {
       // Hot loop is extracted into _runItemsBare (no per-iteration
       // try/catch). The outer try wraps the function call. On a rule
@@ -6659,14 +6661,7 @@ function _invokeFused(desc, node, nodeIdx, context) {
 
   const items = desc.items;
   const itemsLen = items.length;
-  // Pre-flatten inners on the items array (same trick as the non-fused
-  // branch above). One property read per call site instead of two.
-  let itemInners = items._inners;
-  if (itemInners === undefined || itemInners.length !== itemsLen) {
-    itemInners = new Array(itemsLen);
-    for (let i = 0; i < itemsLen; i++) itemInners[i] = items[i]._state.inner;
-    items._inners = itemInners;
-  }
+  const itemInners = _currentInners(items);
   const parentType = node.parent ? node.parent.type : null;
   let lastGuardKey = undefined;
   let lastGuardResult = false;
@@ -8309,6 +8304,7 @@ const _walkMethodDefTagSet = (() => {
  * Errors are caught per-handler so one failing plugin doesn't abort others.
  */
 function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
+  _walkGeneration++;
   const { map: visitorMap, selectorHandlers } = visitorMapResult;
   // Fast exit: no rules registered any visitors — nothing to dispatch.
   if (visitorMap.size === 0 && selectorHandlers.length === 0) {
