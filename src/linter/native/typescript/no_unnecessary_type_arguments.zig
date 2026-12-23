@@ -48,7 +48,8 @@ fn checkTypeRef(node: NodeIndex, ctx: *const LintContext) void {
     const main_tok = ctx.nodeMainToken(node);
     const name = ctx.tokenText(main_tok);
     const ctx_kind = useContext(node, ctx);
-    const defaults = findDeclTypeParamDefaultsForContext(name, ctx_kind, ctx) orelse return;
+    var defaults_buf: [16]TypeParamDefault = undefined;
+    const defaults = findDeclWithFilter(name, ctx_kind, &defaults_buf, ctx) orelse return;
     reportTrailingDefaults(args, defaults, ctx);
 }
 
@@ -111,16 +112,6 @@ fn extendsContext(pos: usize, src: []const u8) UseContext {
     return .any_context;
 }
 
-fn findDeclTypeParamDefaultsForContext(
-    name: []const u8,
-    use_ctx: UseContext,
-    ctx: *const LintContext,
-) ?[]const TypeParamDefault {
-    // For type_only contexts, only consider type declarations (interface,
-    // type alias).  For value_only, only class/function declarations.
-    return findDeclWithFilter(name, use_ctx, ctx);
-}
-
 /// `f<X, Y>` value position: parser wraps as ts_instantiation_expr.
 /// data.lhs = callee, data.rhs = extra index to SubRange of type args.
 fn checkInstantiation(node: NodeIndex, ctx: *const LintContext) void {
@@ -142,7 +133,8 @@ fn checkInstantiation(node: NodeIndex, ctx: *const LintContext) void {
     const name = ctx.tokenText(ctx.nodeMainToken(callee));
     // For instantiation expressions, we're in a value context.
     const ctx_kind: UseContext = .value_only;
-    const defaults = findDeclTypeParamDefaultsForContext(name, ctx_kind, ctx) orelse return;
+    var defaults_buf: [16]TypeParamDefault = undefined;
+    const defaults = findDeclWithFilter(name, ctx_kind, &defaults_buf, ctx) orelse return;
     reportTrailingDefaults(args, defaults, ctx);
 }
 
@@ -379,9 +371,6 @@ const TypeParamDefault = struct {
     text: []const u8,
 };
 
-fn findDeclTypeParamDefaults(name: []const u8, ctx: *const LintContext) ?[]const TypeParamDefault {
-    return findDeclWithFilter(name, .any_context, ctx);
-}
 
 fn declAcceptsContext(t: Node.Tag, use_ctx: UseContext) bool {
     return switch (use_ctx) {
@@ -404,13 +393,12 @@ fn declAcceptsContext(t: Node.Tag, use_ctx: UseContext) bool {
 /// nodes for matching fn/class/interface/type-alias decls.  When
 /// multiple declarations exist (decl merging), a slot has a default
 /// only if every declaration provides one; otherwise it's empty.
-fn findDeclWithFilter(name: []const u8, use_ctx: UseContext, ctx: *const LintContext) ?[]const TypeParamDefault {
+fn findDeclWithFilter(name: []const u8, use_ctx: UseContext, defaults_buf: *[16]TypeParamDefault, ctx: *const LintContext) ?[]const TypeParamDefault {
     // if (use_ctx == .any_context and nameHasNonTypeValueDecl(name, ctx)) return null;
     if (use_ctx == .value_only) {
-        if (constructSigDefaultsForName(name, ctx)) |defaults| return defaults;
+        if (constructSigDefaultsForName(name, defaults_buf, ctx)) |defaults| return defaults;
     }
     const total: u32 = @intCast(ctx.ast.nodes.len);
-    var defaults_buf: [16]TypeParamDefault = undefined;
     var slot_disabled: [16]bool = @splat(false);
     var defaults_len: usize = 0;
     var found_any = false;
@@ -454,9 +442,8 @@ fn findDeclWithFilter(name: []const u8, use_ctx: UseContext, ctx: *const LintCon
 
 /// For a value declaration `declare var X: { new <T = ...>(...): any };`
 /// return the type-param defaults of its first construct signature.
-fn constructSigDefaultsForName(name: []const u8, ctx: *const LintContext) ?[]const TypeParamDefault {
+fn constructSigDefaultsForName(name: []const u8, defaults_buf: *[16]TypeParamDefault, ctx: *const LintContext) ?[]const TypeParamDefault {
     const total: u32 = @intCast(ctx.ast.nodes.len);
-    var defaults_buf: [16]TypeParamDefault = undefined;
     var i: u32 = 0;
     while (i < total) : (i += 1) {
         const ni: NodeIndex = @enumFromInt(i);

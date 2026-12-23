@@ -27,6 +27,7 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - Native `--dump-ast` and `--dump-tokens` read `languageOptions`. An explicit
   `--config` file that cannot be loaded exits with status 2.
 - `no-shadow` no longer reports a class name as shadowing itself.
+- Fix an intermittent crash in `no-unnecessary-type-arguments`.
 - A config file that fails to load (a syntax error, a missing import, a
   throw) is now a fatal error naming the file, and `ez lint` / `ez check` exit
   2, as ESLint does. Before, ez silently used the default rules and could exit
