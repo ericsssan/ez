@@ -6090,7 +6090,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         for (let r = 0; r < recipe.length; r++) {
           const step = recipe[r];
           if (step.sel) selIdx++;
-          else slotIdx += step.numSlots;
+          slotIdx += step.numSlots;
         }
         continue;
       }
@@ -6140,11 +6140,10 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         if (typeof handler !== 'function') { mismatch = true; break; }
         if (step.sel) {
           selectorSlots[selIdx++].handler = handler;
-        } else {
-          // numSlots >= 1 for union keys (e.g. "Foo, Bar:exit" → 2 slots with same handler)
-          for (let k = 0; k < step.numSlots; k++) {
-            handlerSlots[slotIdx++].handler._state.inner = handler;
-          }
+        }
+        // Union keys use one slot per type. Selectors use one per synthetic body type, usually none.
+        for (let k = 0; k < step.numSlots; k++) {
+          handlerSlots[slotIdx++].handler._state.inner = handler;
         }
       }
     }
@@ -6274,7 +6273,8 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
         const slot = { selector, parsedSelector, isExit, handler, ruleId, _ruleIdx: pluginIdx, ruleMeta, ruleOptions };
         selectorSlots.push(slot);
         selectorHandlers.push(slot);
-        recipe.push({ visitorKey, sel: true, numSlots: 1 });
+        const step = { visitorKey, sel: true, numSlots: 0 };
+        recipe.push(step);
         // Synthetic body nodes (TSInterfaceBody, …) aren't real DFS tags, so the
         // selector engine never sees them — they fire only via a visitorMap key
         // lookup. A pure `:matches(A, B, C)` (no attributes/combinators) where a
@@ -6294,6 +6294,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
               safe._state.inner = handler;
               const mslot = { handler: safe, _state: safe._state, ruleId, _ruleIdx: pluginIdx, ruleMeta, ruleOptions };
               handlerSlots.push(mslot);
+              step.numSlots++;
               map.get(mapKey).push(mslot);
             }
           }
