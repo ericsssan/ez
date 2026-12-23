@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Code-path rules such as `no-unreachable` and `consistent-return` produce the
+  same diagnostics in a multi-file run as in a single-file run, even after a
+  rule throws on an earlier file (#96, #17).
 - A config file that fails to load (a syntax error, a missing import, a
   throw) is now a fatal error naming the file, and `ez lint` / `ez check` exit
   2, as ESLint does. Before, ez silently used the default rules and could exit
