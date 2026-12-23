@@ -1,6 +1,7 @@
 "use strict";
 
 const { nodeView, _nodeViewRaw, NONE, effectiveTypeName, T, getChainExprIfOutermost } = require("./estree-adapter");
+const { completeNode, completeVisitorNodes } = require("./node-keys");
 const { RuleMetadataIndex, DEFAULT_STRATEGY } = require("./rule-metadata");
 
 // Rules verified to work with the native type facade (js/ts-type-facade.js) at
@@ -199,6 +200,11 @@ function _wrapVisitorsForFacade(visitors, ruleId) {
   return visitors;
 }
 
+// Core rules only read nodes by property name. Rules from plugins also list the
+// keys of a node (react-hooks/exhaustive-deps, unicorn/prefer-simple-condition-first),
+// so they get nodes with the own keys that ESLint's parsers put there.
+const _mayListNodeKeys = ruleId => ruleId !== undefined && ruleId.includes("/");
+
 // Monkey-patch @typescript-eslint/utils' getParserServices so rules that gate
 // on parserServices.esTreeNodeToTSNodeMap (TS-aware rules with the
 // allowWithoutFullTypeInformation=true flag) can run against ez's light
@@ -256,17 +262,21 @@ function ruleNameFromRuleId(ruleId) {
 // Indices match BindingKind enum order in symbol.zig:
 // 0=var, 1=let, 2=const, 3=function_decl, 4=function_decl_annex_b, 5=class_decl, 6=parameter, 7=catch_param,
 // 8=import_binding, 9=type_import_binding, 10=implicit_global,
-// 11=type_decl, 12=interface_decl, 13=enum_decl, 14=namespace_decl
-// 15=fn_expr_name (named function-expression binding), 16=class_expr_name (named class-expression binding)
+// 11=type_decl, 12=interface_decl, 13=enum_decl, 14=enum_member, 15=namespace_decl,
+// 16=fn_expr_name (named function-expression binding), 17=class_expr_name (named class-expression binding),
+// 18=type_param
 // TS def type strings match @typescript-eslint/scope-manager DefinitionType values:
 // 'Type' for type aliases/interfaces, 'TSEnumName' for enums, 'TSModuleName' for namespaces
-const _DEF_TYPE_FROM_KIND = ['Variable','Variable','Variable','FunctionName','FunctionName','ClassName','Parameter','CatchClause','ImportBinding','ImportBinding','Variable','Type','Type','TSEnumName','TSModuleName','FunctionName','ClassName','TypeParameter'];
+const _DEF_TYPE_FROM_KIND = ['Variable','Variable','Variable','FunctionName','FunctionName','ClassName','Parameter','CatchClause','ImportBinding','ImportBinding','Variable','Type','Type','TSEnumName','TSEnumMember','TSModuleName','FunctionName','ClassName','TypeParameter'];
+const BK_FN_EXPR_NAME = 16;
+const BK_CLASS_EXPR_NAME = 17;
+const BK_TYPE_PARAM = 18;
 // Definition.isVariableDefinition / .isTypeDefinition, mirroring
 // @typescript-eslint/scope-manager's per-DefinitionType getters. A value binding
 // is a variable def (catch params included — only-throw-error's allowRethrowing
 // filters defs by isVariableDefinition); pure type-space bindings are type defs.
-const _VAR_DEF_TYPES = new Set(['Variable','Parameter','CatchClause','FunctionName','ClassName','ImportBinding','TSEnumName','TSModuleName','ImplicitGlobalVariable']);
-const _TYPE_DEF_TYPES = new Set(['ClassName','ImportBinding','TSEnumName','TSModuleName','Type','TypeParameter']);
+const _VAR_DEF_TYPES = new Set(['Variable','Parameter','CatchClause','FunctionName','ClassName','ImportBinding','TSEnumName','TSEnumMember','TSModuleName','ImplicitGlobalVariable']);
+const _TYPE_DEF_TYPES = new Set(['ClassName','ImportBinding','TSEnumName','TSEnumMember','TSModuleName','Type','TypeParameter']);
 const _SCOPE_KIND_NAMES = ['global','module','function','block','class','catch','switch','static_block','with','class-field-initializer',null/*elided*/,'function'/*arrow_function*/];
 let _tsServices = null;
 function tsServices() {
@@ -1355,7 +1365,7 @@ const _varProto = {
       // `Foo` to the param, so the `= Foo` ref genuinely belongs to it (without this,
       // the param would be reported as unused, e.g. naming-convention's `unused` modifier).
       const taParamNames = sc._typeAliasParamNames;
-      const _isTypeParamVar = ast._symKinds && ast._symKinds[this._symId] === 17 /* TypeParameter */;
+      const _isTypeParamVar = ast._symKinds && ast._symKinds[this._symId] === BK_TYPE_PARAM;
       if (taParamNames && taParamNames.size > 0 && refs.length > 0 && !_isTypeParamVar) {
         const varName = this.name;
         const nodeTags = ast._nodeTags;
@@ -1518,7 +1528,8 @@ const _scopeProto = {
         this._fenVarRef = v;
         // Remove from the body scope (FEN-name shouldn't appear in body's variables).
         this._vars.splice(fenVarIdx, 1);
-        this._set.delete(fenName);
+        // A local of the same name stays.
+        if (this._set.get(fenName) === v) this._set.delete(fenName);
       }
     }
     if (fenScope._vars === null) { fenScope._vars = []; fenScope._set = new Map(); }
@@ -2729,27 +2740,6 @@ class SourceCode {
     if (nodeIdx >= 0 && node.type === 'TSEnumDeclaration') {
       return this._buildTsEnumScope(nodeIdx, node, built);
     }
-    // Zig emits a block scope for function bodies, but ESLint's eslint-scope does not —
-    // the function scope holds everything (parameters + locals). When a rule calls
-    // getScope(node) for a node inside a function body, return a thin wrapper that also
-    // exposes the parent function scope's variables. This lets rules like
-    // unicorn/prefer-math-min-max find parameter defs via scope.variables.find(name).
-    //
-    // The wrapper is NOT cached in _scopeCache and does NOT appear in childScopes —
-    // it is only returned by explicit getScope() calls. Rules that traverse the real
-    // scope tree (no-shadow, no-unused-vars) see the real block scope (unchanged),
-    // avoiding false positives.
-    if (built.type === 'block' && built.upper && (built.upper._kind === 2 || built.upper._kind === 11) && built.block) {
-      const bbt = built.block.type;
-      // After the body-block fix, scope.block is the containing fn node (ArrowFunctionExpression
-      // etc.) rather than the BlockStatement. Detect both cases.
-      const isFnBodyBlock =
-        bbt === 'FunctionDeclaration' || bbt === 'FunctionExpression' || bbt === 'ArrowFunctionExpression'
-        || (() => { const bp = built.block.parent; return bp && (bp.type === 'FunctionDeclaration' || bp.type === 'FunctionExpression' || bp.type === 'ArrowFunctionExpression'); })();
-      if (isFnBodyBlock) {
-        return this._wrapBlockWithFunctionParams(built);
-      }
-    }
     return built;
   }
 
@@ -2777,6 +2767,7 @@ class SourceCode {
     scope._sc = this;
     scope._ast = this._ast;
     scope._scopeId = NONE;
+    scope._bodyScopeId = NONE;
     scope._kind = 10;
     scope._vars = [];
     scope._set = new Map();
@@ -2792,89 +2783,6 @@ class SourceCode {
     scope.variableScope = upper ? (upper.variableScope || upper) : scope;
     this._tsEnumScopeCache.set(nodeIdx, scope);
     return scope;
-  }
-
-  // Thin wrapper returned by getScope() for nodes inside function bodies.
-  // Zig emits a block scope for function bodies; ESLint's eslint-scope does not — all
-  // variables (params + locals) live in the function scope. Rules that call
-  // scope.variables.find(name) on the block scope miss parameters. This wrapper augments
-  // variables/set with the parent function scope's variables WITHOUT modifying the real
-  // block scope cached in _scopeCache (so childScopes traversals remain unaffected).
-  _wrapBlockWithFunctionParams(blockScope) {
-    if (blockScope._paramWrapper && blockScope._paramWrapperAst === this._ast) return blockScope._paramWrapper;
-    const fnScope = blockScope.upper;
-    const wrapper = Object.create(blockScope);
-    let _vars = null, _set = null;
-    Object.defineProperty(wrapper, 'variables', {
-      get() {
-        if (_vars) return _vars;
-        const bvars = blockScope.variables;
-        if (!fnScope) { _vars = bvars; return _vars; }
-        const fvars = fnScope.variables;
-        const bs = blockScope.set;
-        const extra = fvars.filter(uv => !bs.has(uv.name));
-        _vars = extra.length ? [...bvars, ...extra] : bvars;
-        return _vars;
-      },
-      configurable: true, enumerable: true,
-    });
-    Object.defineProperty(wrapper, 'set', {
-      get() {
-        if (_set) return _set;
-        const bs = blockScope.set;
-        if (!fnScope) { _set = bs; return _set; }
-        const fvars = fnScope.variables;
-        const hasExtra = fvars.some(uv => !bs.has(uv.name));
-        if (!hasExtra) { _set = bs; return _set; }
-        _set = new Map(bs);
-        for (const uv of fvars) { if (!_set.has(uv.name)) _set.set(uv.name, uv); }
-        return _set;
-      },
-      configurable: true, enumerable: true,
-    });
-    blockScope._paramWrapper = wrapper;
-    blockScope._paramWrapperAst = this._ast;
-    return wrapper;
-  }
-
-  // Wrapper returned by getScope(functionNode): merges function-scope params with
-  // body block-scope locals, so `scope.set.get('c')` finds const/let from the body.
-  // ESLint's eslint-scope puts everything (params + body locals) in one function scope;
-  // our model has a separate child block scope for body declarations. Consumers that
-  // call getScope(fnNode) and then look up body-local variables via set.get() would
-  // miss them without this merge. The wrapper preserves type='function' and upper.
-  _wrapFunctionWithBodyLocals(fnScope, bodyBlockScope) {
-    if (fnScope._bodyLocalsWrapper && fnScope._bodyLocalsWrapperAst === this._ast) return fnScope._bodyLocalsWrapper;
-    const wrapper = Object.create(fnScope);
-    let _vars = null, _set = null;
-    Object.defineProperty(wrapper, 'variables', {
-      get() {
-        if (_vars) return _vars;
-        const fvars = fnScope.variables;
-        const bvars = bodyBlockScope.variables;
-        const fs = fnScope.set;
-        const extra = bvars.filter(v => !fs.has(v.name));
-        _vars = extra.length ? [...fvars, ...extra] : fvars;
-        return _vars;
-      },
-      configurable: true, enumerable: true,
-    });
-    Object.defineProperty(wrapper, 'set', {
-      get() {
-        if (_set) return _set;
-        const fs = fnScope.set;
-        const bvars = bodyBlockScope.variables;
-        const hasExtra = bvars.some(v => !fs.has(v.name));
-        if (!hasExtra) { _set = fs; return _set; }
-        _set = new Map(fs);
-        for (const v of bvars) { if (!_set.has(v.name)) _set.set(v.name, v); }
-        return _set;
-      },
-      configurable: true, enumerable: true,
-    });
-    fnScope._bodyLocalsWrapper = wrapper;
-    fnScope._bodyLocalsWrapperAst = this._ast;
-    return wrapper;
   }
 
   // Wrap a module-scope so that ReferenceTracker can find global variables.
@@ -3009,6 +2917,32 @@ class SourceCode {
     return ids.subarray(start, end);
   }
 
+  /** Whether `scopeId` is the scope the parser opens for the braces of a function body. */
+  _isFunctionBodyScope(scopeId) {
+    const ast = this._ast;
+    if (ast._scopeKinds[scopeId] !== 3 /* block */) return false;
+    const parentId = ast._scopeParents[scopeId];
+    if (parentId === NONE) return false;
+    const parentKind = ast._scopeKinds[parentId];
+    if (parentKind !== 2 /* function */ && parentKind !== 11 /* arrow function */) return false;
+    const nodeIdx = ast._scopeNodeIds[scopeId];
+    return nodeIdx !== NONE && ast._nodeTags[nodeIdx] === T.block_stmt
+      && ast._parentData[nodeIdx] === ast._scopeNodeIds[parentId];
+  }
+
+  /** The scope of the function's body, for a function scope with a braced body. Else NONE. */
+  _functionBodyScopeId(scopeId) {
+    const ast = this._ast;
+    const kind = ast._scopeKinds[scopeId];
+    if ((kind !== 2 && kind !== 11) || !ast._scopeChildIds) return NONE;
+    const start = ast._scopeChildStarts[scopeId];
+    // The body comes after the scopes in the parameters.
+    for (let i = start + ast._scopeChildCounts[scopeId] - 1; i >= start; i--) {
+      if (this._isFunctionBodyScope(ast._scopeChildIds[i])) return ast._scopeChildIds[i];
+    }
+    return NONE;
+  }
+
   /**
    * Build an ESLint-compatible scope object from the semantic data for a given scopeId.
    * Results are cached per SourceCode instance to avoid O(n²) rebuilds and
@@ -3030,6 +2964,10 @@ class SourceCode {
 
     // upper: computed eagerly — isStrict inherits from parent chain.
     const upper = parentId === NONE32 ? null : this._buildScope(parentId);
+
+    // The parser opens a scope for the braces of a function body. eslint-scope has
+    // none: parameters and locals share the function scope. Use that one for both.
+    if (this._isFunctionBodyScope(scopeId)) return this._scopeCache[scopeId] = upper;
 
     // block: cheap — one index lookup + nodeView.
     // Fallback: ESLint's scope-manager invariant is that every scope has a non-null
@@ -3054,19 +2992,6 @@ class SourceCode {
       }
     }
 
-    // Function-body block scope (kind=3 whose parent is a function scope): ESLint's
-    // eslint-scope creates no separate block scope for function bodies, so locals live
-    // in the function scope directly. Ez's Zig analyzer does create one. To make
-    // isSameScope(fn_scope, body_block_scope) work via the `s1.block === s2.block`
-    // branch (used in consistent-function-scoping etc.) and to make isInitPatternNode's
-    // `getOuterScope(inner_fn) === shadowedVar.scope` check work correctly for no-shadow,
-    // expose the containing function node as the block so that the body-block scope shares
-    // the same block identity as its parent function scope.
-    if (kind === 3 && upper !== null && (upper._kind === 2 || upper._kind === 11) &&
-        upper.block !== null && block !== null && upper.block.body === block) {
-      block = upper.block;
-    }
-
     // For TSModuleBlock scopes (TypeScript namespace/declare global bodies), ESLint's
     // @typescript-eslint/scope-manager sets scope.block = TSModuleDeclaration (not TSModuleBlock).
     // isGlobalAugmentation() checks scope.type === 'tsModule' && scope.block.kind === 'global'.
@@ -3077,6 +3002,8 @@ class SourceCode {
         block = parentDecl;
       }
     }
+
+    if (ast._completesNodes) completeNode(block, ast);
 
     const isVarScope = kind === 0 || kind === 1 || kind === 2 || kind === 9 /* class_field_initializer */ || kind === 11 /* arrow_function */;
     const isStrict = this._computeIsStrict(kind, flags16, upper, block);
@@ -3113,6 +3040,7 @@ class SourceCode {
     scope._sc = this;
     scope._ast = ast;
     scope._scopeId = scopeId;
+    scope._bodyScopeId = this._functionBodyScopeId(scopeId);
     scope._kind = kind;
     scope._vars = null;
     scope._set = null;
@@ -3130,19 +3058,6 @@ class SourceCode {
     // Cache BEFORE wiring the FEN wrapper — breaks parent↔child cycle.
     this._scopeCache[scopeId] = scope;
 
-    // Class-expression scope: if upper is a function-body block (Zig emits a block scope
-    // for function bodies), skip it so isOnInitializer sees the function scope directly.
-    // Same root cause as the FEN fix below — `var A = class A {}` inside an IIFE.
-    if (kind === 4 && scope.upper && scope.upper.type === 'block' && scope.upper.block) {
-      const _cbp = scope.upper.block.parent;
-      const _cbbt = scope.upper.block.type;
-      if ((_cbp && (_cbp.type === 'FunctionExpression' || _cbp.type === 'FunctionDeclaration' || _cbp.type === 'ArrowFunctionExpression')) ||
-          (_cbbt === 'FunctionExpression' || _cbbt === 'FunctionDeclaration' || _cbbt === 'ArrowFunctionExpression')) {
-        scope.upper = scope.upper.upper || scope.upper;
-      }
-    }
-
-
     // Named FunctionExpression: create a virtual function-expression-name scope
     // that sits between this function body scope and its outer scope. eslint-scope
     // puts the function-expression name in this intermediate scope so no-shadow can
@@ -3153,22 +3068,7 @@ class SourceCode {
       fenScope.functionExpressionScope = true;
       fenScope.isStrict = isStrict;
       fenScope.block = block;
-      // FEN.upper must point to the scope containing the outer variable binding so
-      // that isOnInitializer (in @typescript-eslint/no-shadow) can detect that
-      // `var x = function x() {}` does not shadow itself. When Zig emits a block
-      // scope for the function body (e.g. IIFE body), `upper` is that block scope
-      // rather than the enclosing function scope. Skip it: function-body blocks
-      // have upper.block.parent.type === FunctionExpression/FunctionDeclaration.
-      let _fenUpper = upper;
-      if (_fenUpper && _fenUpper.type === 'block' && _fenUpper.block) {
-        const _bp = _fenUpper.block.parent;
-        const _fbbt = _fenUpper.block.type;
-        if ((_bp && (_bp.type === 'FunctionExpression' || _bp.type === 'FunctionDeclaration' || _bp.type === 'ArrowFunctionExpression')) ||
-            (_fbbt === 'FunctionExpression' || _fbbt === 'FunctionDeclaration' || _fbbt === 'ArrowFunctionExpression')) {
-          _fenUpper = _fenUpper.upper;
-        }
-      }
-      fenScope.upper = _fenUpper || upper;
+      fenScope.upper = upper;
       fenScope.implicit = { variables: [], left: [], leftToBeResolved: [] };
       fenScope.variableScope = upper ? (upper.variableScope || upper) : scope;
       fenScope._sc = this;
@@ -3258,13 +3158,18 @@ class SourceCode {
     const variables = [];
     const symStart = ast._scopeBindStart ? ast._scopeBindStart[scopeId] : 0;
     const symCount = ast._scopeBindCount ? ast._scopeBindCount[scopeId] : 0;
+    const bodyScopeId = scope._bodyScopeId;
+    const hasBody = bodyScopeId !== undefined && bodyScopeId !== NONE && ast._scopeBindCount;
+    const bodySymStart = hasBody ? ast._scopeBindStart[bodyScopeId] : 0;
+    const bodySymCount = hasBody ? ast._scopeBindCount[bodyScopeId] : 0;
     const symByScope = ast._scopeSymIds; // CSR indirection: symByScope[symStart+j] = actual symId
-    for (let j = 0; j < symCount; j++) {
-      const rawSymId = symByScope ? symByScope[symStart + j] : (symStart + j);
+    for (let j = 0; j < symCount + bodySymCount; j++) {
+      const slot = j < symCount ? symStart + j : bodySymStart + j - symCount;
+      const rawSymId = symByScope ? symByScope[slot] : slot;
       const v = this._buildVariable(rawSymId);
       const existing = set.get(v.name);
       if (existing) {
-        // fn_expr_name (binding kind 15) lives in the function-expression-name
+        // fn_expr_name lives in the function-expression-name
         // scope (a wrapper between body and outer), NOT in the function body.
         // Keep them as separate Variables so the JS-side FEN hoist correctly
         // routes one to the FEN wrapper and the other (e.g. a `function a(){}`
@@ -3273,14 +3178,14 @@ class SourceCode {
         const symKinds = ast._symKinds;
         const newKind = symKinds ? symKinds[rawSymId] : -1;
         const existingKind = symKinds ? symKinds[existing._symId] : -1;
-        if (newKind === 15 || existingKind === 15) {
+        if (newKind === BK_FN_EXPR_NAME || existingKind === BK_FN_EXPR_NAME) {
           // Don't merge. Push as a separate entry — but `set` can only map
           // one entry per name, so keep `set` pointing at the non-FEN one
           // (the inner binding rules normally resolve against). The FEN var
           // is recoverable via `variables` array and gets hoisted to the
           // wrapper scope in the FEN extraction loop below.
           variables.push(v);
-          if (existingKind === 15 && newKind !== 15) {
+          if (existingKind === BK_FN_EXPR_NAME && newKind !== BK_FN_EXPR_NAME) {
             set.set(v.name, v);
           }
           continue;
@@ -3623,15 +3528,22 @@ class SourceCode {
     const _scopeThroughCounts = ast._scopeThroughRefCounts;
     const _scopeThroughIds    = ast._scopeThroughRefIds;
     const hasZigThrough = _scopeThroughStarts && _scopeThroughCounts;
-    for (let j = 0; j < refCount; j++) {
-      const refId = _scopeRefIds[refStart + j];
+    // References in the parameters, then those directly in the function's body.
+    let ownRefIds = _scopeRefIds.subarray(refStart, refStart + refCount);
+    const bodyScopeId = scope._bodyScopeId;
+    if (bodyScopeId !== undefined && bodyScopeId !== NONE) {
+      const bodyRefStart = _scopeRefStarts[bodyScopeId];
+      const bodyRefIds = _scopeRefIds.subarray(bodyRefStart, bodyRefStart + _scopeRefCounts[bodyScopeId]);
+      ownRefIds = refCount === 0 ? bodyRefIds : [...ownRefIds, ...bodyRefIds];
+    }
+    for (const refId of ownRefIds) {
       const ref = this._buildReference(refId);
       // Skip refs with null identifier — rules like @typescript-eslint/no-use-before-define
       // crash when iterating references with null identifiers (e.g., implicit globals with no AST node).
       if (!ref.identifier) continue;
       references.push(ref);
       // FEN (Function Expression Name) workaround: Zig binds the FEN symbol in
-      // the function's own scope (kind 15=fn_expr_name, 16=class_expr_name), but
+      // the function's own scope (fn_expr_name, class_expr_name), but
       // eslint-scope puts it in a synthetic parent FEN scope — so rules expect
       // these refs in `through`. Zig's through CSR (computed from target==ref.scope)
       // won't classify these as through, so patch here.
@@ -3640,7 +3552,7 @@ class SourceCode {
       if (refSymId === NONE32) continue;
       if (_symScopeIds[refSymId] !== scopeId) continue;
       const symKind = ast._symKinds ? ast._symKinds[refSymId] : 0;
-      if ((symKind === 15 || symKind === 16) && ast._scopeNodeIds) {
+      if ((symKind === BK_FN_EXPR_NAME || symKind === BK_CLASS_EXPR_NAME) && ast._scopeNodeIds) {
         const scopeNodeTag = ast._nodeTags[ast._scopeNodeIds[scopeId]];
         // FEN refs are resolved (to the FEN var) — go in the resolved bucket.
         if (scopeNodeTag >= 63 && scopeNodeTag <= 66) throughResolved.push(ref);
@@ -3663,10 +3575,9 @@ class SourceCode {
       // Fallback: old JS path when Zig CSR is unavailable (older buffer format).
       // Without Zig CSR we don't know which side is resolved vs unresolved at parse
       // time; route all to unresolved so the bubble-up loop sees them.
-      for (let j = 0; j < refCount; j++) {
-        const refId = _scopeRefIds[refStart + j];
+      for (const refId of ownRefIds) {
         const refSymId = _refSymbolIds ? _refSymbolIds[refId] : NONE32;
-        if (refSymId === NONE32 || (_symScopeIds && _symScopeIds[refSymId] !== scopeId)) {
+        if (refSymId === NONE32 || (_symScopeIds && _symScopeIds[refSymId] !== scopeId && _symScopeIds[refSymId] !== bodyScopeId)) {
           throughUnresolved.push(this._buildReference(refId));
         }
       }
@@ -3678,8 +3589,7 @@ class SourceCode {
     const set = scope.set; // triggers ensureVarsSet lazily
     if (hasZigThrough) {
       // Own unresolved refs first
-      for (let j = 0; j < refCount; j++) {
-        const refId = _scopeRefIds[refStart + j];
+      for (const refId of ownRefIds) {
         if (!_refSymbolIds) continue;
         const refSymId = _refSymbolIds[refId];
         if (refSymId !== NONE32) continue; // resolved — covered by Zig CSR
@@ -3700,16 +3610,7 @@ class SourceCode {
           const name = ref.identifier?.name;
           const variable = name ? set.get(name) : undefined;
           if (variable) {
-            if (ref.resolved === null) {
-              // ESLint-scope has no block scope for function bodies, so `arguments`
-              // refs have from===functionScope. Our model wraps the body in a block
-              // scope, giving from=<blockChild>. Store a proxy with from=scope so
-              // `isFunctionSelfUsedInside`'s `from===functionScope` check works.
-              const storedRef = (name === 'arguments' && ref.from !== scope)
-                ? Object.assign(Object.create(ref), { from: scope })
-                : ref;
-              variable.references.push(storedRef);
-            }
+            if (ref.resolved === null) variable.references.push(ref);
             ref.resolved = variable;
           } else if (ref.resolved === null) {
             throughUnresolved.push(ref);
@@ -3734,7 +3635,7 @@ class SourceCode {
               if (refSymId == null || refSymId === NONE32) continue;
               if (_symScopeIds[refSymId] !== scopeId) continue;
               const symKind = ast._symKinds[refSymId];
-              if (symKind === 15 || symKind === 16) throughResolved.push(ref);
+              if (symKind === BK_FN_EXPR_NAME || symKind === BK_CLASS_EXPR_NAME) throughResolved.push(ref);
             }
           }
         }
@@ -3781,12 +3682,18 @@ class SourceCode {
   /** Build childScopes[] for a scope from the Zig-precomputed scope→children CSR. */
   _buildScopeChildren(scopeId) {
     const ast = this._ast;
+    if (scopeId === NONE) return [];
     const childStart = ast._scopeChildStarts ? ast._scopeChildStarts[scopeId] : 0;
     const childCount = ast._scopeChildCounts ? ast._scopeChildCounts[scopeId] : 0;
     const childIdsArr = ast._scopeChildIds;
     const children = [];
     for (let j = 0; j < childCount; j++) {
-      const childScope = this._buildScope(childIdsArr ? childIdsArr[childStart + j] : j);
+      const childId = childIdsArr ? childIdsArr[childStart + j] : j;
+      if (this._isFunctionBodyScope(childId)) {
+        children.push(...this._buildScopeChildren(childId));
+        continue;
+      }
+      const childScope = this._buildScope(childId);
       // If the child is a named FunctionExpression body, expose its FEN scope instead.
       // The FEN scope sits between the parent and function body (matching eslint-scope structure),
       // allowing rules like no-shadow to visit function-expression-name scopes during traversal.
@@ -4160,6 +4067,8 @@ class SourceCode {
       }
     }
 
+    if (ast._completesNodes) { completeNode(identNode, ast); completeNode(defNode, ast); }
+
     const defKind = (defType === 'Variable') ? (is_const ? 'const' : is_let ? 'let' : 'var') : undefined;
     return [{ type: defType, kind: defKind, name: identNode, node: defNode, parent: defNode ? defNode.parent || null : null,
       isVariableDefinition: _VAR_DEF_TYPES.has(defType), isTypeDefinition: _TYPE_DEF_TYPES.has(defType) }];
@@ -4178,18 +4087,7 @@ class SourceCode {
     const NONE32 = 0xFFFFFFFF;
     const symScopeId = ast._symScopeIds ? ast._symScopeIds[symId] : NONE;
     if (symScopeId === undefined || symScopeId === NONE32) return this._stubScope();
-    let scope = this._buildScope(symScopeId);
-    // eslint-scope does not create body-block scopes: locals live in the function scope.
-    // When Zig puts a variable in a function body block scope, report its function scope
-    // so that isSameScope(fn_scope, variable.scope) holds in rules like consistent-function-scoping.
-    if (scope.type === 'block' && scope.block !== null && scope.block !== undefined) {
-      const _bp = scope.block.parent;
-      if (_bp !== null && _bp !== undefined &&
-          (_bp.type === 'FunctionDeclaration' || _bp.type === 'FunctionExpression' ||
-           _bp.type === 'ArrowFunctionExpression') && _bp.body === scope.block) {
-        scope = scope.upper || scope;
-      }
-    }
+    const scope = this._buildScope(symScopeId);
     // Implicit globals (kind=10) must report scope.type='global' even when
     // they live in a 'module' scope (single-scope module files). Wrapped via
     // Proxy so identity checks still work.
@@ -4226,16 +4124,6 @@ class SourceCode {
     const refScopeId = ast._refScopeIds ? ast._refScopeIds[refIdx] : NONE;
     let from = (refScopeId !== undefined && refScopeId !== NONE32)
       ? this._buildScope(refScopeId) : this._stubScope();
-    // eslint-scope doesn't create function body block scopes; references inside them
-    // report from the function scope. Remap to match eslint-scope behavior.
-    if (from.type === 'block' && from.block !== null && from.block !== undefined) {
-      const _rfbp = from.block.parent;
-      if (_rfbp !== null && _rfbp !== undefined &&
-          (_rfbp.type === 'FunctionDeclaration' || _rfbp.type === 'FunctionExpression' ||
-           _rfbp.type === 'ArrowFunctionExpression') && _rfbp.body === from.block) {
-        from = from.upper || from;
-      }
-    }
     // eslint-scope doesn't create a for-head scope for `for (var x in/of EXPR)` — it
     // only creates scopes for `let`/`const` for-in/of. With `var`, the iterable refs
     // live in the outer scope. Remap `from` so `variable.scope === reference.from`
@@ -4311,6 +4199,10 @@ class SourceCode {
     if (refNode && !Object.prototype.hasOwnProperty.call(refNode, 'parent')) {
       const _rp = refNode.parent;
       Object.defineProperty(refNode, 'parent', { value: _rp, writable: true, configurable: true });
+    }
+    if (ast._completesNodes) {
+      completeNode(refNode, ast);
+      if (writeExpr) completeNode(writeExpr, ast);
     }
     const ref = new _Reference(refNode, from, resolved, kind, writeExpr, isTypeRef);
     this._refCache[refIdx] = ref;
@@ -4925,6 +4817,7 @@ class SourceCode {
   get ast() {
     if (this._astObj) return this._astObj;
     const root = nodeView(this._ast, 0);
+    if (this._ast._completesNodes) completeNode(root, this._ast);
     const sc = this;
     // Add tokens/comments directly on the root node instance so that
     // rules using sourceCode.ast.tokens/body/comments all work correctly.
@@ -5077,7 +4970,7 @@ class SourceCode {
       prevP = parentIdx;
       parentIdx = pd[parentIdx];
     }
-    return ancestors;
+    return ast._completesNodes ? completeNode(ancestors, ast) : ancestors;
   }
 
   /** Alias: same as getTokenBefore (we don't separate comments from tokens). */
@@ -5194,9 +5087,10 @@ class SourceCode {
           if (r > deepestRank) { deepest = ni; deepestRank = r; }
         }
       }
-      if (deepest !== candidateIdx) return nodeView(ast, deepest);
+      candidateIdx = deepest;
     }
-    return nodeView(ast, candidateIdx);
+    const found = nodeView(ast, candidateIdx);
+    return ast._completesNodes ? completeNode(found, ast) : found;
   }
 
   // ── ESLint 9 sourceCode APIs ─────────────────────────────────
@@ -5262,13 +5156,6 @@ class SourceCode {
         if (node.type === 'FunctionExpression' && node._i === undefined && node.parent && node.parent._i !== undefined) {
           const parentScope = sc.getScope(node.parent);
           if (parentScope && parentScope.block === node) {
-            const bodyBlock = node.body;
-            if (bodyBlock && bodyBlock._i !== undefined) {
-              const bodyBlockScope = sc.getScope(bodyBlock);
-              if (bodyBlockScope && bodyBlockScope !== parentScope) {
-                return sc._wrapFunctionWithBodyLocals(parentScope, bodyBlockScope);
-              }
-            }
             return parentScope;
           }
         }
@@ -5330,8 +5217,10 @@ class SourceCode {
         if (!sc._globalScope) sc._precomputeScopes();
         const ast = sc._ast;
         const count = ast._semScopeCount || 0;
-        const arr = new Array(count);
-        for (let i = 0; i < count; i++) arr[i] = sc._buildScope(i);
+        const arr = [];
+        for (let i = 0; i < count; i++) {
+          if (!sc._isFunctionBodyScope(i)) arr.push(sc._buildScope(i));
+        }
         sc._allScopes = arr;
         return arr;
       },
@@ -6166,6 +6055,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
       // Merge context.on() listeners into visitors (used by unicorn / ESLint 9 rules).
       if (fileCtx._onListeners) Object.assign(visitors, fileCtx._onListeners);
       _wrapVisitorsForFacade(visitors, pluginRuleIds[pi]);
+      if (_mayListNodeKeys(pluginRuleIds[pi])) visitors = completeVisitorNodes(visitors, context);
       let vkCount = 0;
       for (const k in visitors) if (typeof visitors[k] === 'function') vkCount++;
       // No visitors for this file, because create() threw or because of the
@@ -6294,6 +6184,7 @@ function buildVisitorMap(plugins, context, ruleConfig = {}) {
     // Merge context.on() listeners (used by unicorn and ESLint 9 rules) into visitors.
     if (perRuleCtx._onListeners) Object.assign(visitors, perRuleCtx._onListeners);
     _wrapVisitorsForFacade(visitors, ruleId);
+    if (_mayListNodeKeys(ruleId)) visitors = completeVisitorNodes(visitors, context);
     if (Object.keys(visitors).length === 0) {
       perPluginRecipe.push(recipe);
       pluginIdle.push(true);
@@ -10239,6 +10130,12 @@ function runPlugins(ast, plugins, options = {}) {
   _nodeCachePoolOwner = ast;
   _nodeCachePoolUsed = nc;
   ast._nodeCache = _nodeCachePool;
+
+  // Nodes that rules reach through scopes and sourceCode need their keys too.
+  // Scopes built by an earlier run on this AST may hold nodes without them.
+  const completesNodes = plugins.some(plugin => _mayListNodeKeys(plugin.meta?.name));
+  if (completesNodes && !ast._completesNodes) _sharedCaches.delete(ast);
+  ast._completesNodes = completesNodes;
 
   // All pre-computation is now done in Zig buffer (line starts, node positions, maxTok).
   // No JS-side lazy scans needed.

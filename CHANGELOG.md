@@ -31,6 +31,16 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   file. Set `EZ_SHARE_RULE_HANDLERS=1` to share their handlers between files
   again. A rule that the analyzer marks wrongly then reports with the first
   file's values (#98).
+- `react-hooks/exhaustive-deps` finishes on every component. It walks nodes by
+  their keys, and ez nodes listed an internal link to the parent instead of
+  their children. Plugin rules now get nodes with the same own keys as in
+  ESLint (#106).
+- A function's parameters, locals and inner functions are in one scope, as in
+  ESLint. ez had a second scope for the braces, which gave wrong reports from
+  `react-hooks/exhaustive-deps` (#106).
+- The name of a named function or class expression has its own definition type
+  and scope again. This removes missed and false reports from `no-shadow`,
+  `no-unused-vars`, `no-use-before-define`, `no-func-assign` and others (#106).
 - `languageOptions` from one `runPlugins` call no longer stay set for the next.
 - A rule callback that throws is no longer called a second time for the same
   node, and the reports it made before the throw are kept.

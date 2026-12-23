@@ -1471,9 +1471,7 @@ const NodeProto = {
         // the resolved parent in a synthetic ChainExpression and stash the
         // real parent on it for ChainExpression's own parent lookup.
         const chainExpr = _getChainExpr(this._ast, this._i);
-        Object.defineProperty(chainExpr, '_realParent', {
-          value: result, writable: true, enumerable: false, configurable: true,
-        });
+        chainExpr._realParent = result;
         this._parent = chainExpr;
         return chainExpr;
       }
@@ -1505,28 +1503,16 @@ const NodeProto = {
       case 4: {
         // JSXOpeningElement wrap — jsx_attribute/jsx_spread_attribute under
         // jsx_self_closing. ESTree expects JSXOpeningElement(selfClosing=true).
-        const selfClosingNode = result;
-        const ast2 = this._ast;
-        const d = ast2.extraJsxOpeningData(ast2.nodeLhs(selfClosingNode._i));
-        const openingEl = {
-          type: 'JSXOpeningElement',
-          selfClosing: true,
-          get name() { return d.name !== NONE ? nodeView(ast2, d.name) : null; },
-          get attributes() { return ast2._nodesFromRange(d.attrs_start, d.attrs_end); },
-          range: selfClosingNode.range,
-          loc: selfClosingNode.loc,
-          get start() { return selfClosingNode.start; },
-          get end() { return selfClosingNode.end; },
-          parent: selfClosingNode,
-        };
+        const openingEl = result.openingElement;
         this._parent = openingEl;
         return openingEl;
       }
       case 5: {
         // TSEnumMember → synthetic TSEnumBody. Trigger the body getter so
-        // _syntheticEnumBody is populated on this node before returning.
-        if (this._syntheticEnumBody === undefined) void result.body;
-        const body = this._syntheticEnumBody;
+        // it is recorded for this node before returning.
+        const synth = _getSynth(this);
+        if (synth.enumBody === undefined) void result.body;
+        const body = synth.enumBody;
         if (body !== undefined) {
           this._parent = body;
           return body;
@@ -2085,8 +2071,8 @@ const NodeProto = {
       const bodyEnd   = members.length > 0 ? members[members.length - 1].end : this.end;
       result = _syntheticNode('TSEnumBody', bodyStart, bodyEnd, { members, parent: this }, ast);
       // Back-ref: TSEnumMember.parent must return TSEnumBody, not TSEnumDeclaration.
-      // Set _syntheticEnumBody on each member so the parent getter can intercept it.
-      for (const m of members) m._syntheticEnumBody = result;
+      // Record the body for each member so the parent getter can intercept it.
+      for (const m of members) _getSynth(m).enumBody = result;
     } else if (t === T.ts_module_decl || t === T.ts_namespace_decl) {
       result = rhs === NONE ? null : nodeView(ast, rhs);
     }
@@ -4559,7 +4545,8 @@ const NodeProto = {
     // this node's range. ESTree rules expect node.openingElement.type === 'JSXOpeningElement',
     // and rules like jsx-tag-spacing read node.range/loc on it for fix positioning.
     if (t === T.jsx_self_closing) {
-      let cached = this._syntheticOpeningElement;
+      const synth = _getSynth(this);
+      let cached = synth.openingElement;
       if (cached !== undefined) return cached;
       const selfNode = this;
       const d = ast.extraJsxOpeningData(ast.nodeLhs(this._i));
@@ -4582,7 +4569,7 @@ const NodeProto = {
         get end() { return selfNode.end; },
         parent: selfNode,
       };
-      this._syntheticOpeningElement = cached;
+      synth.openingElement = cached;
       return cached;
     }
     return undefined;
@@ -4795,6 +4782,8 @@ function _getChainExpr(ast, idx) {
   c._i = idx;           // identity: same as inner node
   c._isChainExpr = true;
   c.mainToken = ast._mainTokens[idx]; // needed for getTokenBefore/After
+  // Hidden, so that a rule listing the keys does not walk back up through it.
+  Object.defineProperty(c, '_realParent', { value: undefined, writable: true });
   Object.defineProperty(c, 'start',  { get: () => inner.start,  configurable: true });
   Object.defineProperty(c, 'end',    { get: () => inner.end,    configurable: true });
   Object.defineProperty(c, 'range',  { get: () => inner.range,  configurable: true });
