@@ -8038,8 +8038,31 @@ pub const LintContext = struct {
     pub fn identifierForDisplay(self: *const LintContext, raw: []const u8) struct { text: []const u8, storage: ?[]u8 } {
         if (std.mem.indexOfScalar(u8, raw, '\\') == null) return .{ .text = raw, .storage = null };
         const storage = self.allocator.alloc(u8, raw.len) catch return .{ .text = raw, .storage = null };
-        const len = parser.Parser.decodeIdentForCompare(raw, storage);
-        return .{ .text = storage[0..len], .storage = storage };
+        const text = decodeIdentifier(raw, storage) orelse {
+            self.allocator.free(storage);
+            return .{ .text = raw, .storage = null };
+        };
+        return .{ .text = text, .storage = storage };
+    }
+
+    fn decodeIdentifier(raw: []const u8, storage: []u8) ?[]const u8 {
+        const end = std.math.cast(u32, raw.len) orelse return null;
+        var i: u32 = 0;
+        var written: usize = 0;
+        while (i < end) {
+            if (raw[i] != '\\') {
+                storage[written] = raw[i];
+                written += 1;
+                i += 1;
+                continue;
+            }
+            if (end - i < 2 or raw[i + 1] != 'u') return null;
+            const escape = parser.scalar_lexer.parseUnicodeEscape(raw, i, end);
+            if (!escape.ok) return null;
+            written += std.unicode.utf8Encode(@intCast(escape.cp), storage[written..]) catch return null;
+            i = escape.end;
+        }
+        return storage[0..written];
     }
 
     /// ESLint-style function description used by diagnostic templates.

@@ -1,7 +1,7 @@
 const std = @import("std");
 const json_diag = @import("json_diag.zig");
 const stat_size = @import("stat_size.zig");
-const isModuleFile = @import("file_discovery.zig").isModuleFile;
+const parseOptionsForFile = @import("file_discovery.zig").parseOptionsForFile;
 const Io = std.Io;
 const parser = @import("es_parser");
 const Lexer = parser.Lexer;
@@ -78,6 +78,10 @@ pub const PhaseTimings = struct {
 /// Runs the full lint pipeline (lex -> parse -> semantic -> lint) on
 /// multiple files in parallel, collecting formatted results.
 pub const ParallelRunner = struct {
+    pub fn parseOptions(self: *const ParallelRunner, path: []const u8) parser_mod.Parser.ParseOptions {
+        return parseOptionsForFile(path, if (self.config) |cfg| cfg.language_options else null, self.experimental_decorators);
+    }
+
     allocator: std.mem.Allocator,
     results: std.ArrayList(FileResult),
     mutex: SpinLock,
@@ -1101,9 +1105,10 @@ pub const ParallelRunner = struct {
         const arena = arena_impl.allocator();
         var t_phase = if (self.profile_phases) Io.Clock.Timestamp.now(io, .awake) else undefined;
 
-        const lang = Language.fromExtension(file_path) orelse .js;
+        const parse_options = self.parseOptions(file_path);
+        const lang = parse_options.language;
 
-        const is_module = isModuleFile(file_path);
+        const is_module = parse_options.is_module;
         const lex_result = Lexer.tokenizeWithOptions(arena, source, lang, is_module) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
@@ -1125,12 +1130,7 @@ pub const ParallelRunner = struct {
         const line_starts = parser.span.computeLineStarts(arena, source) catch &.{};
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lex_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
-        var tree = parser_mod.Parser.parseWithOptions(arena, source, tokens.slice(), .{
-            .language = lang,
-            .is_module = is_module,
-            .experimental_decorators = self.experimental_decorators,
-            .emit_events = true,
-        }) catch {
+        var tree = parser_mod.Parser.parseWithOptions(arena, source, tokens.slice(), parse_options) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: parsing failed\n",
@@ -1903,8 +1903,9 @@ pub const ParallelRunner = struct {
             return;
         };
 
-        const lang = Language.fromExtension(file_path) orelse .js;
-        const is_module = isModuleFile(file_path);
+        const parse_options = self.parseOptions(file_path);
+        const lang = parse_options.language;
+        const is_module = parse_options.is_module;
 
         // The lex thread replaces this with its full token list before it
         // sets `lex_done`; the parse thread reads it only after that.
@@ -1930,9 +1931,7 @@ pub const ParallelRunner = struct {
             alloc: std.mem.Allocator,
             source: []const u8,
             tokens_buf: *TokenList,
-            lang: Language,
-            is_module: bool,
-            experimental_decorators: bool,
+            parse_options: parser_mod.Parser.ParseOptions,
             published_len: *std.atomic.Value(usize),
             lex_done: *std.atomic.Value(bool),
             parse_done: *std.atomic.Value(bool),
@@ -1983,12 +1982,7 @@ pub const ParallelRunner = struct {
                     c.t_end.* = nowNs();
                     return;
                 }
-                const tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens_buf.slice(), .{
-                    .language = c.lang,
-                    .is_module = c.is_module,
-                    .experimental_decorators = c.experimental_decorators,
-                    .emit_events = true,
-                }) catch {
+                const tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens_buf.slice(), c.parse_options) catch {
                     c.parse_done.store(true, .release);
                     c.t_end.* = nowNs();
                     return;
@@ -2035,8 +2029,7 @@ pub const ParallelRunner = struct {
         };
         var parse_ctx = ParseCtx{
             .alloc = arena_parse.allocator(), .source = source, .tokens_buf = &tokens_buf,
-            .lang = lang, .is_module = is_module,
-            .experimental_decorators = self.experimental_decorators,
+            .parse_options = parse_options,
             .published_len = &published, .lex_done = &lex_done,
             .parse_done = &parse_done,
             .ast_view = &ast_view, .ast_ready = &ast_ready,

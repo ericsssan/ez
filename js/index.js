@@ -583,11 +583,16 @@ function sourceTypeForFile(filename) {
   return filename && filename.endsWith(".cjs") ? "commonjs" : "module";
 }
 
-/** Source-type bits of the native `lang` argument: bit 7 module, bit 6 globalReturn. */
-function _sourceTypeBits(sourceType) {
+/** Native source-type bits: bit 7 module, bit 6 global return. */
+function _sourceTypeBits(options, filename = options.filename) {
+  let sourceType = options.sourceType;
+  if (sourceType !== "module" && sourceType !== "script" && sourceType !== "commonjs") {
+    sourceType = detectIsModule(filename) ? "module" :
+      sourceTypeForFile(filename) === "commonjs" ? "commonjs" : "script";
+  }
   if (sourceType === "module") return 0x80;
   if (sourceType === "commonjs") return 0x40;
-  return 0;
+  return options.parserOptions?.ecmaFeatures?.globalReturn ? 0x40 : 0;
 }
 
 /** Bit 9 of the native language argument opts into legacy TypeScript decorators. */
@@ -607,20 +612,7 @@ function parseSource(source, options = {}) {
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
 
-  // Bit 7 of the lang byte signals is_module; bit 6 signals globalReturn
-  // (parserOptions.ecmaFeatures.globalReturn — Node-CJS / RequireJS style
-  // top-level wrapped in a function). In globalReturn mode the parser emits
-  // a synthetic outer GLOBAL scope above the program scope so user-declared
-  // top-level vars stay inside the function-like inner, not the global.
-  const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
-  // sourceType: "commonjs" is equivalent to script + globalReturn (ESLint's
-  // espree convention — the file is wrapped in a CommonJS function shell).
-  const globalReturn = options.sourceType === "commonjs" ||
-    !!(options.parserOptions &&
-       options.parserOptions.ecmaFeatures &&
-       options.parserOptions.ecmaFeatures.globalReturn);
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | (globalReturn ? 0x40 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options) | _decoratorBits(options);
 
   // Pass globals as null-separated UTF-8 bytes so Zig pre-declares them in scope 0,
   // making scope.through exact without JS post-processing.
@@ -634,13 +626,6 @@ function parseSource(source, options = {}) {
   if (bytesUsed === 0) throw new Error("ez: parse failed (invalid source)");
 
   getTagNames();
-  // Allow caller to override source_type in the header (offset 84).
-  // Needed when parsing script-mode code (sourceType: "script").
-  if (options.sourceType === "script") {
-    new DataView(buf).setUint32(H_SOURCE_TYPE, 0, true);
-  } else if (options.sourceType === "module") {
-    new DataView(buf).setUint32(H_SOURCE_TYPE, 1, true);
-  }
   const view = _newAstView(buf);
   // Stash the exact base language the buffer was parsed with so the type-aware
   // bridge (ts-type-facade) parses identically when it must fall back to a fresh
@@ -668,8 +653,8 @@ function parse(filePath, options = {}) {
   const b = loadBinding();
   const lang = options.lang ? LANG[options.lang] ?? LANG.js : detectLang(filePath);
 
-  // options.sourceType: "module" | "commonjs" | "script" (default script).
-  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | _decoratorBits(options);
+  // Resolve the source type from the options and file extension.
+  const langWithFlag = lang | _sourceTypeBits(options, filePath) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath, buf => b.parseFile(buf, filePath, langWithFlag), max);
@@ -711,13 +696,7 @@ function lintSourceNative(source, options = {}) {
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
 
-  // Forward sourceType — bit 7 of lang_val encodes module mode in
-  // napi.lint (mirroring parseAndLint), bit 6 globalReturn.  Top-level
-  // await / for-await / await-using only parse in module mode; CommonJS
-  // top-level `return` only with globalReturn.
-  const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && options.sourceType !== "commonjs" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | (options.sourceType === "commonjs" ? 0x40 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options) | _decoratorBits(options);
 
   let configBuf;
   if (options.config instanceof Uint8Array) {
@@ -744,9 +723,7 @@ function parseAndLintSource(source, options = {}) {
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
 
-  const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options) | _decoratorBits(options);
 
   let configBuf;
   if (options.config instanceof Uint8Array) {
@@ -768,8 +745,6 @@ function parseAndLintSource(source, options = {}) {
   if (bytesUsed === 0) throw new Error("ez: parseAndLintSource failed (invalid source)");
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(buf).setUint32(H_SOURCE_TYPE, 0, true);
-  else if (options.sourceType === "module") new DataView(buf).setUint32(H_SOURCE_TYPE, 1, true);
 
   const srcBytes = new Uint8Array(buf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
@@ -843,9 +818,7 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
 
-  const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options) | _decoratorBits(options);
 
   const { sourceStart, sourceLen } = _encodeSourceInto(source, targetBuf);
 
@@ -860,8 +833,6 @@ function parseSourceIntoBuffer(source, targetBuf, options = {}) {
   if (bytesUsed === 0) throw _intoBufferError("parseSourceIntoBuffer", targetBuf);
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 0, true);
-  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 1, true);
   return { ast: _newAstView(targetBuf), sourceStart, sourceLen };
 }
 
@@ -882,9 +853,7 @@ function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
     ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
 
-  const isModule = options.sourceType === "module" ||
-    (options.sourceType !== "script" && detectIsModule(options.filename));
-  const langWithFlag = lang | (isModule ? 0x80 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options) | _decoratorBits(options);
 
   const { sourceStart, sourceLen } = _encodeSourceInto(source, targetBuf);
   _ensureLintOutBuf(sourceLen);
@@ -907,8 +876,6 @@ function parseAndLintSourceIntoBuffer(source, targetBuf, options = {}) {
   if (bytesUsed === 0) throw _intoBufferError("parseAndLintSourceIntoBuffer", targetBuf);
 
   getTagNames();
-  if (options.sourceType === "script") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 0, true);
-  else if (options.sourceType === "module") new DataView(targetBuf).setUint32(H_SOURCE_TYPE, 1, true);
 
   const srcBytes = new Uint8Array(targetBuf, sourceStart, sourceLen);
   const diags = _parseDiags(bytesUsed, srcBytes);
@@ -922,10 +889,10 @@ function parseAndLintNative(filePath, options = {}) {
   if (_lintOutBuf.byteLength < 64 * 1024) _lintOutBuf = new ArrayBuffer(128 * 1024);
 
   const configBuf = options.config instanceof Uint8Array ? options.config : undefined;
-  // options.sourceType: "module" | "commonjs" | "script" (default script).
+  // Resolve the source type from the options and file extension.
   // options.lintOnParseError: run native rules even if the file has parse
   // errors (bit 8), for files the user parses with a custom parser.
-  const langWithFlag = lang | _sourceTypeBits(options.sourceType) | (options.lintOnParseError ? 0x100 : 0) | _decoratorBits(options);
+  const langWithFlag = lang | _sourceTypeBits(options, filePath) | (options.lintOnParseError ? 0x100 : 0) | _decoratorBits(options);
   const max = _maxBufferBytes(options);
   _setNativeMax(b, max);
   const { buf, bytesUsed } = _parseFileGrowing(filePath,
@@ -1027,7 +994,7 @@ function parseSourceLean(source, options = {}) {
   const lang = options.lang ? LANG[options.lang] ?? LANG.js
     : options.filename ? detectLang(options.filename) : LANG.js;
   return _withScratchBuffer(source, (buf, sourceStart, sourceLen) =>
-    b.parseLean(buf, sourceStart, sourceLen, lang | _decoratorBits(options)));
+    b.parseLean(buf, sourceStart, sourceLen, lang | _sourceTypeBits(options) | _decoratorBits(options)));
 }
 
 module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, detectLang, LANG, HEADER_SIZE, MAGIC };

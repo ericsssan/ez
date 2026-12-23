@@ -37,26 +37,23 @@ fn skipKind(kind: BindingKind) bool {
     return kind == .implicit_global;
 }
 
-/// Skip a class_expr_name inner binding when the outer binding is a class_decl
-/// pointing to the SAME class expression. This handles a semantic-analyzer artefact
-/// where class expressions emit both a class_decl in the outer scope AND a
-/// class_expr_name in the class's own scope; the latter must not shadow the former.
-fn isClassExprNameDuplicate(
+/// A named class can bind its own name inside the class and in the enclosing scope.
+fn isSameClassBinding(
     ctx: *const LintContext,
-    syms: anytype,
-    inner: SymbolId,
+    inner_decl: NodeIndex,
     inner_kind: BindingKind,
+    outer_decl: NodeIndex,
     outer_kind: BindingKind,
 ) bool {
-    if (inner_kind != .class_expr_name) return false;
+    if (inner_kind != .class_decl and inner_kind != .class_expr_name) return false;
     if (outer_kind != .class_decl and outer_kind != .class_expr_name) return false;
-    // Both inner and outer must share the same class node.
-    const inner_decl = syms.getDeclNode(inner);
-    if (inner_decl == .none) return false;
-    // inner_decl is the name identifier; its parent is the class expression.
-    const inner_class = ctx.parentOf(inner_decl);
-    if (inner_class == .none) return false;
-    return true; // same class expression produces both bindings → skip
+    if (outer_decl == .none) return false;
+    const class = ctx.parentOf(inner_decl);
+    if (class == .none or class != ctx.parentOf(outer_decl)) return false;
+    return switch (ctx.ast.nodeTag(class)) {
+        .class_decl, .class_expr => true,
+        else => false,
+    };
 }
 
 /// Returns true when `tag` is a function EXPRESSION node (not a declaration).
@@ -422,8 +419,8 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const outer_decl = syms.getDeclNode(outer);
         if (outer_decl == .none and !outer_is_global) continue;
 
-        // Skip class_expr_name that shadows the same class's outer class_decl binding.
-        if (isClassExprNameDuplicate(ctx, syms, inner, inner_kind, outer_kind)) continue;
+        // A class's inner and outer bindings do not shadow one another.
+        if (isSameClassBinding(ctx, inner_decl, inner_kind, outer_decl, outer_kind)) continue;
 
         // isFunctionNameInitializerException
         if (isFunctionNameInitException(ctx, syms, inner, inner_kind, outer_decl)) continue;
@@ -443,9 +440,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             if (isInTypeLevelFunctionScope(ctx, scopes, inner_scope)) continue;
         }
 
-        // isExternalDeclarationMerging
-        if (inner_kind == .namespace_decl or inner_kind == .class_decl or
-            inner_kind == .function_decl or inner_kind == .function_decl_annex_b)
+        // External declaration merging does not apply to declarations in blocks.
+        if (inner_scope_kind != .block and (inner_kind == .namespace_decl or inner_kind == .class_decl or
+            inner_kind == .function_decl or inner_kind == .function_decl_annex_b))
         {
             const parent_of_inner = scopes.parent(inner_scope);
             if (parent_of_inner.isValid()) {

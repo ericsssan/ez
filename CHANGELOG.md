@@ -19,6 +19,18 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).
+- CommonJS files accept top-level `return` in the CLI and JavaScript API.
+  The es-parser update also fixes false parse errors for function expressions
+  named `get`, trailing hyphens after Unicode regex class escapes,
+  and default imports named `async` (#13).
+- The AST reports the source type actually used for parsing. Script and
+  CommonJS inputs report `script`. Previously, either could report `module`.
+- The JavaScript file parse helpers infer module mode for `.mjs` and `.mts`,
+  matching the source-string helpers.
+- Native `--dump-ast` and `--dump-tokens` read `languageOptions`. An explicit
+  `--config` file that cannot be loaded exits with status 2.
+- `no-shadow` no longer reports a class name as shadowing itself.
+- Fix an intermittent crash in `no-unnecessary-type-arguments`.
 - A config file that fails to load (a syntax error, a missing import, a
   throw) is now a fatal error naming the file, and `ez lint` / `ez check` exit
   2, as ESLint does. Before, ez silently used the default rules and could exit
