@@ -2,7 +2,7 @@
 
 const { nodeView, _nodeViewRaw, NONE, effectiveTypeName, T, getChainExprIfOutermost } = require("./estree-adapter");
 const { completeNode, completeVisitorNodes, originalCallback, setHidden } = require("./node-keys");
-const { getBindingKindNames } = require("./index");
+const { getBindingKindNames, REBUILD_HINT } = require("./index");
 const { RuleMetadataIndex, DEFAULT_STRATEGY } = require("./rule-metadata");
 
 // Rules verified to work with the native type facade (js/ts-type-facade.js) at
@@ -302,10 +302,10 @@ function _readBindingKinds(names) {
   const kinds = {};
   for (const name in _DEF_TYPE_BY_KIND_NAME) {
     kinds[name] = names.indexOf(name);
-    if (kinds[name] < 0) throw new Error(`ez: es-parser has no binding kind "${name}"`);
+    if (kinds[name] < 0) throw new Error(`ez: es-parser has no binding kind "${name}". ${REBUILD_HINT}`);
   }
   const defTypes = names.map(name => {
-    if (kinds[name] === undefined) throw new Error(`ez: no definition type for es-parser's binding kind "${name}"`);
+    if (kinds[name] === undefined) throw new Error(`ez: no definition type for es-parser's binding kind "${name}". ${REBUILD_HINT}`);
     return _DEF_TYPE_BY_KIND_NAME[name];
   });
   return { kinds, defTypes };
@@ -1596,7 +1596,8 @@ const _scopeProto = {
     const rt = _activeBuilder._buildScopeRefsAndThrough(this._scopeId, this, cs);
     this._refs = rt[0];
     this._throughResolved = rt[1];
-    this._throughUnresolved = rt[2];
+    this._throughUnresolved = this._kind === 2 || this._kind === 11
+      ? _withoutUnboundParams(rt[2], this.block) : rt[2];
     this._through = null; // lazy-concat on first `.through` access
     // FEN-ref population that used to live here (manual push of body-local
     // refs whose name matches the FE name onto a synthetic fenVar) is now
@@ -1659,6 +1660,32 @@ Object.defineProperties(_scopeProto, {
   childScopes: { get() { this._ensureChildren();    return this._children; }, configurable: true, enumerable: true },
   thisFound:   { get() { this._ensureThisFound();   return this._thisFound; }, configurable: true, enumerable: true },
 });
+
+/**
+ * The references that are not to a parameter like `a` in `{ a = 1 }`, for which
+ * es-parser has no binding, except in function declarations. Without this they
+ * would look like undefined globals. It can go once ez uses an es-parser with
+ * these bindings (es-parser #144).
+ */
+function _withoutUnboundParams(refs, fn) {
+  if (refs.length === 0 || !fn?.params?.length) return refs;
+  let names = null;
+  const visit = pattern => {
+    switch (pattern?.type) {
+      case "AssignmentPattern": return visit(pattern.left);
+      case "RestElement": return visit(pattern.argument);
+      case "ArrayPattern": return pattern.elements.forEach(visit);
+      case "ObjectPattern":
+        for (const property of pattern.properties) {
+          if (property.type !== "Property") visit(property);
+          else if (property.shorthand && property.value?.type === "AssignmentPattern") (names ??= new Set()).add(property.value.left.name);
+          else visit(property.value);
+        }
+    }
+  };
+  fn.params.forEach(visit);
+  return names === null ? refs : refs.filter(ref => !names.has(ref.identifier?.name));
+}
 
 const _fenScopeProto = {
   lookup(name) { return this.set.get(name) || null; },
@@ -3022,7 +3049,8 @@ class SourceCode {
 
   /**
    * In `function b() { var b; b; }` es-parser resolves the references in the body
-   * to the function's name. Move them to the `var`. Those in the parameters stay.
+   * to the function's name. Move them to the `var`. Those in the parameters stay,
+   * unless the local is a parameter itself.
    */
   _moveReferencesToLocalVars() {
     const ast = this._ast;
@@ -3030,46 +3058,54 @@ class SourceCode {
     ast._localVarRefsMoved = true;
     const kinds = ast._symKinds;
     if (!kinds || !ast._symRefBySym || !ast._scopeBindCount) return;
+    const all = ast._symRefBySym;
+    const refIdsOf = symId => all.subarray(ast._symRefStarts[symId], ast._symRefEnds[symId]);
+    const changed = []; // [symbol, its references]
+    let length = all.length;
     for (let nameId = kinds.indexOf(BK_FN_EXPR_NAME); nameId >= 0; nameId = kinds.indexOf(BK_FN_EXPR_NAME, nameId + 1)) {
-      const refStart = ast._symRefStarts[nameId], refEnd = ast._symRefEnds[nameId];
-      if (refStart === refEnd) continue;
+      const refIds = refIdsOf(nameId);
+      if (refIds.length === 0) continue;
       const fnScopeId = ast._symScopeIds[nameId];
       const bodyScopeId = this._functionBodyScopeId(fnScopeId);
-      if (bodyScopeId === NONE) continue;
       const localId = this._symIdInScopes(ast._symName(nameId), nameId, fnScopeId, bodyScopeId);
       if (localId === NONE) continue;
-      const inBody = refId => {
+      const isToLocal = refId => {
+        if (kinds[localId] === BK_PARAMETER) return true;
         let scopeId = ast._refScopeIds[refId];
         while (scopeId !== NONE && scopeId !== fnScopeId && scopeId !== bodyScopeId) scopeId = ast._scopeParents[scopeId];
         return scopeId === bodyScopeId;
       };
-      const refIds = ast._symRefBySym.subarray(refStart, refEnd);
-      const moved = refIds.filter(inBody);
+      const moved = refIds.filter(isToLocal);
       if (moved.length === 0) continue;
-      if (!ast._ownsReferenceTables) {
-        // Views on the parse buffer until now.
-        ast._ownsReferenceTables = true;
-        for (const key of ["_refSymbolIds", "_symRefStarts", "_symRefEnds"]) ast[key] = ast[key].slice();
-      }
-      const local = ast._symRefBySym.subarray(ast._symRefStarts[localId], ast._symRefEnds[localId]);
-      const kept = refIds.filter(refId => !inBody(refId));
-      const all = ast._symRefBySym;
-      const lists = new Uint32Array(all.length + moved.length + local.length + kept.length);
-      lists.set(all);
-      lists.set([...local, ...moved].sort((a, b) => a - b), all.length);
-      lists.set(kept, all.length + local.length + moved.length);
-      ast._symRefBySym = lists;
-      ast._symRefStarts[localId] = all.length;
-      ast._symRefEnds[localId] = ast._symRefStarts[nameId] = all.length + local.length + moved.length;
-      ast._symRefEnds[nameId] = lists.length;
-      for (const refId of moved) ast._refSymbolIds[refId] = localId;
+      const local = refIdsOf(localId);
+      changed.push([localId, Uint32Array.from([...local, ...moved]).sort()], [nameId, refIds.filter(refId => !isToLocal(refId))]);
+      length += local.length + refIds.length;
     }
+    if (changed.length === 0) return;
+    // Copy the tables once for the whole file, because they are views on the parse
+    // buffer. The changed lists go after the old ones.
+    const lists = new Uint32Array(length);
+    const starts = ast._symRefStarts.slice(), ends = ast._symRefEnds.slice();
+    const symbolIds = ast._refSymbolIds.slice();
+    lists.set(all);
+    let end = all.length;
+    for (const [symId, refIds] of changed) {
+      lists.set(refIds, end);
+      starts[symId] = end;
+      ends[symId] = end += refIds.length;
+      for (const refId of refIds) symbolIds[refId] = symId;
+    }
+    ast._symRefBySym = lists;
+    ast._symRefStarts = starts;
+    ast._symRefEnds = ends;
+    ast._refSymbolIds = symbolIds;
   }
 
   /** Another symbol called `name` in one of two scopes, or NONE. */
   _symIdInScopes(name, exceptId, ...scopeIds) {
     const ast = this._ast;
     for (const scopeId of scopeIds) {
+      if (scopeId === NONE) continue;
       const start = ast._scopeBindStart[scopeId];
       for (let i = start; i < start + ast._scopeBindCount[scopeId]; i++) {
         const symId = ast._scopeSymIds ? ast._scopeSymIds[i] : i;
@@ -6785,7 +6821,11 @@ function _classifyRuleAccess(handler) { return _analyzeHandler(handler).ruleAcce
 
 /**
  * Sort handlers within a fused group respecting the dependency DAG:
- * writers → independents → readers (within each tier, by cost).
+ * writers → independents → readers, the first two by cost.
+ *
+ * Readers can write as well, in functions that they call: the no-unused-vars of
+ * @typescript-eslint marks enum members as used. They keep the order of the
+ * rules in the config, as in ESLint.
  */
 function _sortByDependency(items) {
   const ORDER = { writer: 0, independent: 1, reader: 2 };
@@ -6794,6 +6834,7 @@ function _sortByDependency(items) {
     const bInner = b._state ? b._state.inner : b.handler;
     const orderDiff = ORDER[_analyzeHandler(aInner).ruleAccess] - ORDER[_analyzeHandler(bInner).ruleAccess];
     if (orderDiff !== 0) return orderDiff;
+    if (_analyzeHandler(aInner).ruleAccess === 'reader') return a._ruleIdx - b._ruleIdx;
     return a.cost - b.cost;
   });
 }

@@ -4,6 +4,27 @@ const { T, OPERATOR_BY_TAG } = require("./tags");
 
 // ── Token tag constants ───────────────────────────────────────────
 const TOK_KW_TYPE = 58;   // kw_type token tag
+const TOK_TEMPLATE_HEAD = 3;     // `...${
+const TOK_TEMPLATE_TAIL = 5;     // }...`
+const TOK_TEMPLATE_NO_SUB = 6;   // `...`
+const TOK_KW_EXPORT = 18;
+const TOK_KW_NEW = 27;
+const TOK_L_PAREN = 72;
+const TOK_R_PAREN = 73;
+const TOK_L_BRACE = 74;
+const TOK_R_BRACE = 75;
+const TOK_L_BRACKET = 76;
+const TOK_R_BRACKET = 77;
+const TOK_SEMICOLON = 78;
+const TOK_COMMA = 79;
+const TOK_DOT = 80;
+const TOK_QUESTION_DOT = 83;
+const TOK_BANG = 97;
+const TOK_LESS = 98;
+const TOK_GREATER = 99;
+const TOK_GREATER2 = 101;        // >>
+const TOK_GREATER3 = 102;        // >>>
+const TOK_AT = 134;
 
 // ── Packed modifier bit constants ────────────────────────────────
 // Match ast.zig ModifierBit
@@ -647,6 +668,8 @@ class AstView {
       // at _NodeView_LR construction time rather than triggering a lazy build mid-traversal.
       this._buildSymNameCache();
     }
+
+    _moveDecoratedStarts(this);
   }
 
   /** Decoded source text (lazy). */
@@ -1284,7 +1307,13 @@ const _WORDS_AFTER_DECORATORS = new Set([
   "static", "async", "get", "set", "*", "public", "private", "protected", "readonly", "abstract", "declare",
   "override", "accessor", "export", "default",
 ]);
-const _CLOSING = { ")": "(", ">": "<" };
+const _OPENING_TOKEN = {
+  [TOK_R_PAREN]: TOK_L_PAREN, [TOK_R_BRACE]: TOK_L_BRACE, [TOK_R_BRACKET]: TOK_L_BRACKET,
+  [TOK_TEMPLATE_TAIL]: TOK_TEMPLATE_HEAD,
+};
+const _ANGLE_DEPTH = { [TOK_LESS]: 1, [TOK_GREATER]: -1, [TOK_GREATER2]: -2, [TOK_GREATER3]: -3 };
+
+const _tokenText = (ast, i) => i < 0 ? "" : ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
 
 function _decoratorsBefore(node) {
   const isParam = _DECORATED_PARAM_TAGS.has(node._tag);
@@ -1293,43 +1322,128 @@ function _decoratorsBefore(node) {
   // `@d a = 1` decorates the whole parameter.
   const parentIdx = ast._parentData ? ast._parentData[node._i] : NONE;
   if (isParam && parentIdx !== NONE && ast._nodeTags[parentIdx] === T.assignment_pattern) return [];
-  const text = i => i < 0 ? "" : ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
-  const isNamePart = i => text(i - 1) === "@" || text(i - 1) === ".";
-  let last = node.mainToken - 1;
-  const found = [];
-  for (;;) {
-    while (!isParam && _WORDS_AFTER_DECORATORS.has(text(last)) && !isNamePart(last)) last--;
-    const at = _decoratorStart(text, last);
-    if (at < 0) break;
-    found.push([at, last]);
-    last = at - 1;
-  }
-  // The key of a class member also follows the member's decorators.
-  if (isParam && text(last) !== "(" && text(last) !== ",") return [];
-  return found.reverse().map(([first, end]) => _decorator(node, first, end));
+  return _decoratorSpans(ast, node.mainToken, isParam).map(([at, last]) => _decorator(node, at, last));
 }
 
-/** The token index of the `@` of a decorator that ends with token `last`, or -1. */
-function _decoratorStart(text, last) {
-  let i = last;
-  while (i > 0) {
-    for (let close = text(i); close in _CLOSING; close = text(i)) {
-      const open = _CLOSING[close];
-      for (let depth = 1; depth > 0;) {
-        if (--i < 0) return -1;
-        const token = text(i);
-        if (token === close) depth++;
-        else if (token === open) depth--;
-        else if (close === ">" && (token === ";" || token === "{")) return -1; // a comparison
-      }
-      if (text(--i) === "@") return i;
-    }
-    // `i` is at a name now.
-    if (text(i - 1) === "@") return i - 1;
-    if (text(i - 1) !== ".") return -1;
-    i -= 2;
+/** First and last token of each decorator before `mainToken`, in source order. */
+function _decoratorSpans(ast, mainToken, isParam) {
+  const starts = _decoratorStarts(ast);
+  const spans = [];
+  if (starts.size === 0) return spans;
+  let last = mainToken - 1;
+  // The bound is for fields that are called like a modifier: `get` on many lines.
+  for (let words = 0; words <= _WORDS_AFTER_DECORATORS.size;) {
+    const at = starts.get(last);
+    if (at !== undefined) {
+      spans.push([at, last]);
+      last = at - 1;
+    } else if (!isParam && _WORDS_AFTER_DECORATORS.has(_tokenText(ast, last))) {
+      last--;
+      words++;
+    } else break;
   }
-  return -1;
+  // The key of a class member also follows the member's decorators.
+  if (isParam && ast._tokTags[last] !== TOK_L_PAREN && ast._tokTags[last] !== TOK_COMMA) return [];
+  return spans.reverse();
+}
+
+/** The `@` token of each decorator in the file, by the decorator's last token. */
+function _decoratorStarts(ast) {
+  if (ast._decoratorStartByEnd) return ast._decoratorStartByEnd;
+  const starts = new Map();
+  const tags = ast._tokTags;
+  let at = tags.indexOf(TOK_AT);
+  if (at >= 0) {
+    const closing = _closingTokens(tags, at);
+    for (; at >= 0; at = tags.indexOf(TOK_AT, at + 1)) {
+      const last = _decoratorEnd(ast, closing, at);
+      if (last > 0) starts.set(last, at);
+    }
+  }
+  return ast._decoratorStartByEnd = starts;
+}
+
+/** For each opening bracket from token `first` on, the token that closes it. Else 0. */
+function _closingTokens(tags, first) {
+  const closing = new Uint32Array(tags.length);
+  const open = [];
+  for (let i = first; i < tags.length; i++) {
+    const tag = tags[i];
+    if (tag === TOK_L_PAREN || tag === TOK_L_BRACE || tag === TOK_L_BRACKET || tag === TOK_TEMPLATE_HEAD) open.push(i);
+    else if (_OPENING_TOKEN[tag] !== undefined && open.length > 0 && tags[open[open.length - 1]] === _OPENING_TOKEN[tag]) {
+      closing[open.pop()] = i;
+    }
+  }
+  return closing;
+}
+
+/** The last token of the decorator that starts with the `@` at token `at`, or 0. */
+function _decoratorEnd(ast, closing, at) {
+  const tags = ast._tokTags;
+  let last = at + 1;
+  while (tags[last] === TOK_KW_NEW) last++;
+  if (tags[last] === TOK_L_PAREN) last = closing[last];
+  else if (!/^[\p{ID_Start}$_#\\]/u.test(_tokenText(ast, last))) return 0;
+  while (last > 0) {
+    const next = last + 1;
+    switch (tags[next]) {
+      case TOK_DOT:
+        last = next + 1;
+        break;
+      case TOK_QUESTION_DOT: // before a name, `(` or `[`
+        last = closing[next + 1] || next + 1;
+        break;
+      case TOK_BANG:
+      case TOK_TEMPLATE_NO_SUB:
+        last = next;
+        break;
+      case TOK_L_PAREN:
+      case TOK_TEMPLATE_HEAD:
+        last = closing[next];
+        break;
+      case TOK_LESS:
+        last = _typeArgumentsEnd(ast, closing, next);
+        break;
+      default: // `[` is the key of what is decorated
+        return last;
+    }
+  }
+  return 0;
+}
+
+/** The `>` that closes the `<` at token `i`, or 0. */
+function _typeArgumentsEnd(ast, closing, i) {
+  const tags = ast._tokTags;
+  for (let depth = 0; i < tags.length; i++) {
+    const tag = tags[i];
+    const change = _ANGLE_DEPTH[tag];
+    if (change !== undefined) {
+      // Where es-parser parses type arguments that start with `<<` or end in `>>`,
+      // it leaves one token with a wrong range, and the others are lost.
+      if (ast._tokEnds[i] - ast._tokStarts[i] !== Math.abs(change)) return 0;
+      depth += change;
+      if (depth <= 0) return depth === 0 ? i : 0;
+    } else if (closing[i] > 0) i = closing[i];
+    else if (tag === TOK_SEMICOLON || tag === TOK_AT || _OPENING_TOKEN[tag] !== undefined) return 0;
+  }
+  return 0;
+}
+
+/**
+ * js_buffer.zig lets a decorated class or member start at its first decorator,
+ * but it only knows decorators like `@a.b` and `@a()`. Do the same for the others.
+ */
+function _moveDecoratedStarts(ast) {
+  if (!ast._nodeStartPosArr || !ast._tokEnds || _decoratorStarts(ast).size === 0) return;
+  for (let i = 0; i < ast.nodeCount; i++) {
+    if (!_DECORATED_TAGS.has(ast._nodeTags[i])) continue;
+    const mainToken = ast._mainTokens[i];
+    const spans = _decoratorSpans(ast, mainToken, false);
+    // The class in `@d export class K {}` starts after `export`.
+    if (spans.length === 0 || ast._tokTags.subarray(spans.at(-1)[1], mainToken).includes(TOK_KW_EXPORT)) continue;
+    const start = ast._tokStarts[spans[0][0]];
+    if (start < ast._nodeStartPosArr[i]) ast._nodeStartPosArr[i] = start;
+  }
 }
 
 function _decorator(node, at, last) {
@@ -1371,6 +1485,19 @@ function _expressionAt(ast, start, end) {
     if (ast._nodeEndPosArr[nodes[i]] === end) { found = nodes[i]; break; }
   }
   return nodeView(ast, found);
+}
+
+/** The first ts_type_annotation after each node that is the parent of one. */
+function _annotationsByParent(ast) {
+  if (ast._annotationByParent) return ast._annotationByParent;
+  const children = new Map();
+  const tags = ast._nodeTags, parents = ast._parentData;
+  if (parents) {
+    for (let i = tags.indexOf(T.ts_type_annotation); i >= 0; i = tags.indexOf(T.ts_type_annotation, i + 1)) {
+      if (parents[i] < i && !children.has(parents[i])) children.set(parents[i], i);
+    }
+  }
+  return ast._annotationByParent = children;
 }
 
 const NodeProto = {
@@ -2575,8 +2702,8 @@ const NodeProto = {
   },
 
   /**
-   * node.decorators — read from the tokens before the node, because the parser
-   * does not link decorators to what they decorate.
+   * node.decorators — found in the tokens, because the parser does not link
+   * decorators to what they decorate.
    */
   get decorators() {
     const _synthBundle = _getSynth(this);
@@ -3442,27 +3569,21 @@ const NodeProto = {
     }
     // ArrayPattern / ObjectPattern in a VariableDeclarator: the type annotation is parsed
     // after the pattern elements but the declarator node stores lhs=binding, rhs=init.
-    // The ts_type_annotation node sits between pattern end and init in the node array.
+    // The ts_type_annotation node sits between the pattern and the declarator in the
+    // node array, and before the init in the source.
     if (t === T.array_pattern || t === T.object_pattern) {
       const parent = ast._parentData ? ast._parentData[this._i] : NONE;
       if (parent !== NONE && ast._nodeTags[parent] === T.declarator) {
         const init = ast.nodeRhs(parent);
-        const startScan = this._i + 1;
-        const endScan = init !== NONE ? init : ast.nodeCount;
-        for (let c = startScan; c < endScan; c++) {
+        const initStart = init === NONE ? Infinity : ast._nodeStartPos(init);
+        for (let c = this._i + 1; c < parent && ast._nodeStartPos(c) < initStart; c++) {
           if (ast._nodeTags[c] === T.ts_type_annotation) return nodeView(ast, c);
         }
       }
     }
     // General case: find a TSTypeAnnotation child
-    const pd = ast._parentData;
-    if (!pd) return undefined;
-    const myIdx = this._i;
-    for (let c = myIdx + 1; c < ast.nodeCount; c++) {
-      if (pd[c] !== myIdx) continue;
-      if (ast._nodeTags[c] === T.ts_type_annotation) return nodeView(ast, c);
-    }
-    return undefined;
+    const child = _annotationsByParent(ast).get(this._i);
+    return child === undefined ? undefined : nodeView(ast, child);
   },
 
   /**

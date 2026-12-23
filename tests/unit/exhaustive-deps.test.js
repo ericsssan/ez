@@ -28,11 +28,11 @@ const hooks = req("eslint-plugin-react-hooks");
 const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 const print = value => console.log(JSON.stringify(value));
 const languageOptions = filename => ({
-  ...(filename.endsWith("x") && filename.includes(".ts") ? { parser: tsParser } : {}),
+  ...(/\\.tsx?$/.test(filename) ? { parser: tsParser } : {}),
   parserOptions: { ecmaFeatures: { jsx: true } },
 });
 const eslint = (source, filename, plugins, rules) => new Linter().verify(source, [{
-  files: ["**/*.jsx", "**/*.tsx"], languageOptions: languageOptions(filename), plugins, rules,
+  files: ["**/*.jsx", "**/*.ts", "**/*.tsx"], languageOptions: languageOptions(filename), plugins, rules,
 }], { filename });
 const ezConfig = { noConfigLookup: true, plugins: [{ prefix: "react-hooks", plugin: hooks }], rules: { "react-hooks/exhaustive-deps": "error" } };
 // What \`inspect\` returns for the Program node, in ez and in ESLint.
@@ -222,6 +222,13 @@ type Y<T> = T extends (infer R)[] ? { [k in E]?: R } : [a: string, ...b: T[]] | 
 namespace S.T { export const u = x as unknown satisfies any; }
 declare module "z" { export function w(): void; }
 `;
+// The decorators that ez parses on classes, except those in the todo below.
+const DECORATORS = ["d", "d()", "d()()", "a.b", "a.b()", "get", "a.static()", "(d)", "(d.e)", "(a.b())", "(d)()", "d<T>()", "d<A, B>()", "d<A[]>()",
+  "d<{ x: 1; y: 2 }>()", "d<() => void>()", "d(a > b, a < b)", "a!.b", "a?.b", "a?.()", "a`x`", "a`x${1}y${`n`}z`()", "new D()", "this.x"];
+const onClasses = d => `@${d} class A {}\n@${d} @z abstract class B {}\n@${d} export class C {}\nf(@${d} class N { m() { return 1; } });\ng(1, @${d} class {});\nmixin(@${d} class extends B {});`;
+const onMembers = d => `class K { @${d} x = 1; @${d} m() {} @${d} static readonly y; @${d} [z]() {} @${d} accessor q; @${d} get g() { return 1; } }`;
+// The others are an error on a class member in ez's parser.
+const ON_MEMBERS = DECORATORS.filter(d => !/^\(d\)\(|\)\(|\?|`|^new/.test(d));
 
 describe("what the rule reads", () => {
   test("nodes have ESLint's keys, and no walk through them goes back up", () => {
@@ -328,6 +335,50 @@ describe("what the rule reads", () => {
     expect(ez).toEqual(eslint);
   }, TEST_TIMEOUT);
 
+  test("references move to a parameter with the name of its function expression", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const names = ["no-func-assign", "no-unused-vars", "no-shadow", "no-use-before-define"];
+      print(input.map(source => reportsOfBoth(source, "a.jsx", "", Object.fromEntries(names.map(name => [name, builtinRules.get(name)])))));`, [
+      "(function b(x = b, { b } = {}) { return x; })", "(function b(x = () => b, b) { return x; })", "(function b(b, x = b) { return x; })",
+      "(function b(x = b) { var b = 1; return x; })",
+    ]);
+    for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
+    expect(results.map(({ ez }) => ez.filter(([id]) => id === "no-unused-vars").length)).toEqual([0, 0, 0, 1]);
+  }, TEST_TIMEOUT);
+
+  test("moving references copies the table once", () => {
+    const results = inChild(`
+      const { set } = Uint32Array.prototype;
+      const work = source => {
+        const ast = parseSource(source, { filename: "a.js" });
+        let copied = 0;
+        Uint32Array.prototype.set = function (from, at) { copied += from.length; return set.call(this, from, at); };
+        runPlugins(ast, [{ meta: { name: "test/none" }, create: () => ({ Program() {} }) }], { filename: "a.js", tagNames: getTagNames() });
+        Uint32Array.prototype.set = set;
+        return copied;
+      };
+      print(input.map(line => [work(line.repeat(200)), work(line.repeat(400))]));`,
+    ["(function b() { var b; b; });", "(function b(x = b, b) { b; });"]);
+    for (const [small, large] of results) {
+      expect(small).toBeGreaterThan(0);
+      expect(large).toBeLessThan(small * 2.2);
+    }
+  }, TEST_TIMEOUT);
+
+  test("a parameter that es-parser does not bind is not an undefined global", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      print(input.map(source => reportsOfBoth(source, "a.jsx", "", { "no-undef": builtinRules.get("no-undef") })));`, [
+      "memo(function F({ size = 1 }) { return size; })",
+      "x(function F({ a: { b = 1 }, c: [{ d = 1 }], ...e }, [{ g = 2 } = {}], ...[{ h = 1 }]) { return () => b + d + e + g + h + zz; })",
+      "x({ m({ a = 1 }) { return a; }, set s({ b: { c = 1 } }) { c + d; } })", "class A { m({ a = 1 }) { return a + b; } }",
+      "x(({ a = 1 }) => a, a)", "x(function F({ a = 1 }) { return { m() { return a; } }; })",
+    ]);
+    for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
+    expect(results[1].ez.length).toBe(2);
+  }, TEST_TIMEOUT);
+
   test("`arguments` references are in source order", () => {
     const { ez, eslint } = inChild(`
       print(inspectBoth(input, "a.jsx", (program, sourceCode) =>
@@ -342,6 +393,12 @@ describe("what the rule reads", () => {
     const inputs = [
       ["varied.js", VARIED.replace(/^  return <.*$/m, "")], ["varied.jsx", VARIED], ["varied.tsx", VARIED],
       ["varied.ts", VARIED_TS], ["decorator.ts", "@(a.b()) class A { @m.obs x = 1; @a @b() [y] = 1; }"],
+      ...["ts", "tsx"].flatMap(extension => [
+        ...DECORATORS.map(d => [`@${d}.${extension}`, onClasses(d)]), ...ON_MEMBERS.map(d => [`member @${d}.${extension}`, onMembers(d)]),
+        [`parameters.${extension}`, "class K { constructor(@(d) private x: string, @(d.e) y = 1, @d() ...z) {} m(@d a, @(d) { b }, @d.e() [c]) {} }"],
+        [`shifts.${extension}`, "f(@d<A<B>>() class {}, a > b); f(@d<A<B<C>>>() class { @d<A<B>>() x = a > b; }, a > b);"],
+        [`annotations.${extension}`, "for (const { a } of b) {} const [c] = (d: T) => d; function f(e: U) {}"],
+      ]),
       ...fs.readdirSync(fixtures).filter(f => f.endsWith(".js")).map(f => [f, fs.readFileSync(path.join(fixtures, f), "utf8")]),
     ];
     const results = inChild(`
@@ -417,20 +474,97 @@ describe("what the rule reads", () => {
     expect(decorated.ez).toEqual(decorated.eslint);
   }, TEST_TIMEOUT);
 
+  test("every form of decorator is found, and what it decorates starts there", () => {
+    const list = `
+      const list = program => {
+        const out = [];
+        const queue = [program];
+        for (const node of queue) {
+          if (/^Class(Decl|Expr)|Definition$|^Accessor/.test(node.type)) out.push([node.type, ...node.range, ...node.decorators.flatMap(d => d.range)].join(" "));
+          for (const [key, value] of Object.entries(node)) if (key !== "parent" && key !== "tokens" && key !== "comments") {
+            for (const child of [value].flat()) if (typeof child?.type === "string") queue.push(child);
+          }
+        }
+        return out.sort();
+      };`;
+    const input = ["a.ts", "a.tsx"].flatMap(filename => [...DECORATORS.map(onClasses), ...ON_MEMBERS.map(onMembers)].map(source => [source, filename]));
+    const results = inChild(`${list}
+      print(input.map(([source, filename]) => inspectBoth(source, filename, list)));`, input);
+    for (const [i, { ez, eslint }] of results.entries()) {
+      expect(eslint.length).toBeGreaterThan(5);
+      expect({ source: input[i][0], nodes: ez }).toEqual({ source: input[i][0], nodes: eslint });
+    }
+  }, TEST_TIMEOUT);
+
+  // es-parser splits the last token wrongly in `@d<A<B>>()`. Its text is ">(".
+  test.todo("decorators with type arguments that end in >>");
+
+  test("the type annotation of a pattern is its own", () => {
+    const { ez, eslint } = inChild(`
+      print(inspectBoth(input, "a.tsx", (program, sourceCode) => program.body.flatMap(node =>
+        ((node.left ?? node).declarations ?? node.params).map(n => (n.id ?? n).typeAnnotation?.range ?? null))));`,
+    "for (const { a } of b) {}\nconst [c] = (d: T) => d;\nconst { e }: U = (g: T) => g;\nlet [h]: V;\nfunction f({ i }: W, [j]) {}");
+    expect(ez).toEqual(eslint);
+    expect(ez.filter(range => range !== null).length).toBe(3);
+  }, TEST_TIMEOUT);
+
   test("the decorators of an identifier do not scan the statements before it", () => {
-    const [small, large] = inChild(`
-      const work = lines => {
-        const ast = parseSource("foo()\\n".repeat(lines), { filename: "a.ts" });
+    const inClass = line => ["@d class K {\n", line, "}"];
+    const forms = [
+      ["", "foo()\n", ""], ["@d class K { x = [", "a > b, ", "] }"], ["@d class K { x = [", "a < b, ", "] }"], ["@d class K { x = [", "a >> b, a >>> b, ", "] }"],
+      ...["x = (a, b) => a > b", "x = a > (b)", "x = (a)", "x = a[b]", "x = a.b", "x = a!", "x = a?.b", "x = `a`", "x = `${a}` > b", "x = {}", "get", "static x",
+        "@a.b x = a > b", "@a<T>() @b(c > d) x = 1", "@a<A<B>>() x = 1", "@(a) x", "@a<", "@a<(", "@a("].map(line => inClass(line + "\n")),
+      ["", "@a() ", "class K {}"], ["@d", ".a", " class K {}"], ["", "f(@a(", ""],
+    ];
+    const results = inChild(`
+      const { nodeView } = req("./estree-adapter");
+      const work = source => {
+        const ast = parseSource(source, { filename: "a.ts" });
         getTagNames();
         let reads = 0;
-        const { source } = ast;
-        Object.defineProperty(ast, "source", { value: { slice(...a) { reads++; return source.slice(...a); } } });
-        for (const { expression } of ast.root().body) if (expression.callee.decorators.length) throw new Error("decorated");
+        const counted = target => new Proxy(target, { get(_, key) {
+          if (typeof key === "string" && /^[0-9]/.test(key)) reads++;
+          const value = target[key];
+          return typeof value === "function" ? value.bind(target) : value;
+        } });
+        const text = ast.source;
+        Object.defineProperty(ast, "source", { value: { slice(...a) { reads++; return text.slice(...a); }, charCodeAt: i => text.charCodeAt(i) } });
+        ast._decoratorStartByEnd = undefined; // read again from the counted tokens
+        ast._tokTags = counted(ast._tokTags);
+        for (let i = 1; i < ast.nodeCount; i++) nodeView(ast, i)?.decorators;
         return reads;
       };
-      print([work(200), work(400)]);`, null);
-    expect(small).toBeGreaterThan(0);
-    expect(large).toBeLessThan(small * 2.2);
+      print(input.map(([before, line, after]) => [100, 200, 400].map(n => work(before + line.repeat(n) + after))));`, forms);
+    for (const [i, [small, medium, large]] of results.entries()) {
+      expect({ form: forms[i], linear: large - medium <= (medium - small) * 2.2 + 50 }).toEqual({ form: forms[i], linear: true });
+    }
+  }, TEST_TIMEOUT);
+
+  test("the type annotation of a pattern does not scan the nodes after it", () => {
+    const results = inChild(`
+      const { nodeView } = req("./estree-adapter");
+      const work = source => {
+        const ast = parseSource(source, { filename: "a.ts" });
+        getTagNames();
+        const nodes = [];
+        for (let i = 1; i < ast.nodeCount; i++) if (/Pattern$/.test(nodeView(ast, i)?.type)) nodes.push(nodeView(ast, i));
+        let reads = 0;
+        for (const key of ["_nodeTags", "_parentData"]) {
+          const target = ast[key];
+          ast[key] = new Proxy(target, { get(_, i) {
+            reads++;
+            return typeof target[i] === "function" ? target[i].bind(target) : target[i];
+          } });
+        }
+        for (const node of nodes) if (node.typeAnnotation) throw new Error("annotated");
+        return [nodes.length, reads];
+      };
+      print(input.map(line => [work(line.repeat(200)), work(line.repeat(400))]));`,
+    ["((x = 1) => {});", "(function b(x = b, b) { b; });", "for (const { a } of b);", "for (const [a] of b);"]);
+    for (const [[count, small], [, large]] of results) {
+      expect(count).toBeGreaterThanOrEqual(200);
+      expect(large).toBeLessThan(small * 2.2);
+    }
   }, TEST_TIMEOUT);
 
   test("reading a list again does not complete its nodes again", () => {
@@ -494,6 +628,23 @@ describe("binding kinds", () => {
     expect(ez.length).toBe(1);
   }, TEST_TIMEOUT);
 
+  test("the core no-unused-vars reports enum members, before the plugin's rule marks them as used", () => {
+    const results = inChild(`
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const both = { "no-unused-vars": builtinRules.get("no-unused-vars"), "@typescript-eslint/no-unused-vars": rules["no-unused-vars"] };
+      const pick = m => [m.ruleId, m.message].join(" ");
+      print([Object.keys(both), Object.keys(both).reverse()].map(ids => {
+        const reports = runPlugins(parseSource(input, { filename: "a.tsx" }), ids.map(id => ({ meta: { ...both[id].meta, name: id }, create: both[id].create, defaultOptions: both[id].defaultOptions })),
+          { filename: "a.tsx", sourceType: "module", tagNames: getTagNames() });
+        return { ez: (reports.reports ?? reports).map(pick).sort(),
+          eslint: eslint(input, "a.tsx", { "@typescript-eslint": { rules } }, Object.fromEntries(ids.map(id => [id, "error"]))).map(pick).sort() };
+      }));`, "export enum E { A, B }\nenum F { C }");
+    for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
+    // In ESLint the plugin's rule also hides them from the core rule when it comes first.
+    expect(results.map(({ ez }) => ez.length)).toEqual([5, 2]);
+  }, TEST_TIMEOUT);
+
   test("definition types are those of @typescript-eslint/scope-manager", () => {
     const { defTypes, known, enumMember, types } = inChild(`
       const { _readBindingKinds } = req("./eslint-runner");
@@ -514,6 +665,13 @@ describe("binding kinds", () => {
       const names = req("./index").getBindingKindNames();
       const messageOf = list => { try { _readBindingKinds(list); return null; } catch (e) { return e.message; } };
       print([messageOf(names), messageOf(names.filter(n => n !== "enum_member")), messageOf([...names, "new_kind"])]);`, null);
-    expect(messages).toEqual([null, expect.stringContaining('"enum_member"'), expect.stringContaining('"new_kind"')]);
+    expect(messages).toEqual([null, expect.stringMatching(/"enum_member".*reinstall ez/), expect.stringMatching(/"new_kind".*reinstall ez/)]);
+  }, TEST_TIMEOUT);
+
+  test("a native module without the names is an error that tells what to do", () => {
+    const message = inChild(`
+      delete req("../zig-out/lib/ez.node").bindingKindNames;
+      try { req("./index").getBindingKindNames(); print(null); } catch (e) { print(e.message); }`, null);
+    expect(message).toMatch(/does not match.*make napi.*or reinstall ez/);
   }, TEST_TIMEOUT);
 });

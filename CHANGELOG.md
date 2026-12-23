@@ -43,9 +43,17 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   and scope again. This removes missed and false reports from `no-shadow`,
   `no-unused-vars`, `no-use-before-define`, `no-func-assign` and others (#106).
 - `node.decorators` lists only the decorators of the node itself, with their
-  full range. A class name, a key or a name inside a decorator has none (#106).
+  full range. A class name, a key or a name inside a decorator has none. A class
+  or class member with a decorator like `@d<T>()` or `@a!.b` starts at the
+  decorator. Type arguments that end in `>>` are not supported yet (#106).
+- `node.typeAnnotation` of a pattern without a type, as in
+  `for (const { a } of b)`, no longer returns a later one in the file (#106).
 - `@typescript-eslint/no-unused-vars` run through `runPlugins` no longer reports
-  enum members, and reports unused enums (#106).
+  enum members, and reports unused enums. The core `no-unused-vars` still
+  reports the members when it comes before the plugin's rule, as in ESLint
+  (#106).
+- `no-undef` run as a JS rule no longer reports `a` in functions with a
+  parameter like `{ a = 1 }` (#106).
 - `languageOptions` from one `runPlugins` call no longer stay set for the next.
 - A rule callback that throws is no longer called a second time for the same
   node, and the reports it made before the throw are kept.

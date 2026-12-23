@@ -43,6 +43,8 @@ const H_PARSE_ERROR_OFFSET = 164;
 const H_PARSE_ERROR_MESSAGE_OFFSET = 168;
 const H_PARSE_ERROR_MESSAGE_LEN = 172;
 
+const REBUILD_HINT = "Rebuild the native binding (`make napi`) or reinstall ez so both come from the same version.";
+
 /**
  * Fail clearly when js/index.js and ez.node disagree on the buffer layout
  * (e.g. a newer index.js with an older ez.node), instead of reading garbage.
@@ -69,7 +71,7 @@ function _checkBufferLayout(b) {
     throw new Error(
       `ez: native binding buffer layout mismatch (${bad.join(", ")}): js/index.js expects ` +
       `version ${BUFFER_VERSION}, header ${HEADER_SIZE} bytes; ez.node has ${got}. ` +
-      "Rebuild the native binding (`make napi`) or reinstall ez so both come from the same version."
+      REBUILD_HINT
     );
   }
 }
@@ -576,7 +578,7 @@ function getTagNames() {
 function getBindingKindNames() {
   const { bindingKindNames } = loadBinding();
   if (typeof bindingKindNames !== "function") {
-    throw new Error("ez: the native binding does not match js/index.js. Run `make napi` to rebuild it.");
+    throw new Error(`ez: the native binding does not match js/index.js. ${REBUILD_HINT}`);
   }
   return bindingKindNames();
 }
@@ -1006,4 +1008,4 @@ function parseSourceLean(source, options = {}) {
     b.parseLean(buf, sourceStart, sourceLen, lang | _sourceTypeBits(options) | _decoratorBits(options)));
 }
 
-module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, getBindingKindNames, detectLang, LANG, HEADER_SIZE, MAGIC };
+module.exports = { parse, parseSource, sourceTypeForFile, parseSourceLean, parseAndLintSource, parseSourceIntoBuffer, parseAndLintSourceIntoBuffer, parseAndLintNative, lintSourceNative, discoverFiles, getNativeRules, buildNativeConfig, reset: resetBuffer, getTagNames, getBindingKindNames, REBUILD_HINT, detectLang, LANG, HEADER_SIZE, MAGIC };
