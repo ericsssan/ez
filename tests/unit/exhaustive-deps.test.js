@@ -805,6 +805,50 @@ describe("a type with the name of a parameter", () => {
     ]);
   }, TEST_TIMEOUT);
 
+  // es-parser declares no type parameters for class expressions, so only `Base` is compared.
+  test("a superclass after type parameters that end in `>>` is a value", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const rules = { "no-unused-vars": builtinRules.get("no-unused-vars"), "no-undef": builtinRules.get("no-undef") };
+      print(input.map(source => {
+        const { ez, eslint } = reportsOfBoth(source, "a.ts", "", rules);
+        const base = reports => reports.filter(report => report[3].includes("Base"));
+        return { ez: base(ez), eslint: base(eslint) };
+      }));`, [
+      "export function f(Base: any) { return class<T extends Array<Array<number>>> extends Base {} }",
+      "export function f(Base: any) { return class X<T = Map<string, Set<number>>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array<Array<Array<number>>>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array<'<'>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array</* > */ number>> extends Base {} }",
+    ]);
+    for (const { ez, eslint } of results) expect([ez, eslint]).toEqual([[], []]);
+  }, TEST_TIMEOUT);
+
+  test("a type parameter is not the value of the same name", () => {
+    expectSameReports([
+      'import * as E from "m"; export const f = <E>(e: E) => E.left(e);',
+      'import * as E from "m"; export function f<E>(e: E) { return E.left(e); }',
+      "const E = 1; export const f = <E>(e: E) => [E, e];",
+      "export const f = <E>(E: E) => E;",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("can be a type of TypeScript's libraries", () => {
+    expectSameReports([
+      "export function f(PropertyDescriptor: PropertyDescriptor) { return PropertyDescriptor }",
+      "export function f(ArrayBufferLike: ArrayBufferLike) { return ArrayBufferLike }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("`typeof` in the annotation of a constant leaves its stores alone", () => {
+    const { ez, eslint } = inChild(`
+      const sonarjs = req("eslint-plugin-sonarjs");
+      const rules = { "no-dead-store": (sonarjs.default ?? sonarjs).rules["no-dead-store"] };
+      print(reportsOfBoth(input, "a.ts", "sonarjs/", rules));`,
+    "let a: number; a = 1; export const c: typeof a = 2; export function f() { let b = 1; b = 2; const d: typeof b = 3; return d; }");
+    expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
   test("is the next symbol with a type meaning", () => {
     expectSameReports([
       'import { P } from "m"; export const X = function P(x: any, P: P) { return [x, P]; };',
@@ -849,6 +893,30 @@ describe("native rules", () => {
     expect(lines("export const f = ({ T = 1 }: { T: T }) => { T; };")).toEqual([["no-undef", 35]]);
   }, TEST_TIMEOUT);
 });
+
+test("the function of a shorthand method has its own scope when its code path starts", () => {
+  const { ez, eslint } = inChild(`
+    const { builtinRules } = req("eslint/use-at-your-own-risk");
+    print(reportsOfBoth(input, "a.js", "", { "no-useless-assignment": builtinRules.get("no-useless-assignment") }));`,
+  "module.exports = { create(c) { const [a] = c.options; return { n() { a; } }; } };");
+  expect(ez).toEqual(eslint);
+  expect(ez).toEqual([]);
+}, TEST_TIMEOUT);
+
+test("a computed method key is outside the method's code path", () => {
+  const results = inChild(`
+    const { builtinRules } = req("eslint/use-at-your-own-risk");
+    print(input.map(source => reportsOfBoth(source, "a.js", "", { "no-useless-assignment": builtinRules.get("no-useless-assignment") })));`, [
+    "const foo = Symbol(); export class B { [foo]() {} }",
+    "const foo = Symbol(); export class B { get [foo]() { return 1; } set [foo](v) { v; } }",
+    "const foo = Symbol(); export const o = { [foo]() {}, get [foo]() { return 1; }, async *[foo]() {} };",
+    "const a = 1, b = 2; export class B { static [a ? b : a]() {} [`${a}`](x = b) { x; } }",
+  ]);
+  for (const { ez, eslint } of results) {
+    expect(ez).toEqual(eslint);
+    expect(ez).toEqual([]);
+  }
+}, TEST_TIMEOUT);
 
 test("a function at the end of a branch leaves the outer code path as ESLint does", () => {
   const results = inChild(`

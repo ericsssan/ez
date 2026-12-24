@@ -1,8 +1,9 @@
 //! es-parser resolves a type reference to a parameter of the same name, as in
 //! `(T: number): T => 0` (ericsssan/es-parser#150). For typescript-eslint a type
 //! reference never means a parameter, so this moves it to the next symbol of that
-//! name with a type meaning. Run it on a semantic result before anything reads
-//! its references.
+//! name with a type meaning. In the same way it moves a value reference off a
+//! type parameter, as in `<E>(e: E) => E.left(e)`. Run it on a semantic result
+//! before anything reads its references.
 
 const std = @import("std");
 const es_parser = @import("es_parser");
@@ -25,7 +26,14 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
     var left: std.ArrayList(SymbolId) = .empty;
 
     for (refs.items(.kind), refs.items(.symbol_id), refs.items(.scope_id), refs.items(.node_id)) |*kind, *symbol_id, scope_id, node_id| {
-        if (kind.* != .type_read) continue;
+        if (kind.* != .type_read) {
+            // A type parameter is no value, so this means an outer name.
+            if (symbol_id.* == .none or !(kind.isRead() or kind.isWrite()) or symbols.getBindingKind(symbol_id.*) != .type_param) continue;
+            if (targets == null) targets = try Targets.init(scratch, tree, sem);
+            try left.append(scratch, symbol_id.*);
+            symbol_id.* = lookup(sem, &targets.?.values, symbols.getName(symbol_id.*), scope_id);
+            continue;
+        }
         // es-parser reads the superclass of `class extends C {}` as a type.
         if (isSuperClass(tree, node_id)) {
             kind.* = .read;
@@ -53,19 +61,7 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
             symbols.markRead(parameter);
             continue;
         }
-        var found: SymbolId = .none;
-        if (targets.?.by_name.get(name)) |scopes| {
-            var scope = scope_id;
-            while (true) {
-                if (scopes.get(scope)) |id| {
-                    found = id;
-                    break;
-                }
-                const parent = sem.scopes.parent(scope);
-                if (!parent.isValid() or parent == scope) break;
-                scope = parent;
-            }
-        }
+        const found = lookup(sem, &targets.?.by_name, name, scope_id);
         // The name may be a type that has no symbol here. Reporting it as
         // undefined or unused would be wrong, so the reference stays.
         if (found == .none and (lib_types.has(name) or targets.?.type_params.contains(name))) continue;
@@ -97,6 +93,18 @@ fn isTopLevel(sem: *const SemanticResult, scope: ScopeId) bool {
     };
 }
 
+/// The symbol of that name in the nearest scope from `from` outwards.
+fn lookup(sem: *const SemanticResult, names: *const Names, name: []const u8, from: ScopeId) SymbolId {
+    const scopes = names.get(name) orelse return .none;
+    var scope = from;
+    while (true) {
+        if (scopes.get(scope)) |id| return id;
+        const parent = sem.scopes.parent(scope);
+        if (!parent.isValid() or parent == scope) return .none;
+        scope = parent;
+    }
+}
+
 const Targets = struct {
     /// The symbols with a type meaning.
     by_name: Names = .empty,
@@ -106,41 +114,90 @@ const Targets = struct {
 
     /// The parameters, for the type parameters of signatures.
     parameters: Names = .empty,
+    /// The symbols with a value meaning.
+    values: Names = .empty,
 
     fn init(scratch: std.mem.Allocator, tree: *const Ast, sem: *const SemanticResult) !Targets {
         const symbols = &sem.symbols;
         var targets: Targets = .{};
         for (0..symbols.count()) |i| {
             const id: SymbolId = @fromBackingInt(@intCast(i));
+            switch (symbols.getBindingKind(id)) {
+                .type_param, .type_decl, .interface_decl => {},
+                else => try add(scratch, &targets.values, symbols, id),
+            }
             const names = switch (symbols.getBindingKind(id)) {
                 .class_decl, .class_expr_name, .import_binding, .type_import_binding, .implicit_global, .enum_decl, .namespace_decl, .type_decl, .interface_decl => &targets.by_name,
                 .type_param => if (isTopLevel(sem, symbols.getScope(id))) continue else &targets.by_name,
                 .parameter => &targets.parameters,
                 else => continue,
             };
-            const scopes = try names.getOrPutValue(scratch, symbols.getName(id), .empty);
-            _ = try scopes.value_ptr.getOrPutValue(scratch, symbols.getScope(id), id);
+            try add(scratch, names, symbols, id);
         }
         for (tree.nodes.items(.tag), tree.nodes.items(.main_token)) |tag, token| {
             if (tag == .ts_type_parameter) try targets.type_params.put(scratch, tree.tokenText(token), {});
         }
         return targets;
     }
+
+    /// Keeps the first symbol of a name in a scope.
+    fn add(scratch: std.mem.Allocator, names: *Names, symbols: *const Symbols, id: SymbolId) !void {
+        const scopes = try names.getOrPutValue(scratch, symbols.getName(id), .empty);
+        _ = try scopes.value_ptr.getOrPutValue(scratch, symbols.getScope(id), id);
+    }
 };
 
-/// Types of TypeScript's default libraries that are not values as well, so
-/// no-undef has no global for them.
+/// Types of TypeScript's ES libraries that are not values as well, so no-undef
+/// has no global for them.
 const lib_types = std.StaticStringMap(void).initComptime(.{
-    .{"ArrayLike"},               .{"AsyncIterable"},        .{"AsyncIterableIterator"}, .{"AsyncIterator"},
-    .{"Awaited"},                 .{"Capitalize"},           .{"ConcatArray"},           .{"ConstructorParameters"},
-    .{"Exclude"},                 .{"Extract"},              .{"FlatArray"},             .{"Generator"},
-    .{"InstanceType"},            .{"Iterable"},             .{"IterableIterator"},      .{"IteratorResult"},
-    .{"Lowercase"},               .{"NoInfer"},              .{"NonNullable"},           .{"Omit"},
-    .{"OmitThisParameter"},       .{"Parameters"},           .{"Partial"},               .{"Pick"},
-    .{"PromiseLike"},             .{"PropertyKey"},          .{"ReadonlyArray"},         .{"ReadonlyMap"},
-    .{"ReadonlySet"},             .{"Readonly"},             .{"Record"},                .{"Required"},
-    .{"ReturnType"},              .{"TemplateStringsArray"}, .{"ThisParameterType"},     .{"ThisType"},
-    .{"TypedPropertyDescriptor"}, .{"Uncapitalize"},         .{"Uppercase"},
+    .{"AggregateErrorConstructor"},         .{"ArrayBufferConstructor"},       .{"ArrayBufferLike"},
+    .{"ArrayBufferTypes"},                  .{"ArrayBufferView"},              .{"ArrayConstructor"},
+    .{"ArrayIterator"},                     .{"ArrayLike"},                    .{"AsyncDisposable"},
+    .{"AsyncDisposableStackConstructor"},   .{"AsyncGenerator"},               .{"AsyncGeneratorFunction"},
+    .{"AsyncGeneratorFunctionConstructor"}, .{"AsyncIterable"},                .{"AsyncIterableIterator"},
+    .{"AsyncIterator"},                     .{"AsyncIteratorObject"},          .{"Awaited"},
+    .{"BigInt64ArrayConstructor"},          .{"BigIntConstructor"},            .{"BigIntToLocaleStringOptions"},
+    .{"BigUint64ArrayConstructor"},         .{"BooleanConstructor"},           .{"BuiltinIteratorReturn"},
+    .{"CallableFunction"},                  .{"Capitalize"},                   .{"ClassAccessorDecoratorContext"},
+    .{"ClassAccessorDecoratorResult"},      .{"ClassAccessorDecoratorTarget"}, .{"ClassDecorator"},
+    .{"ClassDecoratorContext"},             .{"ClassFieldDecoratorContext"},   .{"ClassGetterDecoratorContext"},
+    .{"ClassMemberDecoratorContext"},       .{"ClassMethodDecoratorContext"},  .{"ClassSetterDecoratorContext"},
+    .{"ConcatArray"},                       .{"ConstructorParameters"},        .{"DataViewConstructor"},
+    .{"DateConstructor"},                   .{"DecoratorContext"},             .{"DecoratorMetadata"},
+    .{"DecoratorMetadataObject"},           .{"Disposable"},                   .{"DisposableStackConstructor"},
+    .{"ErrorConstructor"},                  .{"ErrorOptions"},                 .{"EvalErrorConstructor"},
+    .{"Exclude"},                           .{"Extract"},                      .{"FinalizationRegistryConstructor"},
+    .{"FlatArray"},                         .{"Float16ArrayConstructor"},      .{"Float32ArrayConstructor"},
+    .{"Float64ArrayConstructor"},           .{"FunctionConstructor"},          .{"Generator"},
+    .{"GeneratorFunction"},                 .{"GeneratorFunctionConstructor"}, .{"IArguments"},
+    .{"ImportAssertions"},                  .{"ImportAttributes"},             .{"ImportCallOptions"},
+    .{"ImportMeta"},                        .{"InstanceType"},                 .{"Int16ArrayConstructor"},
+    .{"Int32ArrayConstructor"},             .{"Int8ArrayConstructor"},         .{"Iterable"},
+    .{"IterableIterator"},                  .{"IteratorObject"},               .{"IteratorObjectConstructor"},
+    .{"IteratorResult"},                    .{"IteratorReturnResult"},         .{"IteratorYieldResult"},
+    .{"Lowercase"},                         .{"MapConstructor"},               .{"MapIterator"},
+    .{"MethodDecorator"},                   .{"NewableFunction"},              .{"NoInfer"},
+    .{"NonNullable"},                       .{"NumberConstructor"},            .{"ObjectConstructor"},
+    .{"Omit"},                              .{"OmitThisParameter"},            .{"ParameterDecorator"},
+    .{"Parameters"},                        .{"Partial"},                      .{"Pick"},
+    .{"PromiseConstructor"},                .{"PromiseConstructorLike"},       .{"PromiseFulfilledResult"},
+    .{"PromiseLike"},                       .{"PromiseRejectedResult"},        .{"PromiseSettledResult"},
+    .{"PromiseWithResolvers"},              .{"PropertyDecorator"},            .{"PropertyDescriptor"},
+    .{"PropertyDescriptorMap"},             .{"PropertyKey"},                  .{"ProxyConstructor"},
+    .{"ProxyHandler"},                      .{"RangeErrorConstructor"},        .{"Readonly"},
+    .{"ReadonlyArray"},                     .{"ReadonlyMap"},                  .{"ReadonlySet"},
+    .{"ReadonlySetLike"},                   .{"Record"},                       .{"ReferenceErrorConstructor"},
+    .{"RegExpConstructor"},                 .{"RegExpExecArray"},              .{"RegExpIndicesArray"},
+    .{"RegExpMatchArray"},                  .{"RegExpStringIterator"},         .{"Required"},
+    .{"ReturnType"},                        .{"SetConstructor"},               .{"SetIterator"},
+    .{"SharedArrayBufferConstructor"},      .{"StringConstructor"},            .{"StringIterator"},
+    .{"SuppressedErrorConstructor"},        .{"SymbolConstructor"},            .{"SyntaxErrorConstructor"},
+    .{"TemplateStringsArray"},              .{"ThisParameterType"},            .{"ThisType"},
+    .{"TypeErrorConstructor"},              .{"TypedPropertyDescriptor"},      .{"URIErrorConstructor"},
+    .{"Uint16ArrayConstructor"},            .{"Uint32ArrayConstructor"},       .{"Uint8ArrayConstructor"},
+    .{"Uint8ClampedArrayConstructor"},      .{"Uncapitalize"},                 .{"Uppercase"},
+    .{"WeakKey"},                           .{"WeakKeyTypes"},                 .{"WeakMapConstructor"},
+    .{"WeakRefConstructor"},                .{"WeakSetConstructor"},
 });
 
 /// `typeof a` means the parameter itself.
@@ -161,17 +218,25 @@ fn isSuperClass(tree: *const Ast, node: es_parser.ast.NodeIndex) bool {
     const token = tree.nodes.items(.main_token)[@backingInt(node)];
     if (token < 2 or tags[token - 1] != .kw_extends) return false;
     var i = token - 2;
-    var depth: i32 = 0;
+    const starts = tree.tokens.items(.start);
+    var depth: usize = 0;
     while (i > 0) : (i -= 1) {
         switch (tags[i]) {
-            .greater_than => depth += 1,
-            .greater_greater => depth += 2,
-            .greater_greater_greater => depth += 3,
-            .less_than => depth -= 1,
+            .greater_than => depth += bracketsAt(tree.source, starts[i - 1], starts[i]),
+            .less_than => depth -|= bracketsAt(tree.source, starts[i - 1], starts[i]),
             else => if (depth == 0) break,
         }
     }
     return tags[i] == .kw_class or (i > 0 and tags[i - 1] == .kw_class);
+}
+
+/// The number of brackets a `<` or `>` token stands for. es-parser splits `>>`
+/// by moving the token past the first bracket. `previous` is where the token
+/// before starts.
+fn bracketsAt(source: []const u8, previous: u32, start: u32) usize {
+    var first = start;
+    while (first - 1 > previous and source[first - 1] == source[start]) first -= 1;
+    return start - first + 1;
 }
 
 /// Lists the references of each symbol again, as es-parser's `buildRefRanges` does.

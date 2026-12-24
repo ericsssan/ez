@@ -66,6 +66,10 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   parameter used only in `typeof` as ESLint does (#113).
 - A plugin rule that only visits `Program` no longer changes the order of the
   others, which could hide reports of the core `no-unused-vars` (#113).
+- A value reference no longer means a type parameter, so `E` in
+  `<E>(e: E) => E.left(e)` uses the outer `E` (#113).
+- `no-useless-assignment` no longer reports a variable that is only a computed
+  method key, or one used in a shorthand method inside another method (#113).
 - `languageOptions` from one `runPlugins` call no longer stay set for the next.
 - A rule callback that throws is no longer called a second time for the same
   node, and the reports it made before the throw are kept.

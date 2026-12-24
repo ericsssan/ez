@@ -1658,7 +1658,7 @@ function _asTypeQueryName(node) {
   while (name.parent?.type === 'TSQualifiedName') name = name.parent;
   const query = name.parent?.type === 'TSTypeReference' ? name.parent.parent : null;
   if (query?.type !== 'TSTypeQuery') return node;
-  const withParent = (child, parent) => Object.create(child, { parent: { value: parent, configurable: true, writable: true } });
+  const withParent = (child, parent) => Object.defineProperty(child, 'parent', { value: parent, configurable: true, writable: true });
   return withParent(node, name === node ? query : withParent(name, query));
 }
 
@@ -2780,6 +2780,11 @@ class SourceCode {
     if (!ast._nodeScopeIds || !node) return this._stubScope();
     // Ensure global scope + builtin resolution is done on first access.
     if (!this._globalScope) this._precomputeScopes();
+    // The value of a method can have no index; the parser's scope is found through its parent.
+    if (node.type === 'FunctionExpression' && node._i === undefined && node.parent?._i !== undefined) {
+      const own = this.getScope(node.parent);
+      if (own.block === node) return own;
+    }
     const nodeIdx = (node._i !== undefined && node._i !== null) ? node._i : -1;
     // For Program node in script mode, return the module scope (scope 1) not global (scope 0).
     // The Zig analyzer always creates a module-like scope for top-level decls, even in script mode.
@@ -8945,6 +8950,21 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
   let _cfgCurrentCp = null;
   const _cfgCpStack = [];
   let _cfgDeferred = null;
+  // The computed key whose method's code path has not started yet.
+  let _cfgKey = -1, _cfgKeyLeft = false, _cfgKeyStart = null;
+
+  /**
+   * ESLint starts the code path of a method after its computed key, which
+   * belongs to the code around it. Returns whether this is such a method.
+   */
+  function _deferCfgStart(nodeIdx) {
+    const tag = nodeTags[nodeIdx];
+    if (tag !== T.computed_method_def && tag !== T.computed_getter_def && tag !== T.computed_setter_def) return false;
+    _cfgKey = nodeView(ast, nodeIdx).key?._i ?? -1;
+    if (_cfgKey < 0) return false;
+    _cfgKeyStart = nodeIdx;
+    return true;
+  }
 
   function _fireCfgEvents(nodeIdx, phase) {
     if (!_cfgHasPhaseCsr) return;
@@ -9569,6 +9589,11 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
   for (let i = 0; i < dfsCount; i++) {
     if (skipSet._allSkipped) break; // direct field access skips getter dispatch
     const ev = dfsEvents[i];
+    if (_cfgKey >= 0) {
+      // The event after the key's exit, so its exit handlers have run.
+      if (_cfgKeyLeft) { _cfgKey = -1; _cfgKeyLeft = false; _fireCfgEvents(_cfgKeyStart, 0); }
+      else if (ev === ~_cfgKey) _cfgKeyLeft = true;
+    }
     if (ev >= 0) {
       // Enter event
       const idx = ev;
@@ -9600,7 +9625,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
         }
       }
 
-      if (_cfgNodeBits !== null && _cfgNodeBits[idx]) _fireCfgEvents(idx, 0);
+      if (_cfgNodeBits !== null && _cfgNodeBits[idx] && !_deferCfgStart(idx)) _fireCfgEvents(idx, 0);
       // ESLint fires CSS selector handlers (e.g. `:statement`) BEFORE type-specific handlers
       // (e.g. `BlockStatement`). This matches ESLint's NodeEventGenerator behavior where all
       // pseudo-class selectors are evaluated before direct-type dispatches for the same node.
