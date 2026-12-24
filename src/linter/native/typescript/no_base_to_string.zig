@@ -246,7 +246,7 @@ fn toStringCertainty(id: TypeId, opts: Options, ctx: *const LintContext, depth: 
     if (ctx.typeIdIsExactlyBigint(id)) return .always;
     if (ctx.typeIdIsExactlyBoolean(id)) return .always;
     if (id.eq(tymod.ID_NULL) or id.eq(tymod.ID_UNDEFINED) or id.eq(tymod.ID_VOID) or id.eq(tymod.ID_SYMBOL)) return .always;
-    if (ctx.typeIdIsAny(id) or ctx.typeIdIsConditionalAliasRef(id)) return .always;
+    if (ctx.typeIdIsAny(id)) return .always;
     // error_t means an unresolved/undeclared reference — treat conservatively
     // as "always safe" (same as any) so we don't FP on out-of-scope names.
     if (ctx.typeIdIsError(id)) return .always;

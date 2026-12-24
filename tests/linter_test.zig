@@ -978,7 +978,7 @@ test "recursive conditional alias through library generics is linted" {
         \\type D<T> = T extends O<infer S> ? n.O<{ [K in keyof S]: n.P<D<S[K]>> }> : T;
         \\function f<T>(x: unknown): D<T> { return x as D<T>; }
     ;
-    // An arena, because ez-checker does not free every type name it builds.
+    // An arena, so the test need not free the tree.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -990,27 +990,123 @@ test "recursive conditional alias through library generics is linted" {
     try testing.expectEqual(@as(usize, 1), countRule(diags, "no-unsafe-type-assertion"));
 }
 
-test "unexpanded conditional alias references are treated like any" {
+test "no rule reports more for an unexpanded conditional type than for its result" {
+    const prelude =
+        \\type Elem<T> = T extends (infer U)[] ? Elem<U> : T;
+        \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
+        \\interface H<T> { v: T }
+        \\declare function sink(a: string): void;
+        \\
+    ;
+    // A type the checker leaves unexpanded, and what it stands for.
+    const types = [_][2][]const u8{
+        .{ "Elem<string[]>", "string" },
+        .{ "Elem<Promise<void>[]>", "Promise<void>" },
+        .{ "Elem<Error[]>", "Error" },
+        .{ "Unwrap<Promise<Promise<number>>>", "number" },
+        .{ "Unwrap<Promise<() => void>>", "(() => void)" },
+        .{ "Unwrap<Promise<{ a: 1 }>>", "{ a: 1 }" },
+    };
+    // Type parameters, parameter and the expression of that type; `$` stands
+    // for one of `types`.
+    const shapes = [_][3][]const u8{
+        .{ "", "v: $", "v" },
+        .{ "", "v: $ | null", "v" },
+        .{ "", "v: $ | number", "v" },
+        .{ "", "v: $ & { readonly tag: 1 }", "v" },
+        .{ "", "v: $[]", "v[0]" },
+        .{ "", "v: $[]", "v" },
+        .{ "", "o: { p: $ }", "o.p" },
+        .{ "", "o: { p: $ }", "o" },
+        .{ "", "g: () => $", "g()" },
+        .{ "", "h: H<$>", "h.v" },
+        .{ "", "[v]: [$]", "v" },
+        .{ "<T>", "v: $", "v" },
+    };
+    // `$` stands for the expression of the shape.
+    const uses = [_][]const u8{
+        "const a: string = $;", "const a = <any>$;",      "const a = $ as string;",
+        "return [$];",          "sink($);",               "await $;",
+        "throw $;",             "-$;",                    "if ($) {}",
+        "$ === true;",          "$.a;",                   "$?.[0]?.a;",
+        "$();",                 "`x${$}`;",               "$ + '';",
+        "String($);",           "$.toString();",          "setTimeout($, 0);",
+        "$.sort();",            "delete $[0];",           "for (const k in $) {}",
+        "$.indexOf('a') !== -1;", "Promise.reject($);",
+    };
+
+    // An arena, so the test need not free the trees.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // The same lines twice: column 0 of `types`, then column 1.
+    var sources: [2][]const u8 = undefined;
+    var reports: [2][]const LintDiagnostic = undefined;
+    for (0..2) |side| {
+        var source: std.ArrayList(u8) = .empty;
+        try source.appendSlice(allocator, prelude);
+        var n: usize = 0;
+        for (types, 0..) |pair, type_index| {
+            for (shapes) |shape| {
+                const generic = shape[0].len != 0;
+                if (generic and type_index != 0) continue;
+                const ty = if (!generic) pair[side] else if (side == 0) "Unwrap<Promise<T>>" else "T";
+                const param = try std.mem.replaceOwned(u8, allocator, shape[1], "$", ty);
+                for (uses) |use| {
+                    // In a template, `$` before `{` is syntax and stays.
+                    const at = std.mem.lastIndexOfScalar(u8, use, '$').?;
+                    const body = if (std.mem.startsWith(u8, use, "`"))
+                        try std.mem.concat(allocator, u8, &.{ use[0..at], shape[2], use[at + 1 ..] })
+                    else
+                        try std.mem.replaceOwned(u8, allocator, use, "$", shape[2]);
+                    n += 1;
+                    try source.appendSlice(allocator, try std.fmt.allocPrint(
+                        allocator,
+                        "async function f{d}{s}({s}) {{ {s} }}\n",
+                        .{ n, shape[0], param, body },
+                    ));
+                }
+            }
+        }
+        sources[side] = source.items;
+        var lex = try Lexer.tokenizeWithLanguage(allocator, source.items, .ts);
+        var tree = try Parser.parseWithLanguage(allocator, source.items, lex.tokens.slice(), .ts, false);
+        var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+        reports[side] = try linter.lint(allocator, &tree, &sem, null, .ts);
+    }
+
+    const Line = struct {
+        fn number(source: []const u8, offset: usize) usize {
+            return std.mem.count(u8, source[0..offset], "\n");
+        }
+    };
+    var expected: std.AutoHashMapUnmanaged(struct { usize, u16 }, void) = .empty;
+    for (reports[1]) |d| {
+        try expected.put(allocator, .{ Line.number(sources[1], d.span.start), d.rule_index }, {});
+    }
+    var extra: usize = 0;
+    for (reports[0]) |d| {
+        // `no-undef` counts the extra type names of the unexpanded side.
+        if (std.mem.eql(u8, linter.rule_names[d.rule_index], "no-undef")) continue;
+        if (expected.contains(.{ Line.number(sources[0], d.span.start), d.rule_index })) continue;
+        const start = std.mem.lastIndexOfScalar(u8, sources[0][0..d.span.start], '\n') orelse 0;
+        const end = std.mem.indexOfScalarPos(u8, sources[0], d.span.start, '\n') orelse sources[0].len;
+        std.debug.print("{s}: {s}\n", .{ linter.rule_names[d.rule_index], sources[0][start + 1 .. end] });
+        extra += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), extra);
+}
+
+test "a conditional type does not silence reports that do not depend on it" {
     const source =
         \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
-        \\declare const x: Unwrap<Promise<Promise<string>>>;
-        \\declare const y: Unwrap<Promise<Promise<Promise<Promise<Promise<number>>>>>>;
-        \\`${x}`;
-        \\x + "";
-        \\String(x);
-        \\`${y}`;
-        \\type A<T> = Unwrap<Promise<T>>;
-        \\declare const a: A<string>;
-        \\declare const u: Unwrap<Promise<Promise<string>>> | number;
-        \\declare const i: Unwrap<Promise<Promise<string>>> & { tag: 1 };
-        \\`${a} ${u} ${i}`;
-        \\a + u;
-        \\u + "";
-        \\i + "";
-        \\String(u);
-        \\String(i);
+        \\declare const x: Unwrap<Promise<string>>;
+        \\declare const raw: any;
+        \\const a: string = x;
+        \\const b: string = raw;
     ;
-    // An arena, because ez-checker does not free every type name it builds.
+    // An arena, so the test need not free the tree.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1019,9 +1115,7 @@ test "unexpanded conditional alias references are treated like any" {
     var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
     var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
     const diags = try linter.lint(allocator, &tree, &sem, null, .ts);
-    for ([_][]const u8{ "restrict-template-expressions", "restrict-plus-operands", "no-base-to-string" }) |rule| {
-        try testing.expectEqual(@as(usize, 0), countRule(diags, rule));
-    }
+    try testing.expectEqual(@as(usize, 1), countRule(diags, "no-unsafe-assignment"));
 }
 
 test "no-unsafe-member-access chains and options" {

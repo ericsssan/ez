@@ -210,6 +210,11 @@ pub const LintContext = struct {
     /// "everything is any" in that case.
     checker_storage: ?*?Checker = null,
 
+    /// Set when the running rule was given a type that holds an unexpanded
+    /// conditional alias reference; its reports are then dropped. Null when
+    /// the file has no conditional type. See `handedOut`.
+    cannot_tell: ?*bool = null,
+
     /// Absolute path of the file being linted.  Set by the linter when the
     /// path is available; empty string disables cross-file type resolution.
     file_path: []const u8 = "",
@@ -406,20 +411,88 @@ pub const LintContext = struct {
         return &(storage.*.?);
     }
 
+    /// Every type handed to a rule goes through here. What a conditional alias
+    /// reference left unexpanded by the checker evaluates to is unknown, so a
+    /// rule that was given one reports nothing for the node it is running on.
+    fn handedOut(self: *const LintContext, id: tymod.TypeId) tymod.TypeId {
+        const flag = self.cannot_tell orelse return id;
+        const c = self.ensureChecker() orelse return id;
+        if (!flag.* and holdsConditionalAliasRef(c, id, false, 0)) flag.* = true;
+        return id;
+    }
+
+    /// The type of `n` for a rule. A member or a call on an unknown value is
+    /// unknown too, whatever the checker answers for it.
+    fn typeAt(self: *const LintContext, c: *Checker, n: NodeIndex) tymod.TypeId {
+        const id = self.handedOut(c.typeOf(n));
+        const flag = self.cannot_tell orelse return id;
+        var node = n;
+        while (!flag.* and node != .none) {
+            switch (self.ast.nodeTag(node)) {
+                .member_expr,
+                .optional_member_expr,
+                .computed_member_expr,
+                .optional_computed_member_expr,
+                .call_expr,
+                .optional_call_expr,
+                .grouping_expr,
+                .ts_non_null_expr,
+                => {},
+                else => break,
+            }
+            node = self.ast.nodeData(node).lhs;
+            if (node != .none) _ = self.handedOut(c.typeOf(node));
+        }
+        return id;
+    }
+
+    /// For the queries that search a whole type, object properties included.
+    fn searched(self: *const LintContext, id: tymod.TypeId) void {
+        const flag = self.cannot_tell orelse return;
+        const c = self.ensureChecker() orelse return;
+        if (!flag.* and holdsConditionalAliasRef(c, id, true, 0)) flag.* = true;
+    }
+
+    fn holdsConditionalAliasRef(c: *Checker, id: tymod.TypeId, props: bool, depth: u8) bool {
+        if (depth == 4) return false;
+        const t = c.store.get(id);
+        switch (t.kind) {
+            .type_ref => if (c.isConditionalAliasRef(id)) return true,
+            .union_t, .intersection_t, .array_t, .readonly_array_t, .tuple_t => {},
+            .object_t => {
+                if (props) for (c.store.propsOf(t.object_props)) |p| {
+                    if (holdsConditionalAliasRef(c, p.type_id, props, depth + 1)) return true;
+                };
+                return false;
+            },
+            else => return false,
+        }
+        for (c.store.idsOf(t.list_data)) |m| {
+            if (holdsConditionalAliasRef(c, m, props, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    fn silenced(self: *const LintContext) bool {
+        return if (self.cannot_tell) |flag| flag.* else false;
+    }
+
     /// Infer the TypeId of an expression node.  Returns ID_ANY when no
     /// checker storage is configured.
     pub fn typeOfNode(self: *const LintContext, n: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_ANY;
-        return c.typeOf(n);
+        return self.typeAt(c, n);
     }
 
     pub fn typeNodeIsAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return true;
+        _ = self.typeAt(c, n);
         return c.typeIsAny(n);
     }
 
     pub fn typeNodeContainsAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return true;
+        self.searched(self.typeAt(c, n));
         return c.typeContainsAny(n);
     }
 
@@ -436,7 +509,7 @@ pub const LintContext = struct {
     /// type via the binding's annotation node directly.
     pub fn resolveTypeAnnotationNode(self: *const LintContext, ty_node: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_ANY;
-        return c.resolveTypeNode(ty_node);
+        return self.handedOut(c.resolveTypeNode(ty_node));
     }
 
     /// True when `name` was declared as a TS enum in the source file.
@@ -482,7 +555,7 @@ pub const LintContext = struct {
     /// parameter has no constraint.
     pub fn typeParameterConstraintOf(self: *const LintContext, ty_node: NodeIndex) ?tymod.TypeId {
         const c = self.ensureChecker() orelse return null;
-        return c.typeParameterConstraintOf(ty_node);
+        return self.handedOut(c.typeParameterConstraintOf(ty_node) orelse return null);
     }
 
     /// Returns the type-position AST node for the constraint of the
@@ -499,6 +572,7 @@ pub const LintContext = struct {
     /// composite (union/intersection/array/tuple).
     pub fn typeIdContainsAny(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return true;
+        self.searched(id);
         return tymod.containsAny(&c.store, id);
     }
 
@@ -506,13 +580,6 @@ pub const LintContext = struct {
     pub fn typeIdIsAny(self: *const LintContext, id: tymod.TypeId) bool {
         _ = self;
         return id.eq(tymod.ID_ANY);
-    }
-
-    /// True when the type id is a reference to a conditional alias that the
-    /// checker left unexpanded. Its result is unknown; treat it like `any`.
-    pub fn typeIdIsConditionalAliasRef(self: *const LintContext, id: tymod.TypeId) bool {
-        const c = self.ensureChecker() orelse return false;
-        return c.isConditionalAliasRef(id);
     }
 
     /// True when the type id is in {number, bigint, any, never,
@@ -675,7 +742,9 @@ pub const LintContext = struct {
     /// rule's `error*` messageId like a bare `error`.
     pub fn typeNodeContainsError(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.containsError(&c.store, c.typeOf(n));
+        const id = self.typeAt(c, n);
+        self.searched(id);
+        return tymod.containsError(&c.store, id);
     }
 
     /// True when the type id IS exactly the `error` sentinel.
@@ -830,7 +899,7 @@ pub const LintContext = struct {
     /// callback parameters where `typeOfNode` doesn't reach contextual inference.
     pub fn typeOfParamBinding(self: *const LintContext, n: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
-        return c.declaredTypeAtBinding(n);
+        return self.handedOut(c.declaredTypeAtBinding(n));
     }
 
     /// Returns the object-type properties as a slice of ObjectProp.
@@ -871,7 +940,7 @@ pub const LintContext = struct {
         if (t.kind != .function_t) return null;
         const sigs = c.store.signaturesOf(t.signatures);
         if (sigs.len == 0) return null;
-        return sigs[0].return_type;
+        return self.handedOut(sigs[0].return_type);
     }
 
     /// Return all overload return types for a function_t. The slice lives
@@ -887,7 +956,7 @@ pub const LintContext = struct {
         const sigs = c.store.signaturesOf(t.signatures);
         if (sigs.len == 0) return null;
         const n = @min(sigs.len, buf.len);
-        for (sigs[0..n], 0..) |sig, i| buf[i] = sig.return_type;
+        for (sigs[0..n], 0..) |sig, i| buf[i] = self.handedOut(sig.return_type);
         return buf[0..n];
     }
 
@@ -927,7 +996,7 @@ pub const LintContext = struct {
         const cb_sig = cb_sigs[0];
         const cb_params = c.store.signatureParamsOf(cb_sig);
         if (param_slot >= cb_params.len) return null;
-        return cb_params[param_slot];
+        return self.handedOut(cb_params[param_slot]);
     }
 
     pub fn functionAssertionInfo(self: *const LintContext, id: tymod.TypeId) ?AssertionInfo {
@@ -1237,7 +1306,7 @@ pub const LintContext = struct {
             const prop_name = self.ast.tokenText(self.ast.nodeMainToken(d.rhs));
             const projected = self.projectProperty(recv_narrow, prop_name);
             if (projected.eq(tymod.ID_UNKNOWN)) return base;
-            return projected;
+            return self.handedOut(projected);
         }
         return base;
     }
@@ -1245,7 +1314,7 @@ pub const LintContext = struct {
     pub fn projectPropertyPub(self: *const LintContext, ty: tymod.TypeId, prop_name: []const u8) tymod.TypeId {
         const out = self.projectProperty(ty, prop_name);
         if (out.eq(tymod.ID_UNKNOWN)) return tymod.TypeId.none;
-        return out;
+        return self.handedOut(out);
     }
 
     /// Project a property's type out of an object/union.  Returns
@@ -1974,7 +2043,7 @@ pub const LintContext = struct {
         if (t.kind != .function_t) return tymod.ID_UNKNOWN;
         const sigs = c.store.signaturesOf(t.signatures);
         if (sigs.len == 0) return tymod.ID_UNKNOWN;
-        return sigs[0].return_type;
+        return self.handedOut(sigs[0].return_type);
     }
 
     /// For a function/method/constructor type, return the param TypeIds
@@ -1986,7 +2055,9 @@ pub const LintContext = struct {
         if (t.kind != .function_t) return &.{};
         const sigs = c.store.signaturesOf(t.signatures);
         if (sigs.len == 0) return &.{};
-        return c.store.signatureParamsOf(sigs[0]);
+        const params = c.store.signatureParamsOf(sigs[0]);
+        for (params) |p| _ = self.handedOut(p);
+        return params;
     }
 
     /// True when the type id is a literal type (string/number/bool/bigint
@@ -2224,7 +2295,7 @@ pub const LintContext = struct {
     /// isn't a declared type in this file.
     pub fn resolveDeclaredTypeByName(self: *const LintContext, name: []const u8) ?tymod.TypeId {
         const c = self.ensureChecker() orelse return null;
-        return c.resolveDeclaredTypePub(name);
+        return self.handedOut(c.resolveDeclaredTypePub(name) orelse return null);
     }
 
     /// For a type-alias or interface name declared in this file,
@@ -2309,7 +2380,7 @@ pub const LintContext = struct {
     /// check typeNodeIsAny separately when both should fire.
     pub fn typeNodeIsFunction(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isFunctionRef(&c.store, c.typeOf(n));
+        return tymod.isFunctionRef(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type at this node is the TS "error type"
@@ -2317,13 +2388,13 @@ pub const LintContext = struct {
     /// when a reference doesn't resolve to a declared type name.
     pub fn typeNodeIsError(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isError(&c.store, c.typeOf(n));
+        return tymod.isError(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type at this node is `Promise<T>` (any T).
     pub fn typeNodeIsPromise(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return typeIdIsPromiseRefHelper(&c.store, c.typeOf(n));
+        return typeIdIsPromiseRefHelper(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type is `Promise<T>` and T contains `any`.
@@ -2332,11 +2403,14 @@ pub const LintContext = struct {
     /// caller is expected to await.
     pub fn typeNodeIsPromiseOfAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isPromiseOfAny(&c.store, c.typeOf(n));
+        const id = self.typeAt(c, n);
+        self.searched(id);
+        return tymod.isPromiseOfAny(&c.store, id);
     }
 
     pub fn typeIdIsPromiseOfAny(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return false;
+        self.searched(id);
         return tymod.isPromiseOfAny(&c.store, id);
     }
 
@@ -2344,6 +2418,7 @@ pub const LintContext = struct {
     /// `ReadonlyArray<any>`.  Matches TSe's `isTypeAnyArrayType`.
     pub fn typeIdIsAnyArray(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return false;
+        self.searched(id);
         return tymod.isAnyArray(&c.store, id);
     }
 
@@ -2394,7 +2469,7 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         if (t.kind != .object_t) return tymod.ID_UNKNOWN;
         for (c.store.propsOf(t.object_props)) |p| {
-            if (std.mem.eql(u8, p.name, name)) return p.type_id;
+            if (std.mem.eql(u8, p.name, name)) return self.handedOut(p.type_id);
         }
         return tymod.ID_UNKNOWN;
     }
@@ -9190,6 +9265,7 @@ pub const LintContext = struct {
     // ── Reporting ─────────────────────────────────────────
 
     pub fn report(self: *const LintContext, node_idx: NodeIndex) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = self.nodeSpan(node_idx),
@@ -9204,6 +9280,7 @@ pub const LintContext = struct {
         node_idx: NodeIndex,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = self.nodeSpan(node_idx),
@@ -9213,6 +9290,7 @@ pub const LintContext = struct {
     }
 
     pub fn reportSpan(self: *const LintContext, span: Span) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = span,
@@ -9225,6 +9303,7 @@ pub const LintContext = struct {
         span: Span,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = span,
@@ -9243,6 +9322,7 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportWithMessageId(node_idx, message_id);
@@ -9263,6 +9343,7 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportSpanWithMessageId(span, message_id);
@@ -9296,6 +9377,7 @@ pub const LintContext = struct {
     /// Report a diagnostic with an autofix.
     /// `fix_span` is the source range to replace; `fix_text` is the replacement string.
     pub fn reportWithFix(self: *const LintContext, node_idx: NodeIndex, fix_span: Span, fix_text: []const u8) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             // On allocation failure fall back to reporting without a fix.
             self.report(node_idx);
@@ -9311,6 +9393,7 @@ pub const LintContext = struct {
 
     /// Report a span-level diagnostic with an autofix.
     pub fn reportSpanWithFix(self: *const LintContext, diag_span: Span, fix_span: Span, fix_text: []const u8) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             self.reportSpan(diag_span);
             return;
@@ -9331,6 +9414,7 @@ pub const LintContext = struct {
         fix_text: []const u8,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             self.reportWithMessageId(node_idx, message_id);
             return;

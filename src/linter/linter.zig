@@ -286,6 +286,7 @@ pub fn lintWithPath(
     // Lazily-initialized TS type checker.  Only allocated when a
     // type-aware rule (no-unsafe-*, etc.) actually queries types.
     var checker_storage: ?@import("ez_checker").Checker = null;
+    var cannot_tell = false;
     defer if (checker_storage) |*c| c.deinit();
 
     // Per-lint-call module cache for cross-file type resolution.
@@ -306,6 +307,7 @@ pub fn lintWithPath(
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,
+        .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
         .file_path = file_path,
         .module_resolver = if (mc_storage) |*mc| mc.asModuleResolver() else null,
         .parent_indices_override = if (parent_override) |p| p else null,
@@ -333,6 +335,7 @@ pub fn lintWithPath(
                 ctx.rule_options = if (config) |cfg| cfg.rule_options[rule_idx] else null;
                 ctx.rule_options2 = if (config) |cfg| cfg.rule_options2[rule_idx] else null;
                 ctx.rule_options_all = if (config) |cfg| cfg.rule_options_all[rule_idx] else null;
+                cannot_tell = false;
                 run_fns[rule_idx](idx, &ctx);
             }
         }
@@ -363,6 +366,13 @@ pub fn lintWithPath(
     ctx.rule_options_all = null;
 
     return diagnostics.toOwnedSlice(allocator);
+}
+
+fn hasConditionalType(tree: *const Ast) bool {
+    for (0..tree.nodes.len) |i| {
+        if (tree.nodeTag(NodeIndex.fromInt(@intCast(i))) == .ts_conditional_type) return true;
+    }
+    return false;
 }
 
 /// Run one symbol-phase rule in isolation, bypassing the inline_globals
@@ -480,6 +490,7 @@ pub fn lintRulesByName(
     }
 
     var checker_storage: ?@import("ez_checker").Checker = null;
+    var cannot_tell = false;
     defer if (checker_storage) |*c| c.deinit();
 
     var ctx = LintContext{
@@ -494,6 +505,7 @@ pub fn lintRulesByName(
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,
+        .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
         .parent_indices_override = if (parent_override2) |p| p else null,
     };
 
@@ -512,6 +524,7 @@ pub fn lintRulesByName(
             ctx.current_rule_index = @intCast(rule_idx);
             ctx.rule_options = null;
             ctx.rule_options2 = null;
+            cannot_tell = false;
             run_fns[rule_idx](idx, &ctx);
         }
     }
