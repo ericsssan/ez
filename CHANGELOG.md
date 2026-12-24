@@ -19,6 +19,16 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - `@typescript-eslint/no-unsafe-assignment`, `preserve-caught-error`,
   `@typescript-eslint/await-thenable` and `sort-keys` handle object literals
   with a comma after a spread, such as `{ ...a, }`.
+- A comma after a last spread, as in `[...a, ]` or `{ ...a, }`, no longer adds
+  an element or property to the syntax tree, so `no-sparse-arrays` does not
+  report `[...a, ]`. An object literal that has one next to a method reading
+  `this` can now be linted.
+- The parser accepts more valid code, such as `x ? async (b) : (c) => q`, an
+  arrow with a return type inside brackets in a conditional branch, and class
+  fields like `async: T` and `accessor?: T`. It now rejects `get`, `set` or `*`
+  before a class member that has no parameter list.
+- `@typescript-eslint/no-unnecessary-type-parameters` now handles class members
+  with no return type or parameter annotation.
 - The type checker is updated. Pointers and slices to types it has built stay
   valid while a file is linted.
 - Linting a file like the one in #127, with a recursive conditional type that
