@@ -9929,11 +9929,13 @@ pub const LintContext = struct {
         const insensitive = !case_sensitive;
         const d = self.ast.nodeData(node);
         const members = self.ast.extraSlice(.{ .start = @intFromEnum(d.lhs), .end = @intFromEnum(d.rhs) });
-        const num_keys = members.len;
+        // `{ ...a, }` ends the list with `.none`, which is not a property.
+        var num_keys = members.len;
+        if (num_keys > 0 and members[num_keys - 1] == @intFromEnum(NodeIndex.none)) num_keys -= 1;
         var prev_name: ?[]const u8 = null;
         var prev_node: NodeIndex = .none;
         var prev_blank = false;
-        for (members) |raw| {
+        for (members[0..num_keys]) |raw| {
             if (raw == 0) continue;
             const member: NodeIndex = @enumFromInt(raw);
             const mtag = self.ast.nodeTag(member);
@@ -12046,6 +12048,7 @@ pub const LintContext = struct {
         var method_cause: NodeIndex = .none; // last method/getter/setter named "cause"
         for (props) |raw| {
             const p: NodeIndex = @enumFromInt(raw);
+            if (p == .none) continue;
             const ptag = self.ast.nodeTag(p);
             if (ptag == .spread_element) { has_spread = true; continue; }
             const is_method = ptag == .method_def or ptag == .computed_method_def
