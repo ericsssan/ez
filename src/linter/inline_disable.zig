@@ -1,4 +1,5 @@
 const std = @import("std");
+const Ast = @import("es_parser").ast.Ast;
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -51,6 +52,7 @@ pub const InlineDisables = struct {
         var directives: std.ArrayList(DisableDirective) = .empty;
         errdefer directives.deinit(allocator);
 
+        var lines: Lines = .{};
         var state: State = .normal;
         var comment_start: usize = 0;
         var quote_char: u8 = 0;
@@ -82,14 +84,14 @@ pub const InlineDisables = struct {
                 },
                 .line_comment => {
                     const end = nextTerminator(source, i);
-                    try addComment(allocator, &directives, source, comment_start, end, false);
+                    try addComment(allocator, &directives, &lines, source, comment_start, end, false);
                     i = end;
                     state = .normal;
                 },
                 .block_comment => {
                     if (c == '*' and i + 1 < source.len and source[i + 1] == '/') {
                         i += 2;
-                        try addComment(allocator, &directives, source, comment_start, i, true);
+                        try addComment(allocator, &directives, &lines, source, comment_start, i, true);
                         state = .normal;
                     } else {
                         i += 1;
@@ -142,21 +144,34 @@ pub const InlineDisables = struct {
     /// comments (`/* */`).  `comment_starts[i]` points to the leading `/`.
     /// `comment_ends[i]` is one past the end: for line comments, before the
     /// trailing newline; for block comments, after `*/`.
+    ///
+    /// The lexer cannot tell JSX from TypeScript in `.tsx`, so it lists what
+    /// looks like a comment in JSX text too. `tree` says where the text is.
     pub fn parseFromComments(
         allocator: std.mem.Allocator,
         source: []const u8,
         comment_starts: []const u32,
         comment_ends: []const u32,
         comment_kinds: []const u8,
+        tree: *const Ast,
     ) !InlineDisables {
         var directives: std.ArrayList(DisableDirective) = .empty;
         errdefer directives.deinit(allocator);
+
+        var lines: Lines = .{};
+        var jsx_text: ?[]const Range = null;
+        defer if (jsx_text) |ranges| allocator.free(ranges);
 
         const n = @min(@min(comment_starts.len, comment_ends.len), comment_kinds.len);
         for (comment_starts[0..n], comment_ends[0..n], comment_kinds[0..n]) |c_start, c_end, kind| {
             // Bail if bounds look corrupt, and skip `#!` and HTML-like comments.
             if (c_start + 2 > c_end or c_end > source.len or source[c_start] != '/') continue;
-            try addComment(allocator, &directives, source, c_start, c_end, kind == 1);
+            const before = directives.items.len;
+            try addComment(allocator, &directives, &lines, source, c_start, c_end, kind == 1);
+            // Only a comment that says something is worth looking up.
+            if (directives.items.len == before) continue;
+            if (jsx_text == null) jsx_text = try jsxTextRanges(allocator, tree);
+            if (inRanges(jsx_text.?, c_start)) directives.shrinkRetainingCapacity(before);
         }
 
         return .{
@@ -218,10 +233,8 @@ const plugin_rules = std.StaticStringMap([]const u8).initComptime(blk: {
         "consistent-type-imports",
         "default-param-last",
         "dot-notation",
-        "init-declarations",
         "max-params",
         "method-signature-style",
-        "no-array-constructor",
         "no-array-delete",
         "no-base-to-string",
         "no-confusing-non-null-assertion",
@@ -339,10 +352,14 @@ const plugin_rules = std.StaticStringMap([]const u8).initComptime(blk: {
         "require-number-to-fixed-digits-argument",
         "throw-new-error",
     };
-    var entries: [typescript.len + unicorn.len + 1]struct { []const u8, []const u8 } = undefined;
+    const promise = [_][]const u8{
+        "avoid-new",
+        "no-new-statics",
+    };
+    var entries: [typescript.len + unicorn.len + promise.len]struct { []const u8, []const u8 } = undefined;
     for (typescript, 0..) |name, i| entries[i] = .{ name, "@typescript-eslint" };
     for (unicorn, typescript.len..) |name, i| entries[i] = .{ name, "unicorn" };
-    entries[entries.len - 1] = .{ "avoid-new", "promise" };
+    for (promise, typescript.len + unicorn.len..) |name, i| entries[i] = .{ name, "promise" };
     break :blk entries;
 });
 
@@ -354,11 +371,73 @@ fn matchesRule(id: []const u8, rule_name: []const u8) bool {
         std.mem.eql(u8, id[0 .. id.len - rule_name.len - 1], plugin);
 }
 
+// ── JSX text ─────────────────────────────────────────────────
+
+const Range = struct { start: u32, end: u32 };
+
+/// The byte ranges of all JSX text, sorted.
+fn jsxTextRanges(allocator: std.mem.Allocator, tree: *const Ast) ![]const Range {
+    var ranges: std.ArrayList(Range) = .empty;
+    errdefer ranges.deinit(allocator);
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        switch (tag) {
+            .jsx_text_node => {
+                const span = tree.nodeSpan(@fromBackingInt(@intCast(i)));
+                try ranges.append(allocator, .{ .start = span.start, .end = span.end });
+            },
+            // Text without tokens: only white space and comment-like text.
+            .jsx_gap_node => {
+                const data = tree.nodes.items(.data)[i];
+                try ranges.append(allocator, .{ .start = @backingInt(data.lhs), .end = @backingInt(data.rhs) });
+            },
+            else => {},
+        }
+    }
+    std.mem.sort(Range, ranges.items, {}, struct {
+        fn lessThan(_: void, a: Range, b: Range) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+    return ranges.toOwnedSlice(allocator);
+}
+
+fn inRanges(ranges: []const Range, offset: u32) bool {
+    // The last range starting at or before `offset`; text ranges do not nest.
+    var low: usize = 0;
+    var high = ranges.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (ranges[mid].start <= offset) low = mid + 1 else high = mid;
+    }
+    return low > 0 and offset < ranges[low - 1].end;
+}
+
 // ── Comment parsing ──────────────────────────────────────────
+
+/// Bounds of the lines last looked at, so that many comments on one long line
+/// do not each scan it again.
+const Lines = struct {
+    comment: Line = .{},
+    target: Line = .{},
+};
+
+const Line = struct {
+    start: usize = 1,
+    end: usize = 0,
+
+    /// The line containing `offset`.
+    fn at(self: *Line, source: []const u8, offset: usize) Line {
+        if (offset < self.start or offset > self.end) {
+            self.* = .{ .start = lineStart(source, offset), .end = nextTerminator(source, offset) };
+        }
+        return self.*;
+    }
+};
 
 fn addComment(
     allocator: std.mem.Allocator,
     directives: *std.ArrayList(DisableDirective),
+    lines: *Lines,
     source: []const u8,
     start: usize,
     end: usize,
@@ -368,7 +447,7 @@ fn addComment(
     if (body_end <= start + 2) return;
     const value = source[start + 2 .. body_end];
 
-    if (try addEzDirective(allocator, directives, source, start, value)) return;
+    if (try addEzDirective(allocator, directives, lines, source, start, value)) return;
 
     // ESLint: `label value -- justification`.
     const text = trim(value[0..justificationStart(value)]);
@@ -378,23 +457,23 @@ fn addComment(
     const rest = trim(text[label_end..]);
 
     if (std.mem.eql(u8, label, "eslint-disable-next-line")) {
-        const after = nextTerminator(source, end);
+        const after = lines.comment.at(source, end).end;
         if (after == source.len) return;
         const from = after + terminatorLen(source[after..]);
         try addRules(allocator, directives, rest, .{
             .kind = .lines,
             .rule_name = null,
             .from = @intCast(from),
-            .to = @intCast(nextTerminator(source, from)),
+            .to = @intCast(lines.target.at(source, from).end),
         });
     } else if (std.mem.eql(u8, label, "eslint-disable-line")) {
-        const line_end = nextTerminator(source, start);
-        if (line_end < end) return; // ESLint rejects one that spans lines
+        const line = lines.comment.at(source, start);
+        if (line.end < end) return; // ESLint rejects one that spans lines
         try addRules(allocator, directives, rest, .{
             .kind = .lines,
             .rule_name = null,
-            .from = @intCast(lineStart(source, start)),
-            .to = @intCast(line_end),
+            .from = @intCast(line.start),
+            .to = @intCast(line.end),
         });
     } else if (!is_block) {
         // ESLint reads the other comments from `/* */` only.
@@ -429,64 +508,272 @@ fn addRules(
     if (!any) try directives.append(allocator, directive);
 }
 
-/// `rule: off, other: [error, "always"]`. A comment with an entry that has no
-/// valid severity is ignored as a whole.
+// ── `/* eslint ... */` ───────────────────────────────────────
+
+/// Rule name to severity, null when the severity is invalid. A repeated name
+/// keeps its last value.
+const RuleConfig = std.StringArrayHashMapUnmanaged(?Severity);
+
+/// `rule: off, other: [error, "always"]`, read the way ESLint reads it: as
+/// `levn` does, and failing that as JSON with the quotes and commas left out.
+/// Options are ignored.
 fn addConfig(
     allocator: std.mem.Allocator,
     directives: *std.ArrayList(DisableDirective),
     text: []const u8,
 ) !void {
-    const before = directives.items.len;
-    var i: usize = 0;
-    while (i < text.len) {
-        // One entry ends at a comma outside brackets and quotes.
-        var depth: u32 = 0;
-        var quote: u8 = 0;
-        var end = i;
-        while (end < text.len) : (end += 1) {
-            const c = text[end];
-            if (quote != 0) {
-                if (c == quote) quote = 0;
-            } else switch (c) {
-                '"', '\'' => quote = c,
-                '[', '{' => depth += 1,
-                ']', '}' => depth -|= 1,
-                ',' => if (depth == 0) break,
-                else => {},
-            }
-        }
-        const entry = trim(text[i..end]);
-        i = end + 1;
-        if (entry.len == 0) continue;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return directives.shrinkRetainingCapacity(before);
-        const name = unquote(trim(entry[0..colon]));
-        var value = trim(entry[colon + 1 ..]);
-        const in_array = value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']';
-        if (in_array) {
-            value = value[1 .. value.len - 1];
-            value = trim(value[0 .. std.mem.indexOfScalar(u8, value, ',') orelse value.len]);
-        }
-        const severity = parseSeverity(value) orelse return directives.shrinkRetainingCapacity(before);
-        try directives.append(allocator, .{ .kind = .config, .rule_name = name, .from = 0, .severity = severity });
+    const config = try parseLevn(arena, text) orelse try parseLoose(arena, text) orelse return;
+    // The keys may be copies, while directives borrow from the source. A key
+    // that is no word of `text` names no rule.
+    var words: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n\"',:[]{}()");
+    while (it.next()) |word| try words.put(arena, word, word);
+
+    for (config.keys(), config.values()) |name, severity| {
+        try directives.append(allocator, .{
+            .kind = .config,
+            .rule_name = words.get(name) orelse continue,
+            .from = 0,
+            .severity = severity orelse continue,
+        });
     }
 }
 
-fn parseSeverity(value: []const u8) ?Severity {
+/// `levn.parse("Object", text)`. Null when it throws or a severity is invalid.
+fn parseLevn(arena: std.mem.Allocator, text: []const u8) !?RuleConfig {
+    var levn: Levn = .{ .arena = arena, .tokens = try tokenize(arena, text) };
+    const braces = levn.consume("{");
+    // Keys as written: `a` and `"a"` differ until they are unquoted.
+    var written: RuleConfig = .empty;
+    while (levn.peek()) |next| {
+        if (braces and std.mem.eql(u8, next, "}")) break;
+        // A key runs to the next `:`, commas and all.
+        const key = try levn.value(":");
+        if (!levn.consume(":")) return null;
+        const severity = try levn.element(if (braces) ",}" else ",") orelse return null;
+        try written.put(arena, key, severity.severity);
+        _ = levn.consume(",");
+    }
+    if (braces and !levn.consume("}")) return null;
+    if (levn.peek() != null) return null;
+    var config: RuleConfig = .empty;
+    for (written.keys(), written.values()) |key, severity| try config.put(arena, unquote(key), severity);
+    for (config.values()) |severity| if (severity == null) return null;
+    return config;
+}
+
+const Levn = struct {
+    arena: std.mem.Allocator,
+    tokens: []const []const u8,
+    i: usize = 0,
+    /// How many brackets are open.
+    depth: u32 = 0,
+
+    const Element = struct { severity: ?Severity };
+
+    fn peek(self: *const Levn) ?[]const u8 {
+        return if (self.i < self.tokens.len) self.tokens[self.i] else null;
+    }
+
+    fn consume(self: *Levn, token: []const u8) bool {
+        const next = self.peek() orelse return false;
+        if (!std.mem.eql(u8, next, token)) return false;
+        self.i += 1;
+        return true;
+    }
+
+    /// The tokens up to one of the characters in `until`, joined.
+    fn value(self: *Levn, until: []const u8) ![]const u8 {
+        const first = self.i;
+        while (self.peek()) |next| : (self.i += 1) {
+            if (next.len == 1 and std.mem.indexOfScalar(u8, until, next[0]) != null) break;
+        }
+        const taken = self.tokens[first..self.i];
+        return if (taken.len == 1) taken[0] else std.mem.concat(self.arena, u8, taken);
+    }
+
+    /// One value. Null when it does not parse.
+    fn element(self: *Levn, until: []const u8) error{OutOfMemory}!?Element {
+        // Deeper than any rule's options; recursion has to stop somewhere.
+        if (self.depth == 64) return null;
+        self.depth += 1;
+        defer self.depth -= 1;
+        // `[severity, options...]`, `(...)` alike.
+        for ([_][2][]const u8{ .{ "[", "]" }, .{ "(", ")" } }) |pair| {
+            if (!self.consume(pair[0])) continue;
+            const inner_until = if (pair[1][0] == ']') ",]" else ",)";
+            var first: ?Severity = null;
+            var is_first = true;
+            while (self.peek()) |next| {
+                if (std.mem.eql(u8, next, pair[1])) break;
+                const nested = std.mem.eql(u8, next, "[") or std.mem.eql(u8, next, "(") or std.mem.eql(u8, next, "{");
+                const item = try self.element(inner_until) orelse return null;
+                if (is_first and !nested) first = item.severity;
+                is_first = false;
+                _ = self.consume(",");
+            }
+            if (!self.consume(pair[1])) return null;
+            return .{ .severity = first };
+        }
+        if (self.consume("{")) {
+            while (self.peek()) |next| {
+                if (std.mem.eql(u8, next, "}")) break;
+                _ = try self.value(":");
+                if (!self.consume(":")) return null;
+                _ = try self.element(",}") orelse return null;
+                _ = self.consume(",");
+            }
+            if (!self.consume("}")) return null;
+            return .{ .severity = null };
+        }
+        return .{ .severity = castSeverity(try self.value(until)) };
+    }
+};
+
+/// The tokens of `levn`: strings, regexes, `#dates#`, punctuation and words,
+/// which may hold spaces.
+fn tokenize(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    var tokens: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    // A search for a closing character that failed once will fail again.
+    var unclosed: [4]bool = @splat(false);
+    while (i < text.len) {
+        const c = text[i];
+        if (spaceLen(text[i..]) > 0) {
+            i += spaceLen(text[i..]);
+            continue;
+        }
+        var end: ?usize = null;
+        if (std.mem.indexOfScalar(u8, "\"'/#", c)) |kind| {
+            if (!unclosed[kind]) {
+                var j = i + 1;
+                while (j < text.len and text[j] != c) : (j += 1) {
+                    if (text[j] == '\\' and c != '#' and j + 1 < text.len) j += 1;
+                }
+                if (j < text.len) {
+                    end = j + 1;
+                    if (c == '/') while (end.? < text.len and std.ascii.isAlphabetic(text[end.?])) {
+                        end.? += 1;
+                    };
+                } else unclosed[kind] = true;
+            }
+        }
+        if (end == null and isPunctuator(c)) end = i + 1;
+        if (end == null) {
+            var word_end = i;
+            var j = i;
+            while (j < text.len and !isPunctuator(text[j])) {
+                const space = spaceLen(text[j..]);
+                j += @max(space, 1);
+                if (space == 0) word_end = j;
+            }
+            end = word_end;
+        }
+        try tokens.append(arena, text[i..end.?]);
+        i = end.?;
+    }
+    return tokens.items;
+}
+
+fn isPunctuator(c: u8) bool {
+    return std.mem.indexOfScalar(u8, "[](){}:,", c) != null;
+}
+
+/// The severity `levn` and ESLint make of an unquoted or quoted value.
+fn castSeverity(value: []const u8) ?Severity {
     const word = unquote(value);
     if (std.mem.eql(u8, word, "off")) return .off;
     if (std.mem.eql(u8, word, "warn")) return .warn;
     if (std.mem.eql(u8, word, "error")) return .@"error";
-    // Numbers count only unquoted.
-    if (std.mem.eql(u8, value, "0")) return .off;
-    if (std.mem.eql(u8, value, "1")) return .warn;
-    if (std.mem.eql(u8, value, "2")) return .@"error";
+    // A quoted number stays a string; an unquoted one is `Number(value)`,
+    // which is 0 for nothing at all.
+    if (word.len != value.len) return null;
+    if (value.len == 0) return .off;
+    for (value) |c| if (std.mem.indexOfScalar(u8, "0123456789+-.eExXoObB", c) == null) return null;
+    const number: f64 = if (std.fmt.parseInt(u64, value, 0)) |int|
+        @floatFromInt(int)
+    else |_|
+        std.fmt.parseFloat(f64, value) catch return null;
+    return severityOfNumber(number);
+}
+
+fn severityOfNumber(number: f64) ?Severity {
+    if (number == 0) return .off;
+    if (number == 1) return .warn;
+    if (number == 2) return .@"error";
     return null;
+}
+
+/// ESLint's fallback for entries without commas. Null when it rejects the
+/// comment.
+fn parseLoose(arena: std.mem.Allocator, text: []const u8) !?RuleConfig {
+    // Quote each `name:`.
+    var json: std.ArrayList(u8) = .empty;
+    try json.append(arena, '{');
+    var i: usize = 0;
+    while (i < text.len) {
+        var end = i;
+        while (end < text.len and isNameChar(text[end])) end += 1;
+        if (end == i) {
+            try json.append(arena, text[i]);
+            i += 1;
+            continue;
+        }
+        const is_key = end < text.len and text[end] == ':';
+        if (is_key) try json.append(arena, '"');
+        try json.appendSlice(arena, text[i..end]);
+        if (is_key) try json.append(arena, '"');
+        i = end;
+    }
+    try json.append(arena, '}');
+
+    // Add the first missing comma, after a number or `]`.
+    for (json.items, 0..) |c, index| {
+        if (c != ']' and !std.ascii.isDigit(c)) continue;
+        var end = index + 1;
+        while (spaceLen(json.items[end..]) > 0) end += spaceLen(json.items[end..]);
+        if (end == index + 1 or end == json.items.len or json.items[end] != '"') continue;
+        try json.replaceRange(arena, index + 1, end - index - 1, ",");
+        break;
+    }
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, json.items, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+
+    var config: RuleConfig = .empty;
+    for (parsed.object.keys(), parsed.object.values()) |name, entry| {
+        var value = entry;
+        if (value == .array and value.array.items.len > 0) value = value.array.items[0];
+        try config.put(arena, name, switch (value) {
+            .integer => |int| severityOfNumber(@floatFromInt(int)),
+            .float => |float| severityOfNumber(float),
+            .string => |string| if (std.mem.eql(u8, string, "off"))
+                .off
+            else if (std.mem.eql(u8, string, "warn"))
+                .warn
+            else if (std.mem.eql(u8, string, "error"))
+                .@"error"
+            else
+                null,
+            else => null,
+        });
+    }
+    return config;
+}
+
+fn isNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '/';
 }
 
 fn addEzDirective(
     allocator: std.mem.Allocator,
     directives: *std.ArrayList(DisableDirective),
+    lines: *Lines,
     source: []const u8,
     start: usize,
     value: []const u8,
@@ -504,13 +791,14 @@ fn addEzDirective(
         return false; // e.g. "ez-disablefoo" is not a valid directive
     }
 
-    var from = lineStart(source, start);
+    const line = lines.comment.at(source, start);
+    var from = line.start;
     var to: usize = 0;
     if (which == 0) {
-        const after = nextTerminator(source, start);
+        const after = line.end;
         if (after == source.len) return true;
         from = after + terminatorLen(source[after..]);
-        to = nextTerminator(source, from);
+        to = lines.target.at(source, from).end;
     }
     try directives.append(allocator, .{
         .kind = switch (which) {
@@ -777,11 +1065,53 @@ test "eslint configuration comments" {
     try expectSuppressed(false, "/* eslint no-debugger: warn */\n/* eslint no-debugger: off */\nX", "no-debugger");
 }
 
+test "eslint configuration comments are read as ESLint reads them" {
+    const off = [_][]const u8{
+        "no-debugger: off, no-debugger: off",
+        "no-debugger: 2, no-debugger: off", // the last entry wins
+        "no-debugger:0 no-eval:2", // commas may be left out once
+        "\"no-debugger\": 0 \"no-eval\": 2",
+        "no-debugger:", // `Number("")` is 0
+        "no-debugger: off,, no-eval: 2", // the second key is `,no-eval`
+        "no-debugger: (off)",
+        "no-debugger: off, \"no-eval\": off",
+    };
+    const ignored = [_][]const u8{
+        "no-debugger: off, no-debugger: 2",
+        "no-debugger:0 no-eval:2 no-var:2",
+        ", no-debugger: off", // the key is `,no-debugger`
+        "no-debugger: off,,",
+        "no-debugger off",
+        "no-debugger: off, no-eval: nope",
+        "no-debugger: [[off]]",
+        "@typescript-eslint/x:0 no-debugger:0",
+    };
+    var buffer: [128]u8 = undefined;
+    for (off) |list| {
+        try expectSuppressed(true, try std.fmt.bufPrint(&buffer, "/* eslint {s} */\nX", .{list}), "no-debugger");
+    }
+    // In a list ESLint accepts only by its JSON fallback, a bad severity
+    // drops that rule alone.
+    try expectSuppressed(true, "/* eslint \"no-debugger\": \"off\", \"no-eval\": \"nope\" */ X", "no-debugger");
+    for (ignored) |list| {
+        try expectSuppressed(false, try std.fmt.bufPrint(&buffer, "/* eslint {s} */\nX", .{list}), "no-debugger");
+    }
+}
+
+test "deeply nested configuration comment" {
+    const source = "/* eslint a: " ++ @as([100_000]u8, @splat('[')) ++ " */ X";
+    try expectSuppressed(false, source, "no-debugger");
+}
+
 test "plugin rule ids" {
     try expectSuppressed(true, "/* eslint-disable @typescript-eslint/no-explicit-any */ X", "no-explicit-any");
     try expectSuppressed(true, "/* eslint-disable unicorn/prefer-node-protocol */ X", "prefer-node-protocol");
     try expectSuppressed(true, "/* eslint unicorn/prefer-node-protocol: off */ X", "prefer-node-protocol");
     try expectSuppressed(false, "/* eslint-disable unicorn/no-explicit-any */ X", "no-explicit-any");
+    try expectSuppressed(true, "/* eslint-disable promise/no-new-statics */ X", "no-new-statics");
+    // ez registers these extensions apart from the core rules.
+    try expectSuppressed(false, "/* eslint-disable @typescript-eslint/init-declarations */ X", "init-declarations");
+    try expectSuppressed(false, "/* eslint-disable @typescript-eslint/no-array-constructor */ X", "no-array-constructor");
     try expectSuppressed(false, "/* eslint-disable @typescript-eslint/no-debugger */ X", "no-debugger");
     try expectSuppressed(false, "/* eslint-disable unicorn/no-nested-ternary */ X", "no-nested-ternary");
 }

@@ -470,6 +470,7 @@ fn lintSingleFile(
         lex_result.comment_starts,
         lex_result.comment_ends,
         lex_result.comment_kinds,
+        &tree,
     ) catch InlineDisables.empty();
     defer disables.deinit();
     const lint_diagnostics = try linter.filterByInlineDisables(allocator, raw_diagnostics, &disables, line_starts, source);
@@ -528,5 +529,7 @@ const usage_text =
     \\
     \\Configuration: Place ez.config.json in your project root.
     \\Inline disable: // ez-disable-next-line [rule-name]
+    \\ESLint comments are honoured too: eslint-disable, eslint-enable,
+    \\eslint-disable-line, eslint-disable-next-line and /* eslint rule: off */.
     \\
 ;

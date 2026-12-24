@@ -308,7 +308,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
     };
 
     var disables = InlineDisables.parseFromComments(
-        arena, state.source, lex.comment_starts, lex.comment_ends, lex.comment_kinds,
+        arena, state.source, lex.comment_starts, lex.comment_ends, lex.comment_kinds, &tree,
     ) catch InlineDisables.empty();
     const diagnostics = linter_mod.filterByInlineDisables(arena, raw_diagnostics, &disables, lex.line_starts, state.source) catch raw_diagnostics;
 
