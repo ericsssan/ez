@@ -116,11 +116,13 @@ test "no-sparse-arrays" {
             "var arr = [1, 2, 3];",
             "var arr = [];",
             "var arr = [undefined, undefined];",
+            "var arr = [...a, ];",
         },
         .invalid = &.{
             .{ .code = "var arr = [1,,3];" },
             .{ .code = "var arr = [,];" },
             .{ .code = "var arr = [1, 2,,];" },
+            .{ .code = "var arr = [...a, , ];" },
         },
     });
 }
@@ -1575,4 +1577,27 @@ test "type member lists stay valid while a rule asks for more types" {
     var debug: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     const diags = try linter.lintRulesByName(debug.allocator(), &tree, &sem, .ts, &.{"no-base-to-string"});
     try testing.expectEqual(@as(usize, 1), countRule(diags, "no-base-to-string"));
+}
+
+test "object literal with a method reading this and a comma after a spread" {
+    const source = "const b = {}; export const o = { m() { return this.x; }, ...b, };";
+    var lex = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lex.deinit(testing.allocator);
+    var tree = try Parser.parseWithLanguage(testing.allocator, source, lex.tokens.slice(), .ts, true);
+    defer tree.deinit(testing.allocator);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .is_module = true, .build_parents = true });
+    defer sem.deinit(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try linter.lint(arena.allocator(), &tree, &sem, null, .ts);
+}
+
+test "no-unnecessary-type-parameters: class methods without type annotations" {
+    try RuleTester.run(.{
+        .rule = "no-unnecessary-type-parameters",
+        .lang = .ts,
+        .valid = &.{
+            "class C<X> { a(y) {} get b() { return 1; } set c(z) {} e(...z) {} d(x: X): X { return x; } }",
+        },
+    });
 }

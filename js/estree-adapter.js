@@ -3897,20 +3897,6 @@ const NodeProto = {
         const nodeIdx = slice[j];
         result.push(nodeIdx === NONE ? null : nodeView(ast, nodeIdx));
       }
-      // Zig pushes a sentinel NONE after a trailing SpreadElement when there's a trailing comma
-      // (e.g. `[...a,]`), to help validatePattern detect the comma. Strip it from the ESTree view:
-      // a trailing comma is not an elision and should not add a null element.
-      // Exception: double trailing comma (e.g. `[...a,,]`) creates a real elision — keep the null.
-      if (result.length >= 2 && result[result.length - 1] === null) {
-        const prev = result[result.length - 2];
-        if (prev !== null && prev.type === 'SpreadElement') {
-          const mt = ast._maxTokCache?.[this._i] ?? ast._maxTokFromBuffer?.[this._i];
-          const isRealHole = mt != null && mt >= 2 && ast._tokStarts &&
-            ast.source.charCodeAt(ast._tokStarts[mt - 1]) === 44 &&
-            ast.source.charCodeAt(ast._tokStarts[mt - 2]) === 44;
-          if (!isRealHole) result.pop();
-        }
-      }
     }
     _synthBundle.elements = result;
     return result;
