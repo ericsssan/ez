@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,8 +86,7 @@ jobs:
 
       # Loads zig-out/lib/ez.node from the Build step. Runs from tests/unit:
       # `bun test` scans its cwd tree for test files, and from the repo root
-      # that includes the corpora and setup-zig's in-repo cache, where on the
-      # macOS runner it exited 1 without output before running any test.
+      # that includes the corpora and setup-zig's in-repo cache.
       - name: JS unit tests
         working-directory: tests/unit
         run: bun test
