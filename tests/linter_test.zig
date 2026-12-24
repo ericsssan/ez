@@ -380,6 +380,24 @@ test "no-array-constructor" {
     });
 }
 
+test "the end position of an export list" {
+    const loops = comptime blk: {
+        var text: []const u8 = "";
+        for (0..100) |_| text = text ++ "for(;;);\n";
+        break :blk text;
+    };
+    try RuleTester.run(.{
+        .rule = "no-array-constructor",
+        .lang = .tsx,
+        .invalid = &.{.{ .code = "<a></a>;export {}\nArray()" }},
+    });
+    try RuleTester.run(.{
+        .rule = "no-array-constructor",
+        .lang = .ts,
+        .invalid = &.{.{ .code = loops ++ "export {}\nArray()" }},
+    });
+}
+
 test "no-continue" {
     try RuleTester.run(.{
         .rule = "no-continue",

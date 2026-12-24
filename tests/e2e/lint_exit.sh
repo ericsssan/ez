@@ -149,4 +149,14 @@ check 0 --rule=no-unsafe-declaration-merging "$TMP/empty-export.tsx"
 printf 'interface A {}\nclass A {}\nexport { A };\n' > "$TMP/merged.module.ts"
 check 1 --rule=no-unsafe-declaration-merging --format=json "$TMP/merged.module.ts"
 test "$(grep -o 'no-unsafe-declaration-merging' "$TMP/output" | wc -l)" -eq 2
+# The end position of an export list.
+printf '<a></a>;export {}\nArray()\n' > "$TMP/export-list.tsx"
+{ for _ in $(seq 100); do echo 'for(;;);'; done; printf 'export {}\nArray()\n'; } > "$TMP/export-list.ts"
+for file in "$TMP/export-list.tsx" "$TMP/export-list.ts"; do
+  check 0 --rule=no-array-constructor --format=json "$file"
+  test "$(grep -o 'no-array-constructor' "$TMP/output" | wc -l)" -eq 1
+done
+printf 'export interface A {}\nexport class A {}\n' > "$TMP/exported.module.ts"
+check 1 --rule=no-unsafe-declaration-merging --format=json "$TMP/exported.module.ts"
+test "$(grep -o 'no-unsafe-declaration-merging' "$TMP/output" | wc -l)" -eq 2
 echo 'Native lint exit tests passed'
