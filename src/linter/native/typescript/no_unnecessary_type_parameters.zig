@@ -1069,7 +1069,7 @@ fn walkAnnotationsClassDepth(node: NodeIndex, name: []const u8, count: *u32, ctx
 /// - in_class:    class context — ALL type-arg positions count as "repeated"
 ///                (mirrors TypeScript's fromClass=true in collectTypeParameterUsageCounts)
 fn countTypeNodeDepth(node: NodeIndex, name: []const u8, count: *u32, ctx: *const LintContext, in_property: bool, in_return: bool, in_class: bool, depth: u32) void {
-    if (count.* >= 2 or depth > 64) return;
+    if (node == .none or count.* >= 2 or depth > 64) return;
     const tag = ctx.nodeTag(node);
     const d = ctx.nodeData(node);
     switch (tag) {
