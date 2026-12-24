@@ -62,8 +62,8 @@ function run(command, args, options) {
 }
 
 /** Run `body` in a child process with `input`, and return what it prints. */
-function inChild(body, input) {
-  const child = run(process.execPath, ["-e", `${PRELUDE}(async () => {${body}})();`], { input: JSON.stringify(input) });
+function inChild(body, input, options) {
+  const child = run(process.execPath, ["-e", `${PRELUDE}(async () => {${body}})();`], { input: JSON.stringify(input), ...options });
   expect(child.stderr).toBe("");
   return JSON.parse(child.stdout);
 }
@@ -466,14 +466,14 @@ describe("what the rule reads", () => {
         return result;
       });
       console.log = log;
-      print(results);`, inputs);
+      print(results);`, inputs, { timeout: 60_000 }); // 16 to 20 s on macos-15-intel
     expect(results.length).toBeGreaterThan(8);
     for (const { filename, walks, again, internal } of results) {
       expect({ filename, again, internal, walks: walks.length }).toEqual({ filename, again: [], internal: [], walks: 2 });
       expect(walks[0]).toBeGreaterThan(5);
       expect(walks[1]).toBe(walks[0]);
     }
-  }, TEST_TIMEOUT);
+  }, 90_000);
 
   test("the copied identifier of a shorthand default has its own keys", () => {
     const copies = inChild(`
