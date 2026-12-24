@@ -7,8 +7,8 @@
             .hash = "es_parser-0.2.15-C15LKxtFGQBMZJof7-MWewFG2_RowUo1smGPLwJJY-MH",
         },
         .ez_checker = .{
-            .url = "git+https://github.com/ericsssan/ez-checker.git#657adf899733b6b692ec25b79d93eba4eb840e2d",
-            .hash = "ez_checker-0.2.0-AwFnOhUkIQAUtShiT44OE0KCgPe5veim0ixFwOSTQaaK",
+            .url = "git+https://github.com/ericsssan/ez-checker.git#ffb94b04b691fcf673af1722374444ae4cc3c8e6",
+            .hash = "ez_checker-0.2.0-AwFnOs0wIQDlYTyNjf7_dkyhQN07ePx65tw1BwxlhsVg",
         },
     },
     .minimum_zig_version = "0.17.0",
