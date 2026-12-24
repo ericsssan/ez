@@ -27,7 +27,7 @@ const ParallelRunner = @import("parallel.zig").ParallelRunner;
 
 const parser_root  = @import("es_parser");
 const Lexer        = parser_root.Lexer;
-const Parser       = @import("es_parser").Parser;
+const parseSource  = @import("file_discovery.zig").parseSource;
 const Language     = parser_root.token.Language;
 const AstType      = parser_root.ast.Ast;
 const TokenList    = AstType.TokenList;
@@ -506,7 +506,7 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
         return;
     }
 
-    const tree = Parser.parseWithOptions(
+    const tree = parseSource(
         state.arena_parse.allocator(), state.source, state.tokens_buf.slice(),
         ctx.runner.parseOptions(state.file_path),
     ) catch {

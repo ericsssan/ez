@@ -2,6 +2,7 @@ const std = @import("std");
 const json_diag = @import("json_diag.zig");
 const stat_size = @import("stat_size.zig");
 const parseOptionsForFile = @import("file_discovery.zig").parseOptionsForFile;
+const parseSource = @import("file_discovery.zig").parseSource;
 const Io = std.Io;
 const parser = @import("es_parser");
 const Lexer = parser.Lexer;
@@ -1130,7 +1131,7 @@ pub const ParallelRunner = struct {
         const line_starts = parser.span.computeLineStarts(arena, source) catch &.{};
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lex_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
-        var tree = parser_mod.Parser.parseWithOptions(arena, source, tokens.slice(), parse_options) catch {
+        var tree = parseSource(arena, source, tokens.slice(), parse_options) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: parsing failed\n",
@@ -1982,7 +1983,7 @@ pub const ParallelRunner = struct {
                     c.t_end.* = nowNs();
                     return;
                 }
-                const tree = parser_mod.Parser.parseWithOptions(c.alloc, c.source, c.tokens_buf.slice(), c.parse_options) catch {
+                const tree = parseSource(c.alloc, c.source, c.tokens_buf.slice(), c.parse_options) catch {
                     c.parse_done.store(true, .release);
                     c.t_end.* = nowNs();
                     return;

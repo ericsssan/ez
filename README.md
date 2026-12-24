@@ -76,6 +76,10 @@ zig-out/bin/ez --lint --rule eqeqeq file.js # one rule
 zig-out/bin/ez --dump-ast file.ts
 ```
 
+As in ESLint, `.cjs` files are CommonJS and every other extension is a module,
+unless the config sets `languageOptions.sourceType`. TypeScript files may use
+`import` and `export` with any source type.
+
 Run `zig-out/bin/ez --help` for all options. Inline disables use
 `// ez-disable-next-line [rule-name]`.
 

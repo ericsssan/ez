@@ -1,4 +1,5 @@
 const std = @import("std");
+const es_parser = @import("es_parser");
 const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 const GitIgnore = @import("../linter/gitignore.zig").GitIgnore;
@@ -198,21 +199,13 @@ pub fn hasJsExtension(name: []const u8) bool {
     return Language.fromExtension(name) != null;
 }
 
-/// Native CLI module mode follows the file extension and the test262
-/// *.module.js convention, including its TS and JSX variants.
-pub fn isModuleFile(path: []const u8) bool {
-    for ([_][]const u8{ ".mjs", ".mts", ".module.js", ".module.ts", ".module.jsx", ".module.tsx" }) |suffix| {
-        if (std.mem.endsWith(u8, path, suffix)) return true;
-    }
-    return false;
-}
-
-/// Native CLI source type, with explicit config taking precedence over extensions.
+/// Native CLI source type. Explicit config wins; otherwise, as in ESLint, `.cjs`
+/// is CommonJS and every other extension is a module.
 pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.Value, experimental_decorators: bool) @import("es_parser").Parser.ParseOptions {
     const parser_options = jsonField(language_options, "parserOptions");
     const source_type = sourceType(language_options);
-    const is_module = if (source_type) |st| st == .module else isModuleFile(path);
     const is_commonjs = if (source_type) |st| st == .commonjs else std.mem.endsWith(u8, path, ".cjs");
+    const is_module = if (source_type) |st| st == .module else !is_commonjs;
     const global_return = jsonField(jsonField(parser_options, "ecmaFeatures"), "globalReturn");
     return .{
         .language = Language.fromExtension(path) orelse .js,
@@ -221,6 +214,45 @@ pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.
         .experimental_decorators = experimental_decorators,
         .emit_events = true,
     };
+}
+
+/// Parses like `Parser.parseWithOptions`, but lets TypeScript files use `import`
+/// and `export` whatever their source type, as typescript-eslint does. The file
+/// is still parsed, and scoped, as a script.
+pub fn parseSource(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tokens: es_parser.ast.Ast.TokenList.Slice,
+    options: es_parser.Parser.ParseOptions,
+) !es_parser.ast.Ast {
+    var tree = try es_parser.Parser.parseWithOptions(allocator, source, tokens, options);
+    errdefer tree.deinit(allocator);
+    const is_typescript = switch (options.language) {
+        .ts, .tsx => true,
+        else => false,
+    };
+    if (is_typescript and !options.is_module and tree.errors.len > 0) {
+        var kept: std.ArrayList(es_parser.diagnostic.Diagnostic) = .empty;
+        errdefer kept.deinit(allocator);
+        try kept.ensureTotalCapacityPrecise(allocator, tree.errors.len);
+        for (tree.errors) |err| {
+            if (!isModuleModeError(err.message)) kept.appendAssumeCapacity(err);
+        }
+        if (kept.items.len < tree.errors.len) {
+            const errors = try kept.toOwnedSlice(allocator);
+            for (tree.errors) |err| {
+                if (isModuleModeError(err.message)) allocator.free(err.message);
+            }
+            allocator.free(tree.errors);
+            tree.errors = errors;
+        } else kept.deinit(allocator);
+    }
+    return tree;
+}
+
+fn isModuleModeError(message: []const u8) bool {
+    return std.mem.eql(u8, message, "import declarations require module mode") or
+        std.mem.eql(u8, message, "export declarations require module mode");
 }
 
 fn jsonField(value: ?*const std.json.Value, key: []const u8) ?*const std.json.Value {
