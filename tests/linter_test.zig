@@ -985,6 +985,42 @@ test "no-unsafe-assignment with a comma after a spread" {
     });
 }
 
+test "await-thenable with a comma after a spread" {
+    try RuleTester.run(.{
+        .rule = "await-thenable",
+        .lang = .ts,
+        .valid = &.{
+            "declare const a: any; const d = { [Symbol.dispose]() {} }; async function f() { await using r = { ...a, }; }",
+        },
+        .invalid = &.{
+            .{ .code = "declare const a: any; const d = { [Symbol.asyncDispose]() {} }; async function f() { await using r = { [Symbol.dispose]() {}, ...a, }; }" },
+        },
+    });
+}
+
+test "sort-keys minKeys with a comma after a spread" {
+    const source = "const s = {}; const x = { b: 1, a: 2, ...s, };";
+    var lex = try Lexer.tokenize(testing.allocator, source);
+    defer lex.deinit(testing.allocator);
+    var tree = try Parser.parse(testing.allocator, source, lex.tokens.slice());
+    defer tree.deinit(testing.allocator);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .build_parents = true });
+    defer sem.deinit(testing.allocator);
+    for ([_]struct { min_keys: u8, expected: usize }{
+        .{ .min_keys = 3, .expected = 1 },
+        .{ .min_keys = 4, .expected = 0 },
+    }) |case| {
+        var json: [128]u8 = undefined;
+        var cfg = try ez.config.parseConfigJson(testing.allocator, try std.fmt.bufPrint(&json,
+            \\{{"rules":{{"sort-keys":["error","asc",{{"minKeys":{d}}}]}}}}
+        , .{case.min_keys}));
+        defer cfg.deinit();
+        const diags = try linter.lint(testing.allocator, &tree, &sem, &cfg, .js);
+        defer linter.freeDiagnostics(testing.allocator, diags);
+        try testing.expectEqual(case.expected, countRule(diags, "sort-keys"));
+    }
+}
+
 test "preserve-caught-error with a comma after a spread" {
     try RuleTester.run(.{
         .rule = "preserve-caught-error",

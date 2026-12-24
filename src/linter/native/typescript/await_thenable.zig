@@ -249,6 +249,7 @@ fn objectLiteralLacksAsyncDispose(obj: NodeIndex, ctx: *const LintContext) bool 
     var has_async_dispose = false;
     for (ctx.ast.extra_data[s..e]) |raw| {
         const prop: NodeIndex = @enumFromInt(raw);
+        if (prop == .none) continue;
         // The methods are computed keys [Symbol.dispose] / [Symbol.asyncDispose].
         // Search the property's main token range textually.
         const span = ctx.nodeSpan(prop);

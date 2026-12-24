@@ -16,10 +16,11 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
-- `@typescript-eslint/no-unsafe-assignment` and `preserve-caught-error` lint
-  object literals with a comma after a spread, such as `{ ...a, }`.
-- The type checker is updated. Types it has built stay at the same address while
-  a file is linted.
+- `@typescript-eslint/no-unsafe-assignment`, `preserve-caught-error`,
+  `@typescript-eslint/await-thenable` and `sort-keys` handle object literals
+  with a comma after a spread, such as `{ ...a, }`.
+- The type checker is updated. Pointers and slices to types it has built stay
+  valid while a file is linted.
 - Linting a file like the one in #127, with a recursive conditional type that
   expands through other generic types, now finishes.
 - Where the type checker leaves a conditional type alias unexpanded, its result
