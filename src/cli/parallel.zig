@@ -1432,12 +1432,9 @@ pub const ParallelRunner = struct {
         return stat_size.pathSize(path_z) orelse 0;
     }
 
-    /// Synchronous wrapper around POSIX AIO: open file, submit one aio_read,
-    /// block on aio_suspend, return the bytes (allocated from `alloc`).
-    /// Used by lintOneFile3Stage for big-file loads — equivalent in latency
-    /// to readFileAlloc on warm cache, and lets the kernel overlap the read
-    /// with other in-flight AIO work on cold cache.
-    fn aioReadFull(alloc: std.mem.Allocator, file_path: []const u8) ?[]u8 {
+    /// Reads the whole file into a buffer from `alloc`. Returns null if it
+    /// can't be read, is empty or is over MAX_FILE_SIZE.
+    pub fn readFull(alloc: std.mem.Allocator, file_path: []const u8) ?[]u8 {
         const fd = openFileFast(file_path);
         if (fd < 0) return null;
         defer _ = std.c.close(fd);
@@ -1445,21 +1442,13 @@ pub const ParallelRunner = struct {
         if (size == 0 or size > MAX_FILE_SIZE) return null;
 
         const buf = alloc.alloc(u8, @intCast(size)) catch return null;
-        var cb = std.mem.zeroes(aiocb);
-        cb.aio_fildes = fd;
-        cb.aio_offset = 0;
-        cb.aio_buf = buf.ptr;
-        cb.aio_nbytes = buf.len;
-        cb.aio_sigevent.sigev_notify = SIGEV_NONE;
-        if (aio_read(&cb) != 0) return null;
-
-        const ptrs: [1]?*const aiocb = .{&cb};
-        _ = aio_suspend(@ptrCast(&ptrs), 1, null);
-
-        const err = aio_error(&cb);
-        const bytes = aio_return(&cb);
-        if (err != 0 or bytes <= 0) return null;
-        return buf[0..@intCast(bytes)];
+        var off: usize = 0;
+        while (off < buf.len) {
+            const n = std.posix.read(fd, buf[off..]) catch return null;
+            if (n == 0) break;
+            off += n;
+        }
+        return if (off == 0) null else buf[0..off];
     }
 
     // ── Multi-threaded POSIX AIO worker ─────────────────────────────────────
@@ -1888,7 +1877,7 @@ pub const ParallelRunner = struct {
     /// sequentially on the resulting AST.  Used by the hybrid scheduler for
     /// files large enough that the ~22ms wall savings exceed the ~50µs
     /// thread spawn overhead (empirically ~50KB+).
-    /// presource: caller-owned source bytes already read (skips internal aioReadFull).
+    /// presource: caller-owned source bytes already read (skips internal readFull).
     /// Pass null to let the function read the file itself.
     pub fn lintOneFile3Stage(self: *ParallelRunner, io: Io, file_path: []const u8, presource: ?[]const u8) void {
         var arena_lex = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1898,7 +1887,7 @@ pub const ParallelRunner = struct {
         var arena_sem = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_sem.deinit();
 
-        const source: []const u8 = presource orelse aioReadFull(arena_parse.allocator(), file_path) orelse {
+        const source: []const u8 = presource orelse readFull(arena_parse.allocator(), file_path) orelse {
             const msg = std.fmt.allocPrint(self.allocator, "{s}: error: read failed\n", .{file_path}) catch "";
             self.appendResult(.{ .file_path = file_path, .output = msg, .error_count = 1, .warning_count = 0, .had_error = true });
             return;

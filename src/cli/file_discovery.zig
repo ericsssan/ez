@@ -218,7 +218,7 @@ pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.
 
 /// Parses like `Parser.parseWithOptions`, but accepts what typescript-eslint
 /// does in TypeScript files: `import` and `export` whatever the source type, and
-/// in modules the code only strict mode forbids, such as `with` (the module is
+/// in modules `with` and some other code only strict mode forbids (the module is
 /// still scoped as strict). A script stays scoped as a script, but es-parser may
 /// parse what follows an `import` or `export` in it as module code.
 pub fn parseSource(
@@ -230,7 +230,7 @@ pub fn parseSource(
     var tree = try es_parser.Parser.parseWithOptions(allocator, source, tokens, options);
     errdefer tree.deinit(allocator);
     const is_typescript = options.language.isTs();
-    if (is_typescript and options.is_module and tree.errors.len > 0 and !hasStrictEscapeError(tree.errors)) {
+    if (is_typescript and options.is_module and tree.errors.len > 0 and !hasStrictLiteralError(tree.errors)) {
         // The parser rewrites some tokens in place, so restore them first.
         var lexed = try es_parser.Lexer.tokenizeWithOptions(allocator, source, options.language, options.is_module);
         defer lexed.deinit(allocator);
@@ -261,11 +261,12 @@ pub fn parseSource(
     return tree;
 }
 
-/// Strict mode's string escape errors, which typescript-eslint also reports.
-fn hasStrictEscapeError(errors: []const es_parser.diagnostic.Diagnostic) bool {
+/// Strict mode's errors for literals, which stay reported in TypeScript modules.
+fn hasStrictLiteralError(errors: []const es_parser.diagnostic.Diagnostic) bool {
     for (errors) |err| {
-        if (std.mem.startsWith(u8, err.message, "Octal escape sequences") or
-            std.mem.startsWith(u8, err.message, "\\8 and \\9")) return true;
+        for ([_][]const u8{ "Octal escape sequences", "\\8 and \\9", "Octal literals", "Decimals with leading zeros" }) |prefix| {
+            if (std.mem.startsWith(u8, err.message, prefix)) return true;
+        }
     }
     return false;
 }

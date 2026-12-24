@@ -19,8 +19,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - The native CLI now parses `.js`, `.jsx`, `.ts` and `.tsx` as modules unless
   the config sets `sourceType`, so ES module files no longer fail to parse, and
   `.js` files with sloppy-only code such as `with` now fail, as in ESLint.
-  TypeScript files may still use such code, and may use `import` and `export`
-  with any `sourceType` (#95).
+  TypeScript files may still use `with` and some other code only strict mode
+  forbids, and may use `import` and `export` with any `sourceType` (#95).
+- In TypeScript modules, `delete x`, and `yield`, `let`, `static`, `implements`
+  and `interface` as binding names, fail to parse. So does `await` as a
+  variable, parameter, function or `catch` binding name (`var { await } = o;`,
+  `function await() {}`, `let await = 1;`, `catch (await)`), and in `.d.ts`
+  files also in `var o = { await };` and as an `await:` label.
 - The native CLI writes stdout as a stream, so appending with `>>` keeps earlier
   output (#116).
 - Rules that keep state per file, including plugin rules and code-path rules

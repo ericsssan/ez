@@ -51,7 +51,7 @@ for source_type in script commonjs; do
 done
 printf '  ok: source type follows the extension, and TypeScript imports lint as script\n'
 
-# TypeScript modules may hold what only strict mode forbids, as with
+# TypeScript modules may hold `with` and other sloppy code, as with
 # typescript-eslint. The `>>` and JSX make the first parse rewrite tokens.
 for code in 'with (o) {}' 'var arguments;' 'eval = 1;' 'if (a) function q() {}' 'const protected = 1;' \
   'var o = {}; with (o) { a(); }' 'function f(protected) {}' 'if (true) function f() {}' \
@@ -66,7 +66,7 @@ for code in 'with (o) {}' 'var arguments;' 'eval = 1;' 'if (a) function q() {}' 
 done
 printf 'const e = <p>a b</p>;\nwith (o) {}\ndebugger;\n' > "$TMP/jsx.tsx"
 [ "$(run_e2e "$BIN" --dump-ast --format=json "$TMP/jsx.tsx")" = '[]' ]
-for code in 'var a = 010;' 'var a = "\01";' 'var a = "\8";'; do
+for code in 'var a = 010;' 'var a = "\01";' 'var a = "\8";' 'var a = {010: 1};' 'var a = {09: 1};'; do
   printf '%s\n' "$code" > "$TMP/octal.ts"
   [ "$(run_e2e "$BIN" --dump-ast --format=json "$TMP/octal.ts")" != '[]' ]
 done
