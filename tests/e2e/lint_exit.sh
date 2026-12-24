@@ -143,4 +143,10 @@ actual=0
 run_e2e "$BIN" --dump-ast --bogus > "$TMP/output" 2>&1 || actual=$?
 test "$actual" -eq 1
 grep -q 'Unknown option' "$TMP/output"
+# `export {}` used to send this rule round a loop that never ended.
+printf '<a></a>;export {};\n' > "$TMP/empty-export.tsx"
+check 0 --rule=no-unsafe-declaration-merging "$TMP/empty-export.tsx"
+printf 'interface A {}\nclass A {}\nexport { A };\n' > "$TMP/merged.module.ts"
+check 1 --rule=no-unsafe-declaration-merging --format=json "$TMP/merged.module.ts"
+test "$(grep -o 'no-unsafe-declaration-merging' "$TMP/output" | wc -l)" -eq 2
 echo 'Native lint exit tests passed'

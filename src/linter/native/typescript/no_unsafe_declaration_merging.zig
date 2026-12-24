@@ -104,6 +104,9 @@ fn visit(node: NodeIndex, ctx: *const LintContext, buf: *[128]Entry, out_n: *usi
         },
         // Recurse into export wrappers + `declare global { ... }` etc.
         .export_named, .export_default_class, .export_default_fn => {
+            // `export { … }` keeps an extra_data range in lhs/rhs. Reading
+            // it as a node can lead back to this export and never return.
+            if (tag == .export_named and ctx.nodeData(node).rhs != .none) return;
             const d = ctx.nodeData(node).lhs;
             if (d != .none) visit(d, ctx, buf, out_n);
         },
