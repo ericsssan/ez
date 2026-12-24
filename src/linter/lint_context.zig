@@ -7601,9 +7601,14 @@ pub const LintContext = struct {
     fn isVarDeclLikeStmt(self: *const LintContext, s: NodeIndex) bool {
         return switch (self.ast.nodeTag(s)) {
             .var_decl, .let_decl, .const_decl => true,
-            .export_named => switch (self.ast.nodeTag(self.ast.nodeData(s).lhs)) {
-                .var_decl, .let_decl, .const_decl => true,
-                else => false,
+            .export_named => blk: {
+                const data = self.ast.nodeData(s);
+                // `export { … }` has a range here, not a declaration.
+                if (data.rhs != .none or data.lhs == .none) break :blk false;
+                break :blk switch (self.ast.nodeTag(data.lhs)) {
+                    .var_decl, .let_decl, .const_decl => true,
+                    else => false,
+                };
             },
             else => false,
         };

@@ -16,6 +16,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- `@typescript-eslint/no-unsafe-declaration-merging` no longer hangs on some
+  files with `export {}` or another `export { … }` list (#115).
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).

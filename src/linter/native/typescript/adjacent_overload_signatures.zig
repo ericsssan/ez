@@ -183,6 +183,7 @@ fn getMemberMethod(member: NodeIndex, ctx: *const LintContext) ?MethodInfo {
 
         // export function / export declare function
         .export_named => {
+            if (data.rhs != .none) return null; // `export { … }`
             const inner = data.lhs;
             if (inner == .none) return null;
             const inner_tag = ctx.nodeTag(inner);
