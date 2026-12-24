@@ -12046,6 +12046,7 @@ pub const LintContext = struct {
         var method_cause: NodeIndex = .none; // last method/getter/setter named "cause"
         for (props) |raw| {
             const p: NodeIndex = @enumFromInt(raw);
+            if (p == .none) continue;
             const ptag = self.ast.nodeTag(p);
             if (ptag == .spread_element) { has_spread = true; continue; }
             const is_method = ptag == .method_def or ptag == .computed_method_def

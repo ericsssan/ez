@@ -394,6 +394,7 @@ fn checkObjectDestructureAt(pattern: NodeIndex, sender_ty: tymod.TypeId, root: N
     const props = ctx.ast.extra_data[r_start..r_end];
     for (props) |raw| {
         const prop: NodeIndex = @enumFromInt(raw);
+        if (prop == .none) continue;
         const ptag = ctx.nodeTag(prop);
         if (ptag == .rest_element) continue;
         const prop_data = ctx.nodeData(prop);
@@ -514,6 +515,7 @@ fn reportObjectLiteralProperties(lit: NodeIndex, lhs_ty: tymod.TypeId, ctx: *con
     var fired = false;
     for (ctx.ast.extra_data[r_start..r_end]) |raw| {
         const prop: NodeIndex = @enumFromInt(raw);
+        if (prop == .none) continue;
         const ptag = ctx.nodeTag(prop);
         const pd = ctx.nodeData(prop);
         var name: []const u8 = "";

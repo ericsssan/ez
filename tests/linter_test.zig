@@ -972,6 +972,29 @@ test "no-unsafe-call" {
     });
 }
 
+test "no-unsafe-assignment with a comma after a spread" {
+    try RuleTester.run(.{
+        .rule = "no-unsafe-assignment",
+        .lang = .ts,
+        .valid = &.{
+            "declare const a: any; const x: { b: string } = { ...a, };",
+        },
+        .invalid = &.{
+            .{ .code = "declare const a: any; const x: { b: string } = { b: a, ...a, };" },
+        },
+    });
+}
+
+test "preserve-caught-error with a comma after a spread" {
+    try RuleTester.run(.{
+        .rule = "preserve-caught-error",
+        .valid = &.{
+            "try {} catch (e) { throw new Error('m', { ...options, }); }",
+        },
+        .invalid = &.{},
+    });
+}
+
 test "recursive conditional alias through library generics is linted" {
     // https://github.com/ericsssan/ez/issues/127
     const source =
