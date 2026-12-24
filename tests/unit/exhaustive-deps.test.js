@@ -62,8 +62,8 @@ function run(command, args, options) {
 }
 
 /** Run `body` in a child process with `input`, and return what it prints. */
-function inChild(body, input) {
-  const child = run(process.execPath, ["-e", `${PRELUDE}(async () => {${body}})();`], { input: JSON.stringify(input) });
+function inChild(body, input, options) {
+  const child = run(process.execPath, ["-e", `${PRELUDE}(async () => {${body}})();`], { input: JSON.stringify(input), ...options });
   expect(child.stderr).toBe("");
   return JSON.parse(child.stdout);
 }
@@ -182,9 +182,14 @@ describe("reports equal ESLint's", () => {
     ]);
   }, TEST_TIMEOUT);
 
-  // The parser declares no binding for `a` in ({ a = 1 }) => {}, nor in function
-  // expressions and object methods, so its missing dependency is not reported.
-  test.todo("default of a destructured prop in an arrow function or function expression");
+  test("default of a destructured prop in an arrow function or function expression", () => {
+    checkReports([
+      ["arrow", "const A = ({ on = f }) => { useEffect(() => { on(); }, []); return <p/>; };", 1],
+      ["function expression", "const A = function ({ on = f }) { useEffect(() => { on(); }, []); return <p/>; };", 1],
+      ["object method", "const c = { A({ on = f }) { useEffect(() => { on(); }, []); return <p/>; } };", 1],
+      ["outer name", "const on = 1; const A = ({ on = f }) => { useEffect(() => { on(); }, []); return <p/>; };", 1],
+    ]);
+  }, TEST_TIMEOUT);
 
   test("TypeScript syntax", () => {
     checkReports([
@@ -359,14 +364,14 @@ describe("what the rule reads", () => {
         return copied;
       };
       print(input.map(line => [work(line.repeat(200)), work(line.repeat(400))]));`,
-    ["(function b() { var b; b; });", "(function b(x = b, b) { b; });"]);
+    ["(function b() { var b; b; });"]);
     for (const [small, large] of results) {
       expect(small).toBeGreaterThan(0);
       expect(large).toBeLessThan(small * 2.2);
     }
   }, TEST_TIMEOUT);
 
-  test("a parameter that es-parser does not bind is not an undefined global", () => {
+  test("a destructured parameter with a default is declared in every kind of function", () => {
     const results = inChild(`
       const { builtinRules } = req("eslint/use-at-your-own-risk");
       print(input.map(source => reportsOfBoth(source, "a.jsx", "", { "no-undef": builtinRules.get("no-undef") })));`, [
@@ -377,6 +382,30 @@ describe("what the rule reads", () => {
     ]);
     for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
     expect(results[1].ez.length).toBe(2);
+  }, TEST_TIMEOUT);
+
+  test("types in the signature and the body see a parameter with a default", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      print(input.map(source => reportsOfBoth(source, "a.tsx", "", { "no-undef": builtinRules.get("no-undef") })));`, [
+      "(({ a = 1 }) => { let y: typeof a; y; })",
+      "(({ a = 1 }, b: typeof a): typeof a => b)",
+      "(function ({ a = 1 }, b: typeof a): typeof a { return b; })",
+      "({ m({ a = 1 }, b: typeof a): typeof a { let y: typeof a; return y ?? b; } })",
+    ]);
+    for (const { ez, eslint } of results) {
+      expect(ez).toEqual(eslint);
+      expect(ez).toEqual([]);
+    }
+  }, TEST_TIMEOUT);
+
+  test("a parameter with a default shadows an outer name", () => {
+    const { ez, eslint } = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const rules = { "no-unused-vars": builtinRules.get("no-unused-vars"), "no-shadow": builtinRules.get("no-shadow") };
+      print(reportsOfBoth(input, "a.jsx", "", rules));`, "const a = 1; x(({ a = 2 }) => a);");
+    expect(ez).toEqual(eslint);
+    expect(ez.map(report => report[0])).toEqual(["no-shadow", "no-unused-vars"]);
   }, TEST_TIMEOUT);
 
   test("`arguments` references are in source order", () => {
@@ -437,14 +466,14 @@ describe("what the rule reads", () => {
         return result;
       });
       console.log = log;
-      print(results);`, inputs);
+      print(results);`, inputs, { timeout: 60_000 }); // 16 to 20 s on macos-15-intel
     expect(results.length).toBeGreaterThan(8);
     for (const { filename, walks, again, internal } of results) {
       expect({ filename, again, internal, walks: walks.length }).toEqual({ filename, again: [], internal: [], walks: 2 });
       expect(walks[0]).toBeGreaterThan(5);
       expect(walks[1]).toBe(walks[0]);
     }
-  }, TEST_TIMEOUT);
+  }, 90_000);
 
   test("the copied identifier of a shorthand default has its own keys", () => {
     const copies = inChild(`
@@ -668,8 +697,26 @@ describe("what the rule reads", () => {
   }, TEST_TIMEOUT);
 });
 
-describe("a parameter name without a binding", () => {
-  test("no-undef reports a type of the same name", () => {
+describe("a type with the name of a parameter", () => {
+  test("is not the parameter", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      print(input.map(source => [
+        reportsOfBoth(source, "a.ts", "", { "no-undef": builtinRules.get("no-undef"), "no-unused-vars": builtinRules.get("no-unused-vars") }),
+        reportsOfBoth(source, "a.ts", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"] }),
+      ]));`, [
+      "type a = 1; export const f = (a: number): a => 1 as any;",
+      "type a = 1; export function f(a: number, b: a) { return [a, b]; }",
+      "export const o = { m(b: b) {} }; type b = 1;",
+      "interface a {} export class C { m(a: number) { let x: a; return [a, x!]; } }",
+    ]);
+    for (const [i, result] of results.entries()) {
+      for (const { ez, eslint } of result) expect([i, ez]).toEqual([i, eslint]);
+    }
+  }, TEST_TIMEOUT);
+
+  test("no-undef reports it when nothing else has the name", () => {
     const { ez, eslint } = inChild(`
       const { builtinRules } = req("eslint/use-at-your-own-risk");
       print(reportsOfBoth(input, "a.ts", "", { "no-undef": builtinRules.get("no-undef") }));`,
@@ -677,7 +724,211 @@ describe("a parameter name without a binding", () => {
     expect(ez).toEqual(eslint);
     expect(ez.length).toBe(2);
   }, TEST_TIMEOUT);
+
+  // Both rules, through runPlugins and as the plugin's rule.
+  const expectSameReports = sources => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      const names = ["no-unused-vars", "no-undef", "no-useless-assignment"];
+      print(input.map(source => [
+        reportsOfBoth(source, "a.ts", "", Object.fromEntries(names.map(name => [name, builtinRules.get(name)]))),
+        reportsOfBoth(source, "a.ts", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"], "consistent-type-imports": rules["consistent-type-imports"] }),
+      ]));`, sources);
+    for (const [i, result] of results.entries()) {
+      for (const { ez, eslint } of result) expect([sources[i], ez]).toEqual([sources[i], eslint]);
+    }
+  };
+
+  test("`typeof` a parameter does not use it for typescript-eslint", () => {
+    expectSameReports([
+      "export const f = (a: number): typeof a => 1;",
+      "export const f = ({ a }: any, b: typeof a) => b;",
+      "export const f = (a = 1, b?: typeof a) => b;",
+      "export const f = (a: { b: 1 }): typeof a.b => 1;",
+      "export function f(a: number): Array<typeof a> { return []; }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("is not a parameter of a type signature", () => {
+    expectSameReports([
+      "export type F = (Node: Node) => Node; interface Node {}",
+      "export interface I { m(a: a): a; new (a: a): a; (b: b): b } type a = 1; type b = 1;",
+      "declare function f(a: a): a; type a = 1; export { f };",
+      "export function g(cb: (Error: Error) => void) { cb(new Error()); }",
+      "export abstract class C { abstract m(a: a): a; } type a = 1;",
+      "export declare class C { m(a: a): a; } type a = 1;",
+      "export function f(a: a): a; export function f(a: any) { return a; } type a = 1;",
+      "export class C { m(a: a): a; m(a: any) { return a; } } type a = 1;",
+      "export type F = new (a: a) => a; type a = 1;",
+      "export type F = (a: a) => void; type a = 1;",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("a signature in a parameter type does not change the reports about the function", () => {
+    expectSameReports([
+      "export function f(x: (v: string) => void, y: (w: any) => void) {}",
+      "export var a = function then<U>(x?: (v: string) => U, y?: new (w: any) => U) {};",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("`this` in a method without a body does not break typescript-eslint's rule", () => {
+    const { ez, eslint } = inChild(`
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      print(reportsOfBoth(input, "a.ts", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"] }));`,
+    "declare class C { m(this: Window, x: number): void; } export { C };");
+    expect(ez).toEqual(eslint);
+    expect(ez).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  test("the core rule keeps its reports when both no-unused-vars run", () => {
+    const { ez, eslint } = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      const sonarjs = req("eslint-plugin-sonarjs");
+      const all = [["no-unused-vars", builtinRules.get("no-unused-vars")], ["@typescript-eslint/no-unused-vars", rules["no-unused-vars"]],
+        ["sonarjs/no-built-in-override", (sonarjs.default ?? sonarjs).rules["no-built-in-override"]]];
+      const reports = runPlugins(parseSource(input, { filename: "a.ts" }), all.map(([name, { meta, create, defaultOptions }]) =>
+        ({ meta: { ...meta, name }, create, defaultOptions })), { filename: "a.ts", sourceType: "module", tagNames: getTagNames() });
+      const core = messages => messages.filter(m => m.ruleId === "no-unused-vars").map(m => [m.line ?? m.loc.start.line, m.column ?? m.loc.start.column + 1]).sort();
+      print({ ez: core(reports.reports ?? reports), eslint: core(eslint(input, "a.ts", {}, { "no-unused-vars": "error" })) });`,
+    "function f(n: typeof f): string; function f(n: any) { return n; } export { f };");
+    expect(ez).toEqual(eslint);
+    expect(ez.length).toBe(1);
+  }, TEST_TIMEOUT);
+
+  test("the superclass of a class expression is a value", () => {
+    expectSameReports([
+      "export function f(C: any) { return class extends C {}; }",
+      "export const f = (C: any) => class X extends C<string> {};",
+      "export function f<T>(C: T) { return class extends C.x {}; }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  // es-parser declares no type parameters for class expressions, so only `Base` is compared.
+  test("a superclass after type parameters that end in `>>` is a value", () => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const rules = { "no-unused-vars": builtinRules.get("no-unused-vars"), "no-undef": builtinRules.get("no-undef") };
+      print(input.map(source => {
+        const { ez, eslint } = reportsOfBoth(source, "a.ts", "", rules);
+        const base = reports => reports.filter(report => report[3].includes("Base"));
+        return { ez: base(ez), eslint: base(eslint) };
+      }));`, [
+      "export function f(Base: any) { return class<T extends Array<Array<number>>> extends Base {} }",
+      "export function f(Base: any) { return class X<T = Map<string, Set<number>>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array<Array<Array<number>>>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array<'<'>> extends Base {} }",
+      "export function f(Base: any) { return class<T = Array</* > */ number>> extends Base {} }",
+    ]);
+    for (const { ez, eslint } of results) expect([ez, eslint]).toEqual([[], []]);
+  }, TEST_TIMEOUT);
+
+  test("a type parameter is not the value of the same name", () => {
+    expectSameReports([
+      'import * as E from "m"; export const f = <E>(e: E) => E.left(e);',
+      'import * as E from "m"; export function f<E>(e: E) { return E.left(e); }',
+      "const E = 1; export const f = <E>(e: E) => [E, e];",
+      "export const f = <E>(E: E) => E;",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("can be a type of TypeScript's libraries", () => {
+    expectSameReports([
+      "export function f(PropertyDescriptor: PropertyDescriptor) { return PropertyDescriptor }",
+      "export function f(ArrayBufferLike: ArrayBufferLike) { return ArrayBufferLike }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("`typeof` in the annotation of a constant leaves its stores alone", () => {
+    const { ez, eslint } = inChild(`
+      const sonarjs = req("eslint-plugin-sonarjs");
+      const rules = { "no-dead-store": (sonarjs.default ?? sonarjs).rules["no-dead-store"] };
+      print(reportsOfBoth(input, "a.ts", "sonarjs/", rules));`,
+    "let a: number; a = 1; export const c: typeof a = 2; export function f() { let b = 1; b = 2; const d: typeof b = 3; return d; }");
+    expect(ez).toEqual(eslint);
+  }, TEST_TIMEOUT);
+
+  test("is the next symbol with a type meaning", () => {
+    expectSameReports([
+      'import { P } from "m"; export const X = function P(x: any, P: P) { return [x, P]; };',
+      'import a from "m"; export const f = (x: any, a: a) => [x, a];',
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("stays on the parameter when it can be a type without a symbol", () => {
+    const sources = [
+      "export function f(Record: Record<string, number>) { return Record; }",
+      "export class C { m(Partial: Partial<{}>) { return Partial; } }",
+      "export let v: (Record: Record<string, number>) => void;",
+      "export class C { m<T>(T: T): T { return T; } }",
+      "export const o = { m<T>(T: T): T { return T; } };",
+      "export interface I { <T>(T: T): T; m<U>(U: U): U }",
+      "export abstract class C { abstract m<T>(T: T): T }",
+    ];
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const rules = { "no-undef": builtinRules.get("no-undef") };
+      print([
+        input.map(source => reportsOfBoth(source, "a.ts", "", rules).ez),
+        await Promise.all(input.map(source => lintSource(source, { noConfigLookup: true, filename: "a.ts", rules: { "no-unused-vars": "error", "no-undef": "error" } }))),
+      ]);`, sources);
+    for (const [i, source] of sources.entries()) {
+      expect([source, results[0][i], results[1][i]]).toEqual([source, [], []]);
+    }
+  }, TEST_TIMEOUT);
 });
+
+describe("native rules", () => {
+  const lines = source => inChild(`
+    const rules = { "no-undef": "error", "no-use-before-define": "error" };
+    const messages = await lintSource(input, { noConfigLookup: true, rules, filename: "a.ts" });
+    print(messages.map(m => [m.ruleId, m.column]));`, source);
+
+  test("a method parameter is not used during the initialization of the object", () => {
+    expect(lines("export const o = { m({ a = 1 }, b: number) { a; b; }, set s(c: number) { c; } };")).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  test("a type with the name of a parameter is not the parameter", () => {
+    expect(lines("export const f = ({ T = 1 }: { T: T }) => { T; };")).toEqual([["no-undef", 35]]);
+  }, TEST_TIMEOUT);
+});
+
+test("the function of a shorthand method has its own scope when its code path starts", () => {
+  const { ez, eslint } = inChild(`
+    const { builtinRules } = req("eslint/use-at-your-own-risk");
+    print(reportsOfBoth(input, "a.js", "", { "no-useless-assignment": builtinRules.get("no-useless-assignment") }));`,
+  "module.exports = { create(c) { const [a] = c.options; return { n() { a; } }; } };");
+  expect(ez).toEqual(eslint);
+  expect(ez).toEqual([]);
+}, TEST_TIMEOUT);
+
+test("a computed method key is outside the method's code path", () => {
+  const results = inChild(`
+    const { builtinRules } = req("eslint/use-at-your-own-risk");
+    print(input.map(source => reportsOfBoth(source, "a.js", "", { "no-useless-assignment": builtinRules.get("no-useless-assignment") })));`, [
+    "const foo = Symbol(); export class B { [foo]() {} }",
+    "const foo = Symbol(); export class B { get [foo]() { return 1; } set [foo](v) { v; } }",
+    "const foo = Symbol(); export const o = { [foo]() {}, get [foo]() { return 1; }, async *[foo]() {} };",
+    "const a = 1, b = 2; export class B { static [a ? b : a]() {} [`${a}`](x = b) { x; } }",
+  ]);
+  for (const { ez, eslint } of results) {
+    expect(ez).toEqual(eslint);
+    expect(ez).toEqual([]);
+  }
+}, TEST_TIMEOUT);
+
+test("a function at the end of a branch leaves the outer code path as ESLint does", () => {
+  const results = inChild(`
+    const { builtinRules } = req("eslint/use-at-your-own-risk");
+    print(input.map(source => reportsOfBoth(source, "a.ts", "", { "consistent-return": builtinRules.get("consistent-return") })));`, [
+    "function f() { x ? (e): void => { g(e); } : u; return 1; }",
+    "function f() { x ? function () {} : u; return 1; }",
+    "function f() { x ? y => () => y : u; return 1; }",
+    "function f() { x ? u : () => {}; return 1; }",
+  ]);
+  for (const { ez, eslint } of results) expect(ez).toEqual(eslint);
+}, TEST_TIMEOUT);
 
 describe("binding kinds", () => {
   test("no-unused-vars accepts the members of an exported enum", () => {

@@ -6,6 +6,7 @@ const parser = @import("es_parser");
 const debug = parser_root.debug;
 const Token = parser_root.token;
 const semantic = parser_root.semantic;
+const type_refs = @import("type_refs.zig");
 const linter_root = @import("linter/root.zig");
 const linter = linter_root.linter;
 const FileDiscovery = @import("cli/file_discovery.zig").FileDiscovery;
@@ -459,6 +460,7 @@ fn lintSingleFile(
         .build_ref_ranges = linter.configNeedsRefRanges(config),
     });
     defer sem_result.deinit(allocator);
+    try type_refs.rebind(allocator, &tree, &sem_result);
 
     const raw_diagnostics = try linter.lint(allocator, &tree, &sem_result, config, lang);
 

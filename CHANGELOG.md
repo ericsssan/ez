@@ -54,6 +54,22 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   (#106).
 - `no-undef` run as a JS rule no longer reports `a` in functions with a
   parameter like `{ a = 1 }` (#106).
+- A function's parameter with a default in an object pattern, as in
+  `({ a = 1 }) => a`, is declared in arrow functions, function expressions and
+  methods too. The native `no-use-before-define` no longer reports uses of a
+  method parameter as "during initialization" (#113).
+- `consistent-return` no longer misreports the outer function when a function
+  ends the true branch of a ternary, as in `x ? () => 0 : y` (#113).
+- A type no longer means a parameter or the name of a function expression with
+  the same name. `@typescript-eslint/no-unused-vars` no longer reports the
+  parameters of type signatures whose name a type has too, and reports a
+  parameter used only in `typeof` as ESLint does (#113).
+- A plugin rule that only visits `Program` no longer changes the order of the
+  others, which could hide reports of the core `no-unused-vars` (#113).
+- A value reference no longer means a type parameter, so `E` in
+  `<E>(e: E) => E.left(e)` uses the outer `E` (#113).
+- `no-useless-assignment` no longer reports a variable that is only a computed
+  method key, or one used in a shorthand method inside another method (#113).
 - `languageOptions` from one `runPlugins` call no longer stay set for the next.
 - A rule callback that throws is no longer called a second time for the same
   node, and the reports it made before the throw are kept.
