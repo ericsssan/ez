@@ -216,9 +216,11 @@ pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.
     };
 }
 
-/// Parses like `Parser.parseWithOptions`, but lets TypeScript files use `import`
-/// and `export` whatever their source type, as typescript-eslint does. The file
-/// is still parsed, and scoped, as a script.
+/// Parses like `Parser.parseWithOptions`, but accepts what typescript-eslint
+/// does in TypeScript files: `import` and `export` whatever the source type, and
+/// in modules the code only strict mode forbids, such as `with` (the module is
+/// still scoped as strict). A script stays scoped as a script, but es-parser may
+/// parse what follows an `import` or `export` in it as module code.
 pub fn parseSource(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -227,10 +229,19 @@ pub fn parseSource(
 ) !es_parser.ast.Ast {
     var tree = try es_parser.Parser.parseWithOptions(allocator, source, tokens, options);
     errdefer tree.deinit(allocator);
-    const is_typescript = switch (options.language) {
-        .ts, .tsx => true,
-        else => false,
-    };
+    const is_typescript = options.language.isTs();
+    if (is_typescript and options.is_module and tree.errors.len > 0 and !hasStrictEscapeError(tree.errors)) {
+        // The parser rewrites some tokens in place, so restore them first.
+        var lexed = try es_parser.Lexer.tokenizeWithOptions(allocator, source, options.language, options.is_module);
+        defer lexed.deinit(allocator);
+        var restored = tokens;
+        for (0..restored.len) |i| restored.set(i, lexed.tokens.get(i));
+        var sloppy = options;
+        sloppy.is_strict = false;
+        const reparsed = try es_parser.Parser.parseWithOptions(allocator, source, restored, sloppy);
+        tree.deinit(allocator);
+        tree = reparsed;
+    }
     if (is_typescript and !options.is_module and tree.errors.len > 0) {
         var kept: std.ArrayList(es_parser.diagnostic.Diagnostic) = .empty;
         errdefer kept.deinit(allocator);
@@ -248,6 +259,15 @@ pub fn parseSource(
         } else kept.deinit(allocator);
     }
     return tree;
+}
+
+/// Strict mode's string escape errors, which typescript-eslint also reports.
+fn hasStrictEscapeError(errors: []const es_parser.diagnostic.Diagnostic) bool {
+    for (errors) |err| {
+        if (std.mem.startsWith(u8, err.message, "Octal escape sequences") or
+            std.mem.startsWith(u8, err.message, "\\8 and \\9")) return true;
+    }
+    return false;
 }
 
 fn isModuleModeError(message: []const u8) bool {

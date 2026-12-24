@@ -16,6 +16,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The native CLI now parses `.js`, `.jsx`, `.ts` and `.tsx` as modules unless
+  the config sets `sourceType`, so ES module files no longer fail to parse, and
+  `.js` files with sloppy-only code such as `with` now fail, as in ESLint.
+  TypeScript files may still use such code, and may use `import` and `export`
+  with any `sourceType` (#95).
+- The native CLI writes stdout as a stream, so appending with `>>` keeps earlier
+  output (#116).
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).
