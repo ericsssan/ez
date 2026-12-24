@@ -147,6 +147,19 @@ const symbol_fns: [registry.count]?*const SymbolFn = blk: {
     break :blk arr;
 };
 
+/// A node-phase rule call. Rules are only called through this and
+/// `runSymbolRule`: what one call was given does not silence the next.
+inline fn runNodeRule(ctx: *const LintContext, rule_idx: usize, node: NodeIndex) void {
+    if (ctx.cannot_tell) |flag| flag.* = false;
+    run_fns[rule_idx](node, ctx);
+}
+
+/// A symbol-phase rule call; see `runNodeRule`.
+inline fn runSymbolRule(ctx: *const LintContext, fn_ptr: *const SymbolFn) void {
+    if (ctx.cannot_tell) |flag| flag.* = false;
+    fn_ptr(ctx);
+}
+
 const needs_semantic_flags: [registry.count]bool = blk: {
     @setEvalBranchQuota(10_000);
     var arr: [registry.count]bool = undefined;
@@ -335,8 +348,7 @@ pub fn lintWithPath(
                 ctx.rule_options = if (config) |cfg| cfg.rule_options[rule_idx] else null;
                 ctx.rule_options2 = if (config) |cfg| cfg.rule_options2[rule_idx] else null;
                 ctx.rule_options_all = if (config) |cfg| cfg.rule_options_all[rule_idx] else null;
-                cannot_tell = false;
-                run_fns[rule_idx](idx, &ctx);
+                runNodeRule(&ctx, rule_idx, idx);
             }
         }
         ctx.severity_override = null;
@@ -358,7 +370,7 @@ pub fn lintWithPath(
             ctx.current_rule_index = @intCast(rule_idx);
             ctx.rule_options = if (config) |cfg| cfg.rule_options[rule_idx] else null;
             ctx.rule_options_all = if (config) |cfg| cfg.rule_options_all[rule_idx] else null;
-            fn_ptr(&ctx);
+            runSymbolRule(&ctx, fn_ptr);
         }
     }
     ctx.severity_override = null;
@@ -414,7 +426,7 @@ pub fn lintSymbolRuleOnly(
     };
     ctx.severity_override = .@"error";
     ctx.current_rule_index = @intCast(rule_idx);
-    fn_ptr(&ctx);
+    runSymbolRule(&ctx, fn_ptr);
 
     return diagnostics.toOwnedSlice(allocator);
 }
@@ -524,8 +536,7 @@ pub fn lintRulesByName(
             ctx.current_rule_index = @intCast(rule_idx);
             ctx.rule_options = null;
             ctx.rule_options2 = null;
-            cannot_tell = false;
-            run_fns[rule_idx](idx, &ctx);
+            runNodeRule(&ctx, rule_idx, idx);
         }
     }
     ctx.severity_override = null;
@@ -538,7 +549,7 @@ pub fn lintRulesByName(
         ctx.severity_override = .@"error";
         ctx.current_rule_index = @intCast(rule_idx);
         ctx.rule_options = null;
-        fn_ptr(&ctx);
+        runSymbolRule(&ctx, fn_ptr);
     }
     ctx.severity_override = null;
 

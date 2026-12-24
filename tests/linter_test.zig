@@ -1418,3 +1418,25 @@ test "fixture: clean code" {
     defer linter.freeDiagnostics(testing.allocator, diags);
     try testing.expectEqual(@as(usize, 0), diags.len);
 }
+
+test "a conditional type read by one rule does not silence a later whole-file rule" {
+    // The last node is the one of unknown type.
+    const source =
+        \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
+        \\const indirect = eval;
+        \\declare const x: Unwrap<Promise<string>>;
+        \\x;
+    ;
+    // An arena, so the test need not free the tree.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var lex = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    const all = try linter.lint(allocator, &tree, &sem, null, .ts);
+    try testing.expectEqual(@as(usize, 1), countRule(all, "no-eval"));
+    const named = try linter.lintRulesByName(allocator, &tree, &sem, .ts, &.{ "no-floating-promises", "no-eval" });
+    try testing.expectEqual(@as(usize, 1), countRule(named, "no-eval"));
+}
