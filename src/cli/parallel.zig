@@ -7,6 +7,7 @@ const parser = @import("es_parser");
 const Lexer = parser.Lexer;
 const parser_mod = @import("es_parser");
 const semantic_mod = parser.semantic;
+const type_refs = @import("../type_refs.zig");
 const Severity = parser.diagnostic.Severity;
 const Location = parser.span.Location;
 const Language = parser.token.Language;
@@ -1168,6 +1169,13 @@ pub const ParallelRunner = struct {
             }
         else
             semantic_mod.SemanticResult.initEmpty(arena);
+        type_refs.rebind(arena, &tree, &sem_result) catch {
+            self.appendResult(.{
+                .file_path = file_path, .output = "",
+                .error_count = 1, .warning_count = 0, .had_error = true,
+            });
+            return;
+        };
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.sem_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
         const raw_diagnostics: []const LintDiagnostic = if (self.bench_skip_lint)
