@@ -724,6 +724,115 @@ describe("a type with the name of a parameter", () => {
     expect(ez).toEqual(eslint);
     expect(ez.length).toBe(2);
   }, TEST_TIMEOUT);
+
+  // Both rules, through runPlugins and as the plugin's rule.
+  const expectSameReports = sources => {
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      const names = ["no-unused-vars", "no-undef", "no-useless-assignment"];
+      print(input.map(source => [
+        reportsOfBoth(source, "a.ts", "", Object.fromEntries(names.map(name => [name, builtinRules.get(name)]))),
+        reportsOfBoth(source, "a.ts", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"], "consistent-type-imports": rules["consistent-type-imports"] }),
+      ]));`, sources);
+    for (const [i, result] of results.entries()) {
+      for (const { ez, eslint } of result) expect([sources[i], ez]).toEqual([sources[i], eslint]);
+    }
+  };
+
+  test("`typeof` a parameter does not use it for typescript-eslint", () => {
+    expectSameReports([
+      "export const f = (a: number): typeof a => 1;",
+      "export const f = ({ a }: any, b: typeof a) => b;",
+      "export const f = (a = 1, b?: typeof a) => b;",
+      "export const f = (a: { b: 1 }): typeof a.b => 1;",
+      "export function f(a: number): Array<typeof a> { return []; }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("is not a parameter of a type signature", () => {
+    expectSameReports([
+      "export type F = (Node: Node) => Node; interface Node {}",
+      "export interface I { m(a: a): a; new (a: a): a; (b: b): b } type a = 1; type b = 1;",
+      "declare function f(a: a): a; type a = 1; export { f };",
+      "export function g(cb: (Error: Error) => void) { cb(new Error()); }",
+      "export abstract class C { abstract m(a: a): a; } type a = 1;",
+      "export declare class C { m(a: a): a; } type a = 1;",
+      "export function f(a: a): a; export function f(a: any) { return a; } type a = 1;",
+      "export class C { m(a: a): a; m(a: any) { return a; } } type a = 1;",
+      "export type F = new (a: a) => a; type a = 1;",
+      "export type F = (a: a) => void; type a = 1;",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("a signature in a parameter type does not change the reports about the function", () => {
+    expectSameReports([
+      "export function f(x: (v: string) => void, y: (w: any) => void) {}",
+      "export var a = function then<U>(x?: (v: string) => U, y?: new (w: any) => U) {};",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("`this` in a method without a body does not break typescript-eslint's rule", () => {
+    const { ez, eslint } = inChild(`
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      print(reportsOfBoth(input, "a.ts", "@typescript-eslint/", { "no-unused-vars": rules["no-unused-vars"] }));`,
+    "declare class C { m(this: Window, x: number): void; } export { C };");
+    expect(ez).toEqual(eslint);
+    expect(ez).toEqual([]);
+  }, TEST_TIMEOUT);
+
+  test("the core rule keeps its reports when both no-unused-vars run", () => {
+    const { ez, eslint } = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const { rules } = req("@typescript-eslint/eslint-plugin");
+      const sonarjs = req("eslint-plugin-sonarjs");
+      const all = [["no-unused-vars", builtinRules.get("no-unused-vars")], ["@typescript-eslint/no-unused-vars", rules["no-unused-vars"]],
+        ["sonarjs/no-built-in-override", (sonarjs.default ?? sonarjs).rules["no-built-in-override"]]];
+      const reports = runPlugins(parseSource(input, { filename: "a.ts" }), all.map(([name, { meta, create, defaultOptions }]) =>
+        ({ meta: { ...meta, name }, create, defaultOptions })), { filename: "a.ts", sourceType: "module", tagNames: getTagNames() });
+      const core = messages => messages.filter(m => m.ruleId === "no-unused-vars").map(m => [m.line ?? m.loc.start.line, m.column ?? m.loc.start.column + 1]).sort();
+      print({ ez: core(reports.reports ?? reports), eslint: core(eslint(input, "a.ts", {}, { "no-unused-vars": "error" })) });`,
+    "function f(n: typeof f): string; function f(n: any) { return n; } export { f };");
+    expect(ez).toEqual(eslint);
+    expect(ez.length).toBe(1);
+  }, TEST_TIMEOUT);
+
+  test("the superclass of a class expression is a value", () => {
+    expectSameReports([
+      "export function f(C: any) { return class extends C {}; }",
+      "export const f = (C: any) => class X extends C<string> {};",
+      "export function f<T>(C: T) { return class extends C.x {}; }",
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("is the next symbol with a type meaning", () => {
+    expectSameReports([
+      'import { P } from "m"; export const X = function P(x: any, P: P) { return [x, P]; };',
+      'import a from "m"; export const f = (x: any, a: a) => [x, a];',
+    ]);
+  }, TEST_TIMEOUT);
+
+  test("stays on the parameter when it can be a type without a symbol", () => {
+    const sources = [
+      "export function f(Record: Record<string, number>) { return Record; }",
+      "export class C { m(Partial: Partial<{}>) { return Partial; } }",
+      "export let v: (Record: Record<string, number>) => void;",
+      "export class C { m<T>(T: T): T { return T; } }",
+      "export const o = { m<T>(T: T): T { return T; } };",
+      "export interface I { <T>(T: T): T; m<U>(U: U): U }",
+      "export abstract class C { abstract m<T>(T: T): T }",
+    ];
+    const results = inChild(`
+      const { builtinRules } = req("eslint/use-at-your-own-risk");
+      const rules = { "no-undef": builtinRules.get("no-undef") };
+      print([
+        input.map(source => reportsOfBoth(source, "a.ts", "", rules).ez),
+        await Promise.all(input.map(source => lintSource(source, { noConfigLookup: true, filename: "a.ts", rules: { "no-unused-vars": "error", "no-undef": "error" } }))),
+      ]);`, sources);
+    for (const [i, source] of sources.entries()) {
+      expect([source, results[0][i], results[1][i]]).toEqual([source, [], []]);
+    }
+  }, TEST_TIMEOUT);
 });
 
 describe("native rules", () => {

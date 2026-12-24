@@ -661,6 +661,9 @@ const _SCOPE_CREATING_TYPES = new Set([
   'ArrowFunctionExpression', 'ClassDeclaration', 'ClassExpression',
   'BlockStatement', 'SwitchStatement',
   'ForStatement', 'ForInStatement', 'ForOfStatement', 'TSEnumDeclaration',
+  // Signatures declare their parameters. typescript-eslint's no-unused-vars finds them this way.
+  'TSFunctionType', 'TSConstructorType', 'TSMethodSignature', 'TSCallSignatureDeclaration',
+  'TSConstructSignatureDeclaration', 'TSDeclareFunction',
 ]);
 
 // Apply JSON schema `default` values to rule options.
@@ -1645,6 +1648,31 @@ Object.defineProperties(_scopeProto, {
   childScopes: { get() { this._ensureChildren();    return this._children; }, configurable: true, enumerable: true },
   thisFound:   { get() { this._ensureThisFound();   return this._thisFound; }, configurable: true, enumerable: true },
 });
+
+/**
+ * In ESTree the name in `typeof a` is a child of the TSTypeQuery. ez has a
+ * TSTypeReference between them.
+ */
+function _asTypeQueryName(node) {
+  let name = node;
+  while (name.parent?.type === 'TSQualifiedName') name = name.parent;
+  const query = name.parent?.type === 'TSTypeReference' ? name.parent.parent : null;
+  if (query?.type !== 'TSTypeQuery') return node;
+  const withParent = (child, parent) => Object.create(child, { parent: { value: parent, configurable: true, writable: true } });
+  return withParent(node, name === node ? query : withParent(name, query));
+}
+
+/**
+ * ez lists the parameters of a signature like `x: (v: string) => void` with
+ * the variables of the function around it. ESLint does not.
+ */
+function _withoutSignatureParams(node, variables) {
+  if (!node.type?.includes('Function')) return variables;
+  return variables.filter(v => {
+    const block = v.defs[0]?.type === 'Parameter' ? v.scope?.block : null;
+    return block?.type !== 'TSFunctionType' && block?.type !== 'TSConstructorType' || block._i === node._i;
+  });
+}
 
 /** A type reference never means a parameter. `typeof a` already points at its own. */
 function _canMean(ref, variable) {
@@ -4184,6 +4212,10 @@ class SourceCode {
     // referenceContainsTypeQuery walks node.parent recursively; a null parent causes a crash.
     // Non-root identifiers with NONE parent data are malformed and should be skipped.
     if (refNode !== null && refNode.parent === null) refNode = null;
+    // typescript-eslint's no-unused-vars does not count `typeof a` as a use of `a`.
+    if (refNode !== null && kind === 5 && symId !== NONE32 && ast._symKinds[symId] === BK_PARAMETER) {
+      refNode = _asTypeQueryName(refNode);
+    }
 
     // Use thin variable for resolved to avoid recursive buildVariable→buildReference cycles.
     const resolved = symId !== NONE32 ? this._buildVariable(symId) : null;
@@ -4540,7 +4572,7 @@ class SourceCode {
       }
       const cached = cache.get(idx);
       if (cached !== undefined) return cached;
-      const result = this._computeDeclaredVariables(node);
+      const result = _withoutSignatureParams(node, this._computeDeclaredVariables(node));
       cache.set(idx, result);
       return result;
     }
@@ -5214,6 +5246,15 @@ class SourceCode {
         // Rules like consistent-function-scoping rely on this to return null for
         // function body blocks (causing the rule to skip those cases).
         if (!node) return null;
+        // The scope of a method without a body has the method as its block.
+        if (node.type === 'TSEmptyBodyFunctionExpression') {
+          const member = node.parent;
+          if (member?._i === undefined) return null;
+          const scope = sc.getScope(member);
+          const own = [scope, ...scope.childScopes].find(s => s.type === 'function' && s.block?._i === member._i);
+          // As in ESLint, `block` is the function, whose `params` rules read.
+          return own ? new Proxy(own, { get: (t, k) => k === 'block' ? node : Reflect.get(t, k) }) : null;
+        }
         if (!_SCOPE_CREATING_TYPES.has(node.type)) return null;
         // Synthetic FunctionExpression (method/getter/setter .value) has no _i when the
         // rule has no FunctionExpression visitor (invokeMethodFnHandlers only sets _i when
@@ -7024,6 +7065,11 @@ function _fingerprintSubtree(nodeTags, pd, nodeCount, rootIdx) {
 
 // ── Rule Query Optimizer: early exit for file-level rules ───────
 //
+/** The rest of a fused list, still in the order of `_sortByDependency`. */
+function _inSameOrder(items) {
+  return { items, length: items.length, _fused: true };
+}
+
 // Rules that only register Program or Program:exit handlers don't need
 // DFS traversal at all. Extract them and run them directly.
 
@@ -7072,7 +7118,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagEnterHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
+      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _inSameOrder(keep);
     }
   }
 
@@ -7089,7 +7135,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagExitHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagExitHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
+      tagExitHandlers[programTag] = keep.length === 1 ? keep : _inSameOrder(keep);
     }
   }
 
