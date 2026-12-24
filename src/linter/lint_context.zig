@@ -210,6 +210,15 @@ pub const LintContext = struct {
     /// "everything is any" in that case.
     checker_storage: ?*?Checker = null,
 
+    /// Set when the running rule was given a type that holds an unexpanded
+    /// conditional alias reference; its reports are then dropped. Null when
+    /// the file has no conditional type. See `handedOut`.
+    cannot_tell: ?*bool = null,
+
+    /// Holds the copies `kept` makes; emptied before each rule call. Null when
+    /// the caller does not provide one.
+    slices: ?*std.heap.ArenaAllocator = null,
+
     /// Absolute path of the file being linted.  Set by the linter when the
     /// path is available; empty string disables cross-file type resolution.
     file_path: []const u8 = "",
@@ -406,20 +415,95 @@ pub const LintContext = struct {
         return &(storage.*.?);
     }
 
+    /// Every type handed to a rule goes through here. What a conditional alias
+    /// reference left unexpanded by the checker evaluates to is unknown, so a
+    /// rule that was given one reports nothing for the node it is running on.
+    fn handedOut(self: *const LintContext, id: tymod.TypeId) tymod.TypeId {
+        const flag = self.cannot_tell orelse return id;
+        const c = self.ensureChecker() orelse return id;
+        if (!flag.* and holdsConditionalAliasRef(c, id, false, 0)) flag.* = true;
+        return id;
+    }
+
+    /// The type of `n` for a rule. A member or a call on an unknown value is
+    /// unknown too, whatever the checker answers for it.
+    fn typeAt(self: *const LintContext, c: *Checker, n: NodeIndex) tymod.TypeId {
+        const id = self.handedOut(c.typeOf(n));
+        const flag = self.cannot_tell orelse return id;
+        var node = n;
+        while (!flag.* and node != .none) {
+            switch (self.ast.nodeTag(node)) {
+                .member_expr,
+                .optional_member_expr,
+                .computed_member_expr,
+                .optional_computed_member_expr,
+                .call_expr,
+                .optional_call_expr,
+                .grouping_expr,
+                .ts_non_null_expr,
+                => {},
+                else => break,
+            }
+            node = self.ast.nodeData(node).lhs;
+            if (node != .none) _ = self.handedOut(c.typeOf(node));
+        }
+        return id;
+    }
+
+    /// For the queries that search a whole type, object properties included.
+    fn searched(self: *const LintContext, id: tymod.TypeId) void {
+        const flag = self.cannot_tell orelse return;
+        const c = self.ensureChecker() orelse return;
+        if (!flag.* and holdsConditionalAliasRef(c, id, true, 0)) flag.* = true;
+    }
+
+    fn holdsConditionalAliasRef(c: *Checker, id: tymod.TypeId, props: bool, depth: u8) bool {
+        if (depth == 4) return false;
+        const t = c.store.get(id);
+        switch (t.kind) {
+            .type_ref => if (c.isConditionalAliasRef(id)) return true,
+            .union_t, .intersection_t, .array_t, .readonly_array_t, .tuple_t => {},
+            .object_t => {
+                if (props) for (c.store.propsOf(t.object_props)) |p| {
+                    if (holdsConditionalAliasRef(c, p.type_id, props, depth + 1)) return true;
+                };
+                return false;
+            },
+            else => return false,
+        }
+        for (c.store.idsOf(t.list_data)) |m| {
+            if (holdsConditionalAliasRef(c, m, props, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /// A copy of a list in the checker's pools. A later query can add types and
+    /// move a pool, so no method here reads or returns the list in place.
+    fn kept(self: *const LintContext, items: anytype) @TypeOf(items) {
+        const arena = self.slices orelse return items;
+        return arena.allocator().dupe(std.meta.Elem(@TypeOf(items)), items) catch &.{};
+    }
+
+    fn silenced(self: *const LintContext) bool {
+        return if (self.cannot_tell) |flag| flag.* else false;
+    }
+
     /// Infer the TypeId of an expression node.  Returns ID_ANY when no
     /// checker storage is configured.
     pub fn typeOfNode(self: *const LintContext, n: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_ANY;
-        return c.typeOf(n);
+        return self.typeAt(c, n);
     }
 
     pub fn typeNodeIsAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return true;
+        _ = self.typeAt(c, n);
         return c.typeIsAny(n);
     }
 
     pub fn typeNodeContainsAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return true;
+        self.searched(self.typeAt(c, n));
         return c.typeContainsAny(n);
     }
 
@@ -436,7 +520,7 @@ pub const LintContext = struct {
     /// type via the binding's annotation node directly.
     pub fn resolveTypeAnnotationNode(self: *const LintContext, ty_node: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_ANY;
-        return c.resolveTypeNode(ty_node);
+        return self.handedOut(c.resolveTypeNode(ty_node));
     }
 
     /// True when `name` was declared as a TS enum in the source file.
@@ -482,7 +566,7 @@ pub const LintContext = struct {
     /// parameter has no constraint.
     pub fn typeParameterConstraintOf(self: *const LintContext, ty_node: NodeIndex) ?tymod.TypeId {
         const c = self.ensureChecker() orelse return null;
-        return c.typeParameterConstraintOf(ty_node);
+        return self.handedOut(c.typeParameterConstraintOf(ty_node) orelse return null);
     }
 
     /// Returns the type-position AST node for the constraint of the
@@ -499,6 +583,7 @@ pub const LintContext = struct {
     /// composite (union/intersection/array/tuple).
     pub fn typeIdContainsAny(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return true;
+        self.searched(id);
         return tymod.containsAny(&c.store, id);
     }
 
@@ -532,7 +617,7 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         if (t.kind == .boolean or t.kind == .boolean_literal) return true;
         if (t.kind == .union_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (!self.typeIdIsExactlyBoolean(m)) return false;
             }
             return true;
@@ -554,14 +639,14 @@ pub const LintContext = struct {
         if (t.kind == .type_ref and std.mem.eql(u8, t.name, "Function")) return true;
         // Union: every member must be function-shaped.
         if (t.kind == .union_t) {
-            const members = c.store.idsOf(t.list_data);
+            const members = self.kept(c.store.idsOf(t.list_data));
             if (members.len == 0) return false;
             for (members) |m| if (!self.typeIdIsFunction(m)) return false;
             return true;
         }
         // Intersection: any member function-shaped.
         if (t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdIsFunction(m)) return true;
             }
             return false;
@@ -580,7 +665,7 @@ pub const LintContext = struct {
                 std.mem.eql(u8, t.name, "Thenable");
         }
         if (t.kind == .union_t or t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdIsPromise(m)) return true;
             }
         }
@@ -594,7 +679,7 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         if (t.kind == .string or t.kind == .string_literal) return true;
         if (t.kind == .union_t) {
-            const ms = c.store.idsOf(t.list_data);
+            const ms = self.kept(c.store.idsOf(t.list_data));
             if (ms.len == 0) return false;
             for (ms) |m| if (!self.typeIdIsStringy(m)) return false;
             return true;
@@ -602,7 +687,7 @@ pub const LintContext = struct {
         // Intersection: any-member-string is enough — `string & Brand`
         // is still assignable to string.
         if (t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdIsStringy(m)) return true;
             }
             return false;
@@ -637,18 +722,18 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return false;
         const entry = c.store.get(id);
         if (entry.kind == .array_t or entry.kind == .readonly_array_t) {
-            const elems = c.store.idsOf(entry.list_data);
+            const elems = self.kept(c.store.idsOf(entry.list_data));
             return elems.len > 0 and elems[0].eq(tymod.ID_STRING);
         }
         if (entry.kind == .tuple_t) {
-            const elems = c.store.idsOf(entry.list_data);
+            const elems = self.kept(c.store.idsOf(entry.list_data));
             if (elems.len == 0) return false;
             for (elems) |el| if (!el.eq(tymod.ID_STRING)) return false;
             return true;
         }
         if (entry.kind == .type_ref) {
             if (std.mem.eql(u8, entry.name, "Array") or std.mem.eql(u8, entry.name, "ReadonlyArray")) {
-                const args = c.store.idsOf(entry.list_data);
+                const args = self.kept(c.store.idsOf(entry.list_data));
                 return args.len > 0 and args[0].eq(tymod.ID_STRING);
             }
         }
@@ -668,7 +753,9 @@ pub const LintContext = struct {
     /// rule's `error*` messageId like a bare `error`.
     pub fn typeNodeContainsError(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.containsError(&c.store, c.typeOf(n));
+        const id = self.typeAt(c, n);
+        self.searched(id);
+        return tymod.containsError(&c.store, id);
     }
 
     /// True when the type id IS exactly the `error` sentinel.
@@ -742,13 +829,13 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return false;
         const t = c.store.get(id);
         if (t.kind == .object_t) {
-            for (c.store.propsOf(t.object_props)) |p| {
+            for (self.kept(c.store.propsOf(t.object_props))) |p| {
                 if (std.mem.eql(u8, p.name, name)) return p.is_method;
             }
             return false;
         }
         if (t.kind == .union_t or t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdObjectPropertyIsMethod(m, name)) return true;
             }
             return false;
@@ -769,7 +856,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return false;
         const t = c.store.get(id);
         if (t.kind == .object_t) {
-            for (c.store.propsOf(t.object_props)) |p| {
+            for (self.kept(c.store.propsOf(t.object_props))) |p| {
                 if (std.mem.eql(u8, p.name, name)) return p.is_fn_property;
             }
             return false;
@@ -784,7 +871,7 @@ pub const LintContext = struct {
             // fn_property status (e.g. `Foo | unknown` from a conditional
             // whose alternate branch isn't modelled).
             var saw_any = false;
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (m.eq(tymod.ID_UNKNOWN) or m.eq(tymod.ID_ANY)) return false;
                 if (!self.typeIdObjectPropertyIsMethod(m, name)) continue;
                 saw_any = true;
@@ -823,7 +910,7 @@ pub const LintContext = struct {
     /// callback parameters where `typeOfNode` doesn't reach contextual inference.
     pub fn typeOfParamBinding(self: *const LintContext, n: NodeIndex) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
-        return c.declaredTypeAtBinding(n);
+        return self.handedOut(c.declaredTypeAtBinding(n));
     }
 
     /// Returns the object-type properties as a slice of ObjectProp.
@@ -834,7 +921,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .object_t) return &.{};
-        return c.store.propsOf(t.object_props);
+        return self.kept(c.store.propsOf(t.object_props));
     }
 
     /// Is `id` an array/tuple/readonly-array, or a union of array-likes?
@@ -846,7 +933,7 @@ pub const LintContext = struct {
         switch (t.kind) {
             .array_t, .readonly_array_t, .tuple_t => return true,
             .union_t => {
-                for (c.store.idsOf(t.list_data)) |m| {
+                for (self.kept(c.store.idsOf(t.list_data))) |m| {
                     if (!self.typeIsArrayLikeOrUnresolved(m)) return false;
                 }
                 return true;
@@ -862,9 +949,9 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind != .function_t) return null;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return null;
-        return sigs[0].return_type;
+        return self.handedOut(sigs[0].return_type);
     }
 
     /// Return all overload return types for a function_t. The slice lives
@@ -877,10 +964,10 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind != .function_t) return null;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return null;
         const n = @min(sigs.len, buf.len);
-        for (sigs[0..n], 0..) |sig, i| buf[i] = sig.return_type;
+        for (sigs[0..n], 0..) |sig, i| buf[i] = self.handedOut(sig.return_type);
         return buf[0..n];
     }
 
@@ -907,27 +994,27 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(callee_id);
         if (t.kind != .function_t) return null;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return null;
         const sig = sigs[0];
-        const params = c.store.signatureParamsOf(sig);
+        const params = self.kept(c.store.signatureParamsOf(sig));
         if (arg_slot >= params.len) return null;
         const cb_ty = params[arg_slot];
         const cb_t = c.store.get(cb_ty);
         if (cb_t.kind != .function_t) return null;
-        const cb_sigs = c.store.signaturesOf(cb_t.signatures);
+        const cb_sigs = self.kept(c.store.signaturesOf(cb_t.signatures));
         if (cb_sigs.len == 0) return null;
         const cb_sig = cb_sigs[0];
-        const cb_params = c.store.signatureParamsOf(cb_sig);
+        const cb_params = self.kept(c.store.signatureParamsOf(cb_sig));
         if (param_slot >= cb_params.len) return null;
-        return cb_params[param_slot];
+        return self.handedOut(cb_params[param_slot]);
     }
 
     pub fn functionAssertionInfo(self: *const LintContext, id: tymod.TypeId) ?AssertionInfo {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind != .function_t) return null;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return null;
         // If ANY signature is non-asserting (e.g. an explicit `void`
         // overload), the call cannot be treated as an assertion.
@@ -961,7 +1048,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind != .function_t) return null;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return null;
         const s = sigs[0];
         if (s.is_assertion) return null;
@@ -1002,7 +1089,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind != .type_param) return null;
-        const ids = c.store.idsOf(t.list_data);
+        const ids = self.kept(c.store.idsOf(t.list_data));
         if (ids.len == 0) return null;
         return ids[0];
     }
@@ -1013,13 +1100,13 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return null;
         const t = c.store.get(id);
         if (t.kind == .array_t or t.kind == .readonly_array_t) {
-            const elems = c.store.idsOf(t.list_data);
+            const elems = self.kept(c.store.idsOf(t.list_data));
             if (elems.len == 0) return null;
             return elems[0];
         }
         if (t.kind == .type_ref) {
             if (std.mem.eql(u8, t.name, "Array") or std.mem.eql(u8, t.name, "ReadonlyArray")) {
-                const args = c.store.idsOf(t.list_data);
+                const args = self.kept(c.store.idsOf(t.list_data));
                 if (args.len == 0) return null;
                 return args[0];
             }
@@ -1032,7 +1119,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .tuple_t) return &.{};
-        return c.store.idsOf(t.list_data);
+        return self.kept(c.store.idsOf(t.list_data));
     }
 
     /// Member TypeIds of a union — empty slice when not a union or
@@ -1041,7 +1128,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .union_t and t.kind != .intersection_t) return &.{};
-        return c.store.idsOf(t.list_data);
+        return self.kept(c.store.idsOf(t.list_data));
     }
 
     /// True when both type ids are `type_ref` types with the same outer
@@ -1064,7 +1151,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .type_ref) return &.{};
-        return c.store.idsOf(t.list_data);
+        return self.kept(c.store.idsOf(t.list_data));
     }
 
     /// True when the type id is `number` or a `number_literal`.
@@ -1096,7 +1183,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             if (m.eq(tymod.ID_NULL) or m.eq(tymod.ID_UNDEFINED) or m.eq(tymod.ID_VOID)) continue;
             if (n >= buf.len) return id;
             buf[n] = m;
@@ -1120,7 +1207,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             if (m.eq(tymod.ID_UNDEFINED) or m.eq(tymod.ID_VOID)) continue;
             if (n >= buf.len) return id;
             buf[n] = m;
@@ -1140,7 +1227,7 @@ pub const LintContext = struct {
         if (t.kind != .union_t) return id;
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             if (m.eq(target)) continue;
             if (n >= buf.len) return id;
             buf[n] = m;
@@ -1161,7 +1248,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             const mk = c.store.get(m).kind;
             var skip = false;
             for (kinds_to_remove) |k| if (mk == k) { skip = true; break; };
@@ -1185,7 +1272,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             const mk = c.store.get(m).kind;
             var keep = false;
             for (kinds_to_keep) |k| if (mk == k) { keep = true; break; };
@@ -1230,7 +1317,7 @@ pub const LintContext = struct {
             const prop_name = self.ast.tokenText(self.ast.nodeMainToken(d.rhs));
             const projected = self.projectProperty(recv_narrow, prop_name);
             if (projected.eq(tymod.ID_UNKNOWN)) return base;
-            return projected;
+            return self.handedOut(projected);
         }
         return base;
     }
@@ -1238,7 +1325,7 @@ pub const LintContext = struct {
     pub fn projectPropertyPub(self: *const LintContext, ty: tymod.TypeId, prop_name: []const u8) tymod.TypeId {
         const out = self.projectProperty(ty, prop_name);
         if (out.eq(tymod.ID_UNKNOWN)) return tymod.TypeId.none;
-        return out;
+        return self.handedOut(out);
     }
 
     /// Project a property's type out of an object/union.  Returns
@@ -1248,7 +1335,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
         const t = c.store.get(ty);
         if (t.kind == .object_t) {
-            for (c.store.propsOf(t.object_props)) |p| {
+            for (self.kept(c.store.propsOf(t.object_props))) |p| {
                 if (std.mem.eql(u8, p.name, prop_name)) {
                     if (p.optional) {
                         const ids = [_]tymod.TypeId{ p.type_id, tymod.ID_UNDEFINED };
@@ -1262,7 +1349,7 @@ pub const LintContext = struct {
         if (t.kind == .union_t) {
             var buf: [16]tymod.TypeId = undefined;
             var n: usize = 0;
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 const proj = self.projectProperty(m, prop_name);
                 if (proj.eq(tymod.ID_UNKNOWN)) continue;
                 if (n >= buf.len) return tymod.ID_UNKNOWN;
@@ -1533,7 +1620,7 @@ pub const LintContext = struct {
         if (t.kind != .union_t) return ty;
         var keep: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             const has = self.typeHasProperty(m, prop);
             if (has == positive) {
                 if (n >= keep.len) return ty;
@@ -1550,7 +1637,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return true;
         const t = c.store.get(id);
         if (t.kind != .object_t) return false;
-        for (c.store.propsOf(t.object_props)) |p| {
+        for (self.kept(c.store.propsOf(t.object_props))) |p| {
             if (std.mem.eql(u8, p.name, prop)) return true;
         }
         return false;
@@ -1639,7 +1726,7 @@ pub const LintContext = struct {
         const t = c.store.get(ty);
         if (t.kind != .union_t) return ty;
         const value_ty = self.typeOfNode(value_node);
-        const members = c.store.idsOf(t.list_data);
+        const members = self.kept(c.store.idsOf(t.list_data));
         var keep: [16]tymod.TypeId = undefined;
         var n: usize = 0;
         for (members) |m| {
@@ -1660,7 +1747,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return true;
         const t = c.store.get(member_ty);
         if (t.kind != .object_t) return true;
-        for (c.store.propsOf(t.object_props)) |p| {
+        for (self.kept(c.store.propsOf(t.object_props))) |p| {
             if (!std.mem.eql(u8, p.name, prop_name)) continue;
             // Property exists.  Check if its type is compatible with
             // value_ty (i.e. shares a constituent literal).
@@ -1674,13 +1761,13 @@ pub const LintContext = struct {
         const ta = c.store.get(a);
         const tb = c.store.get(b);
         if (ta.kind == .union_t) {
-            for (c.store.idsOf(ta.list_data)) |m| {
+            for (self.kept(c.store.idsOf(ta.list_data))) |m| {
                 if (self.literalTypeOverlap(m, b)) return true;
             }
             return false;
         }
         if (tb.kind == .union_t) {
-            for (c.store.idsOf(tb.list_data)) |m| {
+            for (self.kept(c.store.idsOf(tb.list_data))) |m| {
                 if (self.literalTypeOverlap(a, m)) return true;
             }
             return false;
@@ -1718,7 +1805,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             if (self.literalTypeOverlap(m, lit_ty)) {
                 if (n >= buf.len) return ty;
                 buf[n] = m;
@@ -1741,7 +1828,7 @@ pub const LintContext = struct {
         }
         var buf: [16]tymod.TypeId = undefined;
         var n: usize = 0;
-        for (c.store.idsOf(t.list_data)) |m| {
+        for (self.kept(c.store.idsOf(t.list_data))) |m| {
             if (!self.literalTypeOverlap(m, lit_ty)) {
                 if (n >= buf.len) return ty;
                 buf[n] = m;
@@ -1845,7 +1932,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return ty;
         const callee_t = c.store.get(callee_ty);
         if (callee_t.kind != .function_t) return ty;
-        const sigs = c.store.signaturesOf(callee_t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(callee_t.signatures));
         if (sigs.len == 0) return ty;
         const sig = sigs[0];
         if (sig.predicate_param_index == 0xFFFF) return ty;
@@ -1910,7 +1997,7 @@ pub const LintContext = struct {
                 std.mem.eql(u8, t.name, "PromiseLike") or
                 std.mem.eql(u8, t.name, "Thenable"))
             {
-                const args = c.store.idsOf(t.list_data);
+                const args = self.kept(c.store.idsOf(t.list_data));
                 if (args.len > 0) return args[0];
             }
             return id;
@@ -1921,7 +2008,7 @@ pub const LintContext = struct {
             var buf: [16]tymod.TypeId = undefined;
             var n: usize = 0;
             var changed = false;
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (n >= buf.len) return id;
                 buf[n] = self.typeIdAwaited(m);
                 if (!buf[n].eq(m)) changed = true;
@@ -1965,9 +2052,9 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
         const t = c.store.get(id);
         if (t.kind != .function_t) return tymod.ID_UNKNOWN;
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return tymod.ID_UNKNOWN;
-        return sigs[0].return_type;
+        return self.handedOut(sigs[0].return_type);
     }
 
     /// For a function/method/constructor type, return the param TypeIds
@@ -1977,9 +2064,11 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .function_t) return &.{};
-        const sigs = c.store.signaturesOf(t.signatures);
+        const sigs = self.kept(c.store.signaturesOf(t.signatures));
         if (sigs.len == 0) return &.{};
-        return c.store.signatureParamsOf(sigs[0]);
+        const params = self.kept(c.store.signatureParamsOf(sigs[0]));
+        for (params) |p| _ = self.handedOut(p);
+        return params;
     }
 
     /// True when the type id is a literal type (string/number/bool/bigint
@@ -2057,7 +2146,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return false;
         const t = c.store.get(id);
         if (t.kind == .union_t or t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdIsThenable(m)) return true;
                 // error_t in a union means one arm was unresolved — could be a
                 // Promise at runtime, so treat the union as potentially thenable.
@@ -2066,15 +2155,15 @@ pub const LintContext = struct {
             return false;
         }
         if (t.kind == .object_t) {
-            for (c.store.propsOf(t.object_props)) |p| {
+            for (self.kept(c.store.propsOf(t.object_props))) |p| {
                 if (!std.mem.eql(u8, p.name, "then")) continue;
                 // Iterate ALL call signatures of `then` (TSe uses
                 // getCallSignatures, then checks any signature has a
                 // callback param).
                 const then_ty = c.store.get(p.type_id);
                 if (then_ty.kind != .function_t) return false;
-                for (c.store.signaturesOf(then_ty.signatures)) |sig| {
-                    const params = c.store.signatureParamsOf(sig);
+                for (self.kept(c.store.signaturesOf(then_ty.signatures))) |sig| {
+                    const params = self.kept(c.store.signatureParamsOf(sig));
                     if (params.len == 0) continue;
                     // First param must itself be callable (the onFulfilled
                     // callback).  Plain `any` first-param also matches
@@ -2095,7 +2184,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return &.{};
         const t = c.store.get(id);
         if (t.kind != .array_t and t.kind != .readonly_array_t and t.kind != .tuple_t) return &.{};
-        return c.store.idsOf(t.list_data);
+        return self.kept(c.store.idsOf(t.list_data));
     }
 
     /// For an iterable type, return the element TypeId:
@@ -2111,11 +2200,11 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         switch (t.kind) {
             .array_t, .readonly_array_t => {
-                const e = c.store.idsOf(t.list_data);
+                const e = self.kept(c.store.idsOf(t.list_data));
                 return if (e.len > 0) e[0] else tymod.ID_UNKNOWN;
             },
             .tuple_t => {
-                const e = c.store.idsOf(t.list_data);
+                const e = self.kept(c.store.idsOf(t.list_data));
                 if (e.len == 0) return tymod.ID_UNKNOWN;
                 if (e.len == 1) return e[0];
                 return c.store.unionOf(e) catch e[0];
@@ -2124,7 +2213,7 @@ pub const LintContext = struct {
             .union_t => {
                 var buf: [16]tymod.TypeId = undefined;
                 var n: usize = 0;
-                for (c.store.idsOf(t.list_data)) |m| {
+                for (self.kept(c.store.idsOf(t.list_data))) |m| {
                     const elem = self.typeIdIterableElement(m);
                     if (elem.eq(tymod.ID_UNKNOWN)) return tymod.ID_UNKNOWN;
                     if (n >= buf.len) return tymod.ID_UNKNOWN;
@@ -2136,7 +2225,7 @@ pub const LintContext = struct {
                 return c.store.unionOf(buf[0..n]) catch buf[0];
             },
             .type_ref => {
-                const args = c.store.idsOf(t.list_data);
+                const args = self.kept(c.store.idsOf(t.list_data));
                 // Single-arg iterable forms: yield args[0].
                 const single_arg = [_][]const u8{
                     "Iterable",          "IterableIterator",
@@ -2186,7 +2275,7 @@ pub const LintContext = struct {
         if (self.typeIdIsFunction(id)) return true;
         // Union: any member callable.
         if (t.kind == .union_t or t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdIsCallable(m)) return true;
             }
             return false;
@@ -2217,7 +2306,7 @@ pub const LintContext = struct {
     /// isn't a declared type in this file.
     pub fn resolveDeclaredTypeByName(self: *const LintContext, name: []const u8) ?tymod.TypeId {
         const c = self.ensureChecker() orelse return null;
-        return c.resolveDeclaredTypePub(name);
+        return self.handedOut(c.resolveDeclaredTypePub(name) orelse return null);
     }
 
     /// For a type-alias or interface name declared in this file,
@@ -2268,13 +2357,13 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return false;
         const t = c.store.get(id);
         if (t.kind == .object_t) {
-            for (c.store.propsOf(t.object_props)) |p| {
+            for (self.kept(c.store.propsOf(t.object_props))) |p| {
                 if (std.mem.eql(u8, p.name, prop)) return true;
             }
             return false;
         }
         if (t.kind == .union_t or t.kind == .intersection_t) {
-            for (c.store.idsOf(t.list_data)) |m| {
+            for (self.kept(c.store.idsOf(t.list_data))) |m| {
                 if (self.typeIdHasProperty(m, prop)) return true;
             }
             return false;
@@ -2302,7 +2391,7 @@ pub const LintContext = struct {
     /// check typeNodeIsAny separately when both should fire.
     pub fn typeNodeIsFunction(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isFunctionRef(&c.store, c.typeOf(n));
+        return tymod.isFunctionRef(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type at this node is the TS "error type"
@@ -2310,13 +2399,13 @@ pub const LintContext = struct {
     /// when a reference doesn't resolve to a declared type name.
     pub fn typeNodeIsError(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isError(&c.store, c.typeOf(n));
+        return tymod.isError(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type at this node is `Promise<T>` (any T).
     pub fn typeNodeIsPromise(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return typeIdIsPromiseRefHelper(&c.store, c.typeOf(n));
+        return typeIdIsPromiseRefHelper(&c.store, self.typeAt(c, n));
     }
 
     /// True when the inferred type is `Promise<T>` and T contains `any`.
@@ -2325,11 +2414,14 @@ pub const LintContext = struct {
     /// caller is expected to await.
     pub fn typeNodeIsPromiseOfAny(self: *const LintContext, n: NodeIndex) bool {
         const c = self.ensureChecker() orelse return false;
-        return tymod.isPromiseOfAny(&c.store, c.typeOf(n));
+        const id = self.typeAt(c, n);
+        self.searched(id);
+        return tymod.isPromiseOfAny(&c.store, id);
     }
 
     pub fn typeIdIsPromiseOfAny(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return false;
+        self.searched(id);
         return tymod.isPromiseOfAny(&c.store, id);
     }
 
@@ -2337,6 +2429,7 @@ pub const LintContext = struct {
     /// `ReadonlyArray<any>`.  Matches TSe's `isTypeAnyArrayType`.
     pub fn typeIdIsAnyArray(self: *const LintContext, id: tymod.TypeId) bool {
         const c = self.ensureChecker() orelse return false;
+        self.searched(id);
         return tymod.isAnyArray(&c.store, id);
     }
 
@@ -2360,7 +2453,7 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return 0;
         const t = c.store.get(id);
         if (t.kind != .tuple_t) return 0;
-        return c.store.idsOf(t.list_data).len;
+        return self.kept(c.store.idsOf(t.list_data)).len;
     }
 
     /// For a tuple_t type, return the element type at position `idx`.
@@ -2370,7 +2463,7 @@ pub const LintContext = struct {
     pub fn typeIdTupleElementAt(self: *const LintContext, id: tymod.TypeId, idx: usize) tymod.TypeId {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
         const t = c.store.get(id);
-        const elems = c.store.idsOf(t.list_data);
+        const elems = self.kept(c.store.idsOf(t.list_data));
         switch (t.kind) {
             .tuple_t => return if (idx < elems.len) elems[idx] else tymod.ID_UNKNOWN,
             .array_t, .readonly_array_t => return if (elems.len > 0) elems[0] else tymod.ID_UNKNOWN,
@@ -2386,8 +2479,8 @@ pub const LintContext = struct {
         const c = self.ensureChecker() orelse return tymod.ID_UNKNOWN;
         const t = c.store.get(id);
         if (t.kind != .object_t) return tymod.ID_UNKNOWN;
-        for (c.store.propsOf(t.object_props)) |p| {
-            if (std.mem.eql(u8, p.name, name)) return p.type_id;
+        for (self.kept(c.store.propsOf(t.object_props))) |p| {
+            if (std.mem.eql(u8, p.name, name)) return self.handedOut(p.type_id);
         }
         return tymod.ID_UNKNOWN;
     }
@@ -2408,7 +2501,7 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         if (t.kind == .null_t) return true;
         if (t.kind == .union_t) {
-            for (c.store.idsOf(t.list_data)) |m| if (self.typeIdContainsNull(m)) return true;
+            for (self.kept(c.store.idsOf(t.list_data))) |m| if (self.typeIdContainsNull(m)) return true;
         }
         return false;
     }
@@ -2420,7 +2513,7 @@ pub const LintContext = struct {
         const t = c.store.get(id);
         if (t.kind == .undefined_t or t.kind == .void_t) return true;
         if (t.kind == .union_t) {
-            for (c.store.idsOf(t.list_data)) |m| if (self.typeIdContainsUndefined(m)) return true;
+            for (self.kept(c.store.idsOf(t.list_data))) |m| if (self.typeIdContainsUndefined(m)) return true;
         }
         return false;
     }
@@ -2460,13 +2553,13 @@ pub const LintContext = struct {
                 return false;
             },
             .union_t => {
-                const members = c.store.idsOf(t.list_data);
+                const members = self.kept(c.store.idsOf(t.list_data));
                 if (members.len == 0) return false;
                 for (members) |m| if (!self.typeIdIsAlwaysTruthy(m)) return false;
                 return true;
             },
             .intersection_t => {
-                for (c.store.idsOf(t.list_data)) |m| if (self.typeIdIsAlwaysTruthy(m)) return true;
+                for (self.kept(c.store.idsOf(t.list_data))) |m| if (self.typeIdIsAlwaysTruthy(m)) return true;
                 return false;
             },
             else => return false,
@@ -2489,7 +2582,7 @@ pub const LintContext = struct {
                 return true;
             },
             .union_t => {
-                const members = c.store.idsOf(t.list_data);
+                const members = self.kept(c.store.idsOf(t.list_data));
                 if (members.len == 0) return false;
                 for (members) |m| if (!self.typeIdIsAlwaysFalsy(m)) return false;
                 return true;
@@ -2510,11 +2603,11 @@ pub const LintContext = struct {
         const s = c.store.get(src_id);
         const tt = c.store.get(target);
         if (s.kind == .union_t) {
-            for (c.store.idsOf(s.list_data)) |m| if (!self.typeIdIsAssignableTo(m, target)) return false;
+            for (self.kept(c.store.idsOf(s.list_data))) |m| if (!self.typeIdIsAssignableTo(m, target)) return false;
             return true;
         }
         if (tt.kind == .union_t) {
-            for (c.store.idsOf(tt.list_data)) |m| if (self.typeIdIsAssignableTo(src_id, m)) return true;
+            for (self.kept(c.store.idsOf(tt.list_data))) |m| if (self.typeIdIsAssignableTo(src_id, m)) return true;
             return false;
         }
         if (s.kind == .string_literal and tt.kind == .string) return true;
@@ -9183,6 +9276,7 @@ pub const LintContext = struct {
     // ── Reporting ─────────────────────────────────────────
 
     pub fn report(self: *const LintContext, node_idx: NodeIndex) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = self.nodeSpan(node_idx),
@@ -9197,6 +9291,7 @@ pub const LintContext = struct {
         node_idx: NodeIndex,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = self.nodeSpan(node_idx),
@@ -9206,6 +9301,7 @@ pub const LintContext = struct {
     }
 
     pub fn reportSpan(self: *const LintContext, span: Span) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = span,
@@ -9218,6 +9314,7 @@ pub const LintContext = struct {
         span: Span,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.append(self.allocator, .{
             .rule_index = self.current_rule_index,
             .span = span,
@@ -9236,6 +9333,7 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportWithMessageId(node_idx, message_id);
@@ -9256,6 +9354,7 @@ pub const LintContext = struct {
         message_id: []const u8,
         data: []const MessageDataEntry,
     ) void {
+        if (self.silenced()) return;
         self.diagnostics.ensureUnusedCapacity(self.allocator, 1) catch return;
         const data_copy = self.dupeMessageData(data) orelse {
             self.reportSpanWithMessageId(span, message_id);
@@ -9289,6 +9388,7 @@ pub const LintContext = struct {
     /// Report a diagnostic with an autofix.
     /// `fix_span` is the source range to replace; `fix_text` is the replacement string.
     pub fn reportWithFix(self: *const LintContext, node_idx: NodeIndex, fix_span: Span, fix_text: []const u8) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             // On allocation failure fall back to reporting without a fix.
             self.report(node_idx);
@@ -9304,6 +9404,7 @@ pub const LintContext = struct {
 
     /// Report a span-level diagnostic with an autofix.
     pub fn reportSpanWithFix(self: *const LintContext, diag_span: Span, fix_span: Span, fix_text: []const u8) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             self.reportSpan(diag_span);
             return;
@@ -9324,6 +9425,7 @@ pub const LintContext = struct {
         fix_text: []const u8,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             self.reportWithMessageId(node_idx, message_id);
             return;
@@ -13488,6 +13590,7 @@ pub const LintContext = struct {
     }
 
     fn reportRegExpMessage(self: *const LintContext, node: NodeIndex, msg: []const u8) void {
+        if (self.silenced()) return;
         const data = [_]MessageDataEntry{ .{ .key = "message", .val = msg } };
         // The default nodeSpan for call_expr / new_expr can return an
         // under-counted end when args contain string literals with `)` /
@@ -14085,6 +14188,7 @@ pub const LintContext = struct {
         fix_text: []const u8,
         message_id: []const u8,
     ) void {
+        if (self.silenced()) return;
         const text_copy = self.allocator.dupe(u8, fix_text) catch {
             self.reportSpanWithMessageId(diag_span, message_id);
             return;
@@ -14146,6 +14250,7 @@ pub const LintContext = struct {
         data: ?[]const MessageDataEntry,
         suggestions: []const SuggestionInput,
     ) void {
+        if (self.silenced()) return;
         var sugg_slice: ?[]const Suggestion = null;
         if (suggestions.len > 0) {
             const owned = self.allocator.alloc(Suggestion, suggestions.len) catch null;

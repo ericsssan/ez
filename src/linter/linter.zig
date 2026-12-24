@@ -147,6 +147,25 @@ const symbol_fns: [registry.count]?*const SymbolFn = blk: {
     break :blk arr;
 };
 
+/// Drops what the last rule call was given.
+inline fn startRule(ctx: *const LintContext) void {
+    if (ctx.cannot_tell) |flag| flag.* = false;
+    if (ctx.slices) |arena| _ = arena.reset(.retain_capacity);
+}
+
+/// A node-phase rule call. Rules are only called through this and
+/// `runSymbolRule`: what one call was given does not silence the next.
+inline fn runNodeRule(ctx: *const LintContext, rule_idx: usize, node: NodeIndex) void {
+    startRule(ctx);
+    run_fns[rule_idx](node, ctx);
+}
+
+/// A symbol-phase rule call; see `runNodeRule`.
+inline fn runSymbolRule(ctx: *const LintContext, fn_ptr: *const SymbolFn) void {
+    startRule(ctx);
+    fn_ptr(ctx);
+}
+
 const needs_semantic_flags: [registry.count]bool = blk: {
     @setEvalBranchQuota(10_000);
     var arr: [registry.count]bool = undefined;
@@ -286,6 +305,9 @@ pub fn lintWithPath(
     // Lazily-initialized TS type checker.  Only allocated when a
     // type-aware rule (no-unsafe-*, etc.) actually queries types.
     var checker_storage: ?@import("ez_checker").Checker = null;
+    var cannot_tell = false;
+    var slices = std.heap.ArenaAllocator.init(allocator);
+    defer slices.deinit();
     defer if (checker_storage) |*c| c.deinit();
 
     // Per-lint-call module cache for cross-file type resolution.
@@ -306,6 +328,8 @@ pub fn lintWithPath(
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,
+        .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
+        .slices = &slices,
         .file_path = file_path,
         .module_resolver = if (mc_storage) |*mc| mc.asModuleResolver() else null,
         .parent_indices_override = if (parent_override) |p| p else null,
@@ -333,7 +357,7 @@ pub fn lintWithPath(
                 ctx.rule_options = if (config) |cfg| cfg.rule_options[rule_idx] else null;
                 ctx.rule_options2 = if (config) |cfg| cfg.rule_options2[rule_idx] else null;
                 ctx.rule_options_all = if (config) |cfg| cfg.rule_options_all[rule_idx] else null;
-                run_fns[rule_idx](idx, &ctx);
+                runNodeRule(&ctx, rule_idx, idx);
             }
         }
         ctx.severity_override = null;
@@ -355,7 +379,7 @@ pub fn lintWithPath(
             ctx.current_rule_index = @intCast(rule_idx);
             ctx.rule_options = if (config) |cfg| cfg.rule_options[rule_idx] else null;
             ctx.rule_options_all = if (config) |cfg| cfg.rule_options_all[rule_idx] else null;
-            fn_ptr(&ctx);
+            runSymbolRule(&ctx, fn_ptr);
         }
     }
     ctx.severity_override = null;
@@ -363,6 +387,13 @@ pub fn lintWithPath(
     ctx.rule_options_all = null;
 
     return diagnostics.toOwnedSlice(allocator);
+}
+
+fn hasConditionalType(tree: *const Ast) bool {
+    for (0..tree.nodes.len) |i| {
+        if (tree.nodeTag(NodeIndex.fromInt(@intCast(i))) == .ts_conditional_type) return true;
+    }
+    return false;
 }
 
 /// Run one symbol-phase rule in isolation, bypassing the inline_globals
@@ -404,7 +435,7 @@ pub fn lintSymbolRuleOnly(
     };
     ctx.severity_override = .@"error";
     ctx.current_rule_index = @intCast(rule_idx);
-    fn_ptr(&ctx);
+    runSymbolRule(&ctx, fn_ptr);
 
     return diagnostics.toOwnedSlice(allocator);
 }
@@ -480,6 +511,9 @@ pub fn lintRulesByName(
     }
 
     var checker_storage: ?@import("ez_checker").Checker = null;
+    var cannot_tell = false;
+    var slices = std.heap.ArenaAllocator.init(allocator);
+    defer slices.deinit();
     defer if (checker_storage) |*c| c.deinit();
 
     var ctx = LintContext{
@@ -494,6 +528,8 @@ pub fn lintRulesByName(
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,
+        .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
+        .slices = &slices,
         .parent_indices_override = if (parent_override2) |p| p else null,
     };
 
@@ -512,7 +548,7 @@ pub fn lintRulesByName(
             ctx.current_rule_index = @intCast(rule_idx);
             ctx.rule_options = null;
             ctx.rule_options2 = null;
-            run_fns[rule_idx](idx, &ctx);
+            runNodeRule(&ctx, rule_idx, idx);
         }
     }
     ctx.severity_override = null;
@@ -525,7 +561,7 @@ pub fn lintRulesByName(
         ctx.severity_override = .@"error";
         ctx.current_rule_index = @intCast(rule_idx);
         ctx.rule_options = null;
-        fn_ptr(&ctx);
+        runSymbolRule(&ctx, fn_ptr);
     }
     ctx.severity_override = null;
 
