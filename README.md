@@ -35,7 +35,7 @@ that runs ESLint plugin rules on ez's AST.
   build. The npm tarball includes in-package CLI entrypoints and runtime JS
   modules, but needs a matching native binding supplied manually (see below).
   Platform binary distribution is tracked in #32.
-- CI builds and tests on Linux and macOS only. Windows is not tested.
+- CI builds and tests on Linux only; macOS is not run in CI. Windows is not tested.
 
 ## Build
 
