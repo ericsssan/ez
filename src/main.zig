@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     const project_flag = "--unused-exports";
@@ -345,7 +345,7 @@ pub fn main(init: std.process.Init) !void {
         var lex = try Lexer.tokenizeWithOptions(allocator, source, parse_options.language, parse_options.is_module);
         defer lex.deinit(allocator);
 
-        var tree = try parser.Parser.parseWithOptions(allocator, source, lex.tokens.slice(), parse_options);
+        var tree = try parseSource(allocator, source, lex.tokens.slice(), parse_options);
         defer tree.deinit(allocator);
 
         const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -438,7 +438,7 @@ fn lintSingleFile(
     defer lex_result.deinit(allocator);
     var tokens = lex_result.tokens;
 
-    var tree = try parser.Parser.parseWithOptions(allocator, source, tokens.slice(), parse_options);
+    var tree = try parseSource(allocator, source, tokens.slice(), parse_options);
     defer tree.deinit(allocator);
 
     const line_starts = try parser.span.computeLineStarts(allocator, source);
@@ -504,6 +504,7 @@ const json_diag = @import("cli/json_diag.zig");
 const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
 const parseOptionsForFile = @import("cli/file_discovery.zig").parseOptionsForFile;
+const parseSource = @import("cli/file_discovery.zig").parseSource;
 const isTokenChar = Token.isIdentChar;
 const Config = linter_root.config.Config;
 const ConfigResolver = linter_root.config_resolver.ConfigResolver;

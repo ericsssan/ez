@@ -51,7 +51,7 @@ const FileResult = @import("parallel.zig").FileResult;
 const Io = std.Io;
 const parser_root = @import("es_parser");
 const Lexer = parser_root.Lexer;
-const Parser = parser_root.Parser;
+const parseSource = @import("file_discovery.zig").parseSource;
 const Ast = parser_root.ast.Ast;
 const Language = parser_root.token.Language;
 const semantic_mod = parser_root.semantic;
@@ -233,7 +233,7 @@ fn handlePhase2Parse(ctx: *PoolCtx, file_idx: u32) void {
         return;
     };
 
-    state.tree = Parser.parseWithOptions(arena, state.source, state.lex_result.?.tokens.slice(), parse_options) catch {
+    state.tree = parseSource(arena, state.source, state.lex_result.?.tokens.slice(), parse_options) catch {
         state.failure_msg = "parsing failed";
         ctx.queue.push(.sem_and_rules, file_idx);
         return;

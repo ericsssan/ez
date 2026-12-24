@@ -59,6 +59,7 @@ EOF
 
 bash "$SCRIPT_DIR/lint_exit.sh"
 bash "$SCRIPT_DIR/commonjs_return.sh"
+bash "$SCRIPT_DIR/source_type.sh"
 bash "$SCRIPT_DIR/unused_exports.sh"
 
 echo "E2E CLI tests"

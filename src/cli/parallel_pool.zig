@@ -4,7 +4,7 @@
 //!
 //! Workers spawned once. Big files routed through `lintOneFile3Stage`, which
 //! internally spawns 3 fresh threads (lex/parse/sem) per file. Eliminates the
-//! idle-worker tail of the old AIO hybrid but still pays per-file spawn cost
+//! idle-worker tail of the old hybrid but still pays per-file spawn cost
 //! on large batches (~1 000 spawn/joins/s at 250 files/s).
 //!
 //! ## Phase 2 (`lintFilesPooledV2`)
@@ -27,7 +27,7 @@ const ParallelRunner = @import("parallel.zig").ParallelRunner;
 
 const parser_root  = @import("es_parser");
 const Lexer        = parser_root.Lexer;
-const Parser       = @import("es_parser").Parser;
+const parseSource  = @import("file_discovery.zig").parseSource;
 const Language     = parser_root.token.Language;
 const AstType      = parser_root.ast.Ast;
 const TokenList    = AstType.TokenList;
@@ -35,93 +35,6 @@ const event_resolver = parser_root.event_resolver;
 
 /// Files >this byte count get the staged lex/parse/sem pipeline.
 const BIG_FILE_THRESHOLD: u64 = 500 * 1024;
-
-// ── POSIX AIO (big-file prefetch) ────────────────────────────────────────────
-
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
-const SIGEV_NONE: c_int = 0;
-
-const aiocb = extern struct {
-    aio_fildes: c_int,
-    aio_offset: i64,
-    aio_buf: ?*anyopaque,
-    aio_nbytes: usize,
-    aio_reqprio: c_int,
-    aio_sigevent: extern struct {
-        sigev_notify: c_int,
-        sigev_signo: c_int,
-        sigev_value: extern union { sival_int: c_int, sival_ptr: ?*anyopaque },
-        sigev_notify_function: ?*const fn (?*anyopaque) callconv(.c) void,
-        sigev_notify_attributes: ?*anyopaque,
-    },
-    aio_lio_opcode: c_int,
-};
-
-extern "c" fn aio_read(cb: *aiocb) c_int;
-extern "c" fn aio_error(cb: *const aiocb) c_int;
-extern "c" fn aio_return(cb: *aiocb) isize;
-extern "c" fn aio_suspend(list: [*]const ?*const aiocb, nent: c_int, timeout: ?*const std.posix.timespec) c_int;
-
-/// Per-big-file prefetch: source read is submitted before workers start,
-/// so workers call aio_suspend on an already-in-flight read.
-const PrefetchHandle = struct {
-    cb: aiocb = std.mem.zeroes(aiocb),
-    fd: c_int = -1,
-    buf: []u8 = &.{},
-    submitted: bool = false,
-};
-
-/// Open path and submit aio_read non-blocking into *ph (must be heap-stable).
-/// ph.cb must not move after this returns — the kernel holds &ph.cb until complete.
-fn submitPrefetch(ph: *PrefetchHandle, alloc: std.mem.Allocator, path: []const u8) void {
-    ph.* = .{};
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= path_buf.len) return;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-    ph.fd = std.posix.openatZ(AT_FDCWD, path_z, .{ .ACCMODE = .RDONLY }, 0) catch return;
-    const size = stat_size.fdSize(ph.fd) orelse 0;
-    if (size == 0 or size > MAX_FILE_SIZE) {
-        _ = std.c.close(ph.fd); ph.fd = -1; return;
-    }
-    ph.buf = alloc.alloc(u8, @intCast(size)) catch {
-        _ = std.c.close(ph.fd); ph.fd = -1; return;
-    };
-    ph.cb = std.mem.zeroes(aiocb);
-    ph.cb.aio_fildes = ph.fd;
-    ph.cb.aio_offset = 0;
-    ph.cb.aio_buf = ph.buf.ptr;
-    ph.cb.aio_nbytes = ph.buf.len;
-    ph.cb.aio_sigevent.sigev_notify = SIGEV_NONE;
-    if (aio_read(&ph.cb) != 0) {
-        alloc.free(ph.buf); ph.buf = &.{};
-        _ = std.c.close(ph.fd); ph.fd = -1;
-        return;
-    }
-    ph.submitted = true;
-}
-
-/// Wait for the prefetch to complete. Returns source slice (backed by ph.buf) or null.
-/// Closes fd. On success ph.buf must be freed by caller after use. On failure already freed.
-fn completePrefetch(alloc: std.mem.Allocator, ph: *PrefetchHandle) ?[]const u8 {
-    defer {
-        if (ph.fd >= 0) { _ = std.c.close(ph.fd); ph.fd = -1; }
-    }
-    if (!ph.submitted) {
-        if (ph.buf.len > 0) { alloc.free(ph.buf); ph.buf = &.{}; }
-        return null;
-    }
-    const ptrs: [1]?*const aiocb = .{&ph.cb};
-    _ = aio_suspend(@ptrCast(&ptrs), 1, null);
-    const err = aio_error(&ph.cb);
-    const bytes = aio_return(&ph.cb);
-    if (err != 0 or bytes <= 0) {
-        alloc.free(ph.buf); ph.buf = &.{};
-        return null;
-    }
-    return ph.buf[0..@intCast(bytes)];
-}
 
 pub const Work = union(enum) {
     small_file: u32,
@@ -234,7 +147,6 @@ const PoolCtx = struct {
     queue: *Queue,
     small_files: []const []const u8,
     big_files: []const []const u8,
-    prefetches: []PrefetchHandle,
 };
 
 fn workerLoop(ctx: *PoolCtx) void {
@@ -247,12 +159,7 @@ fn workerLoop(ctx: *PoolCtx) void {
                 _ = arena_impl.reset(.retain_capacity);
             },
             .big_lex, .big_parse, .big_sem => unreachable, // Phase 2 only
-            .big_file => |idx| {
-                const ph = &ctx.prefetches[idx];
-                const source = completePrefetch(ctx.runner.allocator, ph);
-                ctx.runner.lintOneFile3Stage(ctx.io, ctx.big_files[idx], source);
-                if (ph.buf.len > 0) { ctx.runner.allocator.free(ph.buf); ph.buf = &.{}; }
-            },
+            .big_file => |idx| ctx.runner.lintOneFile3Stage(ctx.io, ctx.big_files[idx], null),
         }
     }
 }
@@ -299,28 +206,6 @@ pub fn lintFilesPooled(self: *ParallelRunner, io: Io, files: []const []const u8)
 
     try self.results.ensureTotalCapacity(self.allocator, self.results.items.len + files.len);
 
-    // Submit aio_read for all big files before workers start — by the time a
-    // worker picks up a big_file item the read has been in flight for the full
-    // queue-drain + thread-spawn period (~several ms), so aio_suspend returns
-    // almost immediately rather than blocking for the full read latency.
-    const prefetches = try self.allocator.alloc(PrefetchHandle, big.items.len);
-    defer {
-        // Clean up any entries not collected by workers (shouldn't happen
-        // in normal operation, but guards against early-exit paths).
-        for (prefetches) |*ph| {
-            if (ph.submitted and ph.fd >= 0) {
-                const ptrs: [1]?*const aiocb = .{&ph.cb};
-                _ = aio_suspend(@ptrCast(&ptrs), 1, null);
-                _ = aio_error(&ph.cb);
-                _ = aio_return(&ph.cb);
-            }
-            if (ph.fd >= 0) { _ = std.c.close(ph.fd); }
-            if (ph.buf.len > 0) self.allocator.free(ph.buf);
-        }
-        self.allocator.free(prefetches);
-    }
-    for (big.items, prefetches) |path, *ph| submitPrefetch(ph, self.allocator, path);
-
     // Build the queue. Big files first so they start ASAP.
     var queue = try Queue.init(self.allocator, files.len);
     defer queue.deinit(self.allocator);
@@ -333,7 +218,6 @@ pub fn lintFilesPooled(self: *ParallelRunner, io: Io, files: []const []const u8)
         .queue = &queue,
         .small_files = small_files,
         .big_files = big.items,
-        .prefetches = prefetches,
     };
 
     // Spawn N-1 worker threads + use calling thread.
@@ -369,10 +253,7 @@ const BigFileState = struct {
     arena_parse: std.heap.ArenaAllocator,
     arena_sem:   std.heap.ArenaAllocator,
 
-    /// Submitted by lintFilesPooledV2 before workers spawn; consumed by
-    /// handleBigLex.  Backing buffer (prefetch.buf) lives in self.allocator
-    /// and outlives parse + sem (token slices reference it).
-    prefetch:   PrefetchHandle = .{},
+    /// Read by handleBigLex into arena_parse.
     source:     []const u8     = &.{},
     max_toks:   u32            = 0,
     tokens_buf: TokenList      = .{},
@@ -438,14 +319,14 @@ fn generalWorkerLoop(ctx: *PoolCtxV2) void {
     }
 }
 
-/// Completes the prefetched source read, allocates the token buffer, pushes
+/// Reads the source, allocates the token buffer, pushes
 /// big_parse + big_sem (so they can start spinning immediately), then runs
 /// the lexer.  Sets lex_failed on any error so downstream stages emit a
 /// proper result and the pool's completed-counter still advances.
 fn handleBigLex(ctx: *PoolCtxV2, idx: u32) void {
     const state = ctx.big_states[idx];
 
-    state.source = completePrefetch(ctx.runner.allocator, &state.prefetch) orelse {
+    state.source = ParallelRunner.readFull(state.arena_parse.allocator(), state.file_path) orelse {
         state.lex_failed.store(true, .release);
         state.lex_done.store(true, .release);
         ctx.gen_queue.pushConcurrent(.{ .big_parse = idx });
@@ -506,7 +387,7 @@ fn handleBigParse(ctx: *PoolCtxV2, idx: u32) void {
         return;
     }
 
-    const tree = Parser.parseWithOptions(
+    const tree = parseSource(
         state.arena_parse.allocator(), state.source, state.tokens_buf.slice(),
         ctx.runner.parseOptions(state.file_path),
     ) catch {
@@ -526,7 +407,6 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     defer {
         state.arena_parse.deinit();
         state.arena_sem.deinit();
-        if (state.prefetch.buf.len > 0) ctx.runner.allocator.free(state.prefetch.buf);
         ctx.runner.allocator.destroy(state);
     }
 
@@ -613,9 +493,6 @@ pub fn lintFilesPooledV2(self: *ParallelRunner, io: Io, files: []const []const u
         big_states[i] = s;
     }
 
-    // Submit aio_read for every big file BEFORE workers start.
-    for (big_states) |s| submitPrefetch(&s.prefetch, self.allocator, s.file_path);
-
     // Two queues:
     //   lex_queue is single-producer (filled here, never appended).  Lex workers
     //   exit when it drains.
@@ -678,8 +555,6 @@ pub fn lintFilesPooledV2(self: *ParallelRunner, io: Io, files: []const []const u
     for (lex_threads_buf[0..lex_spawned]) |th| th.join();
     for (gen_threads_buf[0..gen_spawned]) |th| th.join();
 }
-
-const AT_FDCWD = std.posix.AT.FDCWD;
 
 /// Single-syscall stat helper. Mirrors the one in parallel.zig.
 fn statSizeFast(path: []const u8) u64 {
