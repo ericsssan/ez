@@ -161,6 +161,55 @@ test "inline disable: inside string is not a directive" {
     try testing.expect(hasRule(diags, "no-debugger"));
 }
 
+// ── ESLint comment directives ────────────────────────────────
+
+fn countDebugger(source: []const u8) !usize {
+    const diags = try lintWithInlineDisables(source);
+    defer linter.freeDiagnostics(testing.allocator, diags);
+    var count: usize = 0;
+    for (diags) |d| {
+        if (std.mem.eql(u8, linter.rule_names[d.rule_index], "no-debugger")) count += 1;
+    }
+    return count;
+}
+
+test "eslint comments: next line and same line" {
+    try testing.expectEqual(@as(usize, 1), try countDebugger(
+        \\// eslint-disable-next-line no-debugger
+        \\debugger;
+        \\debugger;
+    ));
+    try testing.expectEqual(@as(usize, 1), try countDebugger(
+        \\debugger; // eslint-disable-line
+        \\debugger;
+    ));
+}
+
+test "eslint comments: disable and enable range" {
+    try testing.expectEqual(@as(usize, 2), try countDebugger(
+        \\debugger; /* eslint-disable no-debugger */
+        \\debugger;
+        \\/* eslint-enable */
+        \\debugger;
+    ));
+}
+
+test "eslint comments: rule configuration" {
+    try testing.expectEqual(@as(usize, 0), try countDebugger(
+        \\debugger;
+        \\/* eslint no-debugger: off */
+    ));
+
+    const diags = try lintWithInlineDisables("/* eslint no-debugger: error */\ndebugger;");
+    defer linter.freeDiagnostics(testing.allocator, diags);
+    for (diags) |d| {
+        if (std.mem.eql(u8, linter.rule_names[d.rule_index], "no-debugger")) {
+            return testing.expectEqual(.@"error", d.severity);
+        }
+    }
+    return error.MissingDiagnostic;
+}
+
 // ── Config + inline disable combined ─────────────────────────
 
 test "config off overrides everything" {
