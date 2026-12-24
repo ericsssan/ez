@@ -55,6 +55,7 @@ const parseSource = @import("file_discovery.zig").parseSource;
 const Ast = parser_root.ast.Ast;
 const Language = parser_root.token.Language;
 const semantic_mod = parser_root.semantic;
+const type_refs = @import("../type_refs.zig");
 const linter_mod = @import("../linter/linter.zig");
 const InlineDisables = @import("../linter/inline_disable.zig").InlineDisables;
 const LintDiagnostic = parser_root.diagnostic.Diagnostic;
@@ -282,6 +283,13 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
         }
     else
         semantic_mod.SemanticResult.initEmpty(arena);
+    type_refs.rebind(arena, &tree, &sem_result) catch {
+        ctx.runner.appendResult(.{
+            .file_path = state.file_path, .output = "",
+            .error_count = 1, .warning_count = 0, .had_error = true,
+        });
+        return;
+    };
 
     if (ctx.runner.bench_skip_lint) {
         ctx.runner.appendResult(.{

@@ -20,6 +20,7 @@ const parser_mod = @import("es_parser");
 const traversal_builder = @import("cli/traversal_builder.zig");
 const semantic_mod = @import("es_parser").semantic;
 const event_resolver = @import("es_parser").event_resolver;
+const type_refs = @import("type_refs.zig");
 const js_buffer = @import("js_buffer.zig");
 const token_mod = @import("es_parser").token;
 const linter_mod = @import("linter/linter.zig");
@@ -110,6 +111,7 @@ pub fn parseToBuffer(
     // Worth a focused bisect in event_resolver.zig when someone has time.
     const er_opts = event_resolver.Options{ .globals = "" };
     var sem = try event_resolver.resolveFull(sem_arena.allocator(), &tree, tree.scope_events, er_opts);
+    try type_refs.rebind(sem_arena.allocator(), &tree, &sem);
     semantic_mod.computeLoopBodyExitabilityPub(&tree, sem.loop_exit_reachable, sem.node_reachable);
 
     // ── Native rules (opt-in) ──

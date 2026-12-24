@@ -84,6 +84,9 @@ fn isSentinelTag(tag: Node.Tag) bool {
         .generator_fn_decl, .generator_fn_expr,
         .async_generator_fn_decl, .async_generator_fn_expr,
         .arrow_fn, .async_arrow_fn,
+        // A method is a function too.
+        .method_def, .getter_def, .setter_def,
+        .computed_method_def, .computed_getter_def, .computed_setter_def,
         .class_decl, .class_expr,
         .import_decl, .export_named, .export_named_from,
         => true,

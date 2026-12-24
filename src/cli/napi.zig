@@ -12,6 +12,7 @@ const parent_builder = @import("es_parser").parent_builder;
 const traversal_builder = @import("traversal_builder.zig");
 const semantic_mod = @import("es_parser").semantic;
 const event_resolver = @import("es_parser").event_resolver;
+const type_refs = @import("../type_refs.zig");
 const type_ffi = @import("type_ffi.zig");
 const Language = parser.token.Language;
 const linter_root = @import("../linter/root.zig");
@@ -137,6 +138,11 @@ fn streamSemEntry(ctx: *StreamSemCtx) void {
         ctx.err = e;
         // Main spin-waits on analyzer_done; release it (sem_result_ptr stays
         // null, so main skips its writeCfgGraph).
+        if (ctx.analyzer_done) |a| a.store(true, .release);
+        return;
+    };
+    type_refs.rebind(ctx.arena_alloc, ctx.ast_view, &sem_result) catch |e| {
+        ctx.err = e;
         if (ctx.analyzer_done) |a| a.store(true, .release);
         return;
     };
@@ -686,6 +692,7 @@ fn parseImpl(
         const er_opts = event_resolver.Options{ .globals = globals };
         if (event_resolver.resolveFull(sem_arena_ptr.allocator(), &tree, tree.scope_events, er_opts)) |sem_result| {
             var sem = sem_result;
+            type_refs.rebind(sem_arena_ptr.allocator(), &tree, &sem) catch return 0;
             semantic_mod.computeLoopBodyExitabilityPub(&tree, sem.loop_exit_reachable, sem.node_reachable);
             if (js_buffer.writeSemanticData(buf_ptr, &backing, &sem, @intCast(tree.nodes.len), tree.nodes.items(.tag), traversal.parents, 0, null, 0, null, null, null, null)) |off| {
                 semantic_data_offset = off;
@@ -700,6 +707,7 @@ fn parseImpl(
     } else if (!stream_sem_handled) {
         if (semantic_mod.SemanticAnalyzer.analyzeWithGlobals(sem_arena_ptr.allocator(), &tree, globals)) |sem_result| {
             var sem = sem_result;
+            type_refs.rebind(sem_arena_ptr.allocator(), &tree, &sem) catch return 0;
             if (js_buffer.writeSemanticData(buf_ptr, &backing, &sem, @intCast(tree.nodes.len), tree.nodes.items(.tag), traversal.parents, 0, null, 0, null, null, null, null)) |off| {
                 semantic_data_offset = off;
             } else |_| {}
@@ -1235,6 +1243,7 @@ fn parseAndLintImpl(
         .build_parents = true,
     })) |sr| {
         sem_result_opt = sr;
+        type_refs.rebind(sem_arena.allocator(), &tree, &sem_result_opt.?) catch return 0;
         if (js_buffer.writeSemanticData(buf_ptr, &backing, &sem_result_opt.?, @intCast(tree.nodes.len), tree.nodes.items(.tag), traversal.parents, 0, null, 0, null, null, null, null)) |off| {
             semantic_data_offset = off;
         } else |_| {}
@@ -1757,6 +1766,7 @@ fn lintImpl(
         })
     else
         semantic_mod.SemanticResult.initEmpty(arena);
+    try type_refs.rebind(arena, &tree, &sem_result);
     const raw_diagnostics = try linter_mod.lintWithPath(arena, &tree, &sem_result, config, language, file_path);
     const diagnostics = filterDiagsByDisables(arena, raw_diagnostics, source) catch raw_diagnostics;
 

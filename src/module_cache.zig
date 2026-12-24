@@ -14,6 +14,7 @@ const Language = parser_pkg.token.Language;
 const Lexer = parser_pkg.Lexer;
 const Parser = parser_pkg.Parser;
 const SemanticAnalyzer = parser_pkg.semantic.SemanticAnalyzer;
+const type_refs = @import("type_refs.zig");
 const SemanticResult = parser_pkg.semantic.SemanticResult;
 const ez_checker = @import("ez_checker");
 const Checker = ez_checker.Checker;
@@ -121,6 +122,12 @@ pub const ModuleCache = struct {
             return null;
         };
         errdefer sem.deinit(self.gpa);
+        type_refs.rebind(self.gpa, &tree, &sem) catch {
+            sem.deinit(self.gpa);
+            tree.deinit(self.gpa);
+            self.gpa.free(source);
+            return null;
+        };
 
         // Allocate the heap slot FIRST so ast/semantic live at stable addresses,
         // then init the Checker with pointers into mod.* (not into stack vars).

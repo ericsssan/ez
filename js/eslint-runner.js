@@ -661,6 +661,9 @@ const _SCOPE_CREATING_TYPES = new Set([
   'ArrowFunctionExpression', 'ClassDeclaration', 'ClassExpression',
   'BlockStatement', 'SwitchStatement',
   'ForStatement', 'ForInStatement', 'ForOfStatement', 'TSEnumDeclaration',
+  // Signatures declare their parameters. typescript-eslint's no-unused-vars finds them this way.
+  'TSFunctionType', 'TSConstructorType', 'TSMethodSignature', 'TSCallSignatureDeclaration',
+  'TSConstructSignatureDeclaration', 'TSDeclareFunction',
 ]);
 
 // Apply JSON schema `default` values to rule options.
@@ -1463,20 +1466,6 @@ const _varProto = {
         }
         this._synthRefs = null;
       }
-      // Param type annotation synth refs: type_read refs in a constructor/function
-      // parameter type annotation that Zig attributed to the parameter itself should
-      // also appear in the outer import's references (TypeScript resolves these in
-      // the enclosing scope, not the function scope).
-      const synthParamAnnotRefs = sc._paramTypeAnnotSynthRefs?.get(this._symId);
-      if (synthParamAnnotRefs) {
-        for (const {refId, fromScopeId} of synthParamAnnotRefs) {
-          const r = sc._buildReference(refId);
-          const fixedRef = Object.assign(Object.create(Object.getPrototypeOf(r)), r);
-          fixedRef.resolved = this;
-          fixedRef.from = sc._buildScope(fromScopeId);
-          refs.push(fixedRef);
-        }
-      }
       // JSX pragma extra refs (e.g. `React` in TSX files with JSX elements).
       const extras = this._synthExtraRefs;
       if (extras) {
@@ -1596,8 +1585,7 @@ const _scopeProto = {
     const rt = _activeBuilder._buildScopeRefsAndThrough(this._scopeId, this, cs);
     this._refs = rt[0];
     this._throughResolved = rt[1];
-    this._throughUnresolved = this._kind === 2 || this._kind === 11
-      ? _withoutUnboundParams(rt[2], this.block) : rt[2];
+    this._throughUnresolved = rt[2];
     this._through = null; // lazy-concat on first `.through` access
     // FEN-ref population that used to live here (manual push of body-local
     // refs whose name matches the FE name onto a synthetic fenVar) is now
@@ -1662,29 +1650,33 @@ Object.defineProperties(_scopeProto, {
 });
 
 /**
- * The references that are not to a parameter like `a` in `{ a = 1 }`, for which
- * es-parser has no binding, except in function declarations. Without this they
- * would look like undefined globals. Types of the same name stay. It can go
- * once ez uses an es-parser with these bindings (es-parser #144).
+ * In ESTree the name in `typeof a` is a child of the TSTypeQuery. ez has a
+ * TSTypeReference between them.
  */
-function _withoutUnboundParams(refs, fn) {
-  if (refs.length === 0 || !fn?.params?.length) return refs;
-  let names = null;
-  const visit = pattern => {
-    switch (pattern?.type) {
-      case "AssignmentPattern": return visit(pattern.left);
-      case "RestElement": return visit(pattern.argument);
-      case "ArrayPattern": return pattern.elements.forEach(visit);
-      case "ObjectPattern":
-        for (const property of pattern.properties) {
-          if (property.type !== "Property") visit(property);
-          else if (property.shorthand && property.value?.type === "AssignmentPattern") (names ??= new Set()).add(property.value.left.name);
-          else visit(property.value);
-        }
-    }
-  };
-  fn.params.forEach(visit);
-  return names === null ? refs : refs.filter(ref => ref.isTypeReference || !names.has(ref.identifier?.name));
+function _asTypeQueryName(node) {
+  let name = node;
+  while (name.parent?.type === 'TSQualifiedName') name = name.parent;
+  const query = name.parent?.type === 'TSTypeReference' ? name.parent.parent : null;
+  if (query?.type !== 'TSTypeQuery') return node;
+  const withParent = (child, parent) => Object.defineProperty(child, 'parent', { value: parent, configurable: true, writable: true });
+  return withParent(node, name === node ? query : withParent(name, query));
+}
+
+/**
+ * ez lists the parameters of a signature like `x: (v: string) => void` with
+ * the variables of the function around it. ESLint does not.
+ */
+function _withoutSignatureParams(node, variables) {
+  if (!node.type?.includes('Function')) return variables;
+  return variables.filter(v => {
+    const block = v.defs[0]?.type === 'Parameter' ? v.scope?.block : null;
+    return block?.type !== 'TSFunctionType' && block?.type !== 'TSConstructorType' || block._i === node._i;
+  });
+}
+
+/** A type reference never means a parameter. `typeof a` already points at its own. */
+function _canMean(ref, variable) {
+  return !(ref.isTypeReference && variable.defs[0]?.type === 'Parameter');
 }
 
 const _fenScopeProto = {
@@ -2788,6 +2780,11 @@ class SourceCode {
     if (!ast._nodeScopeIds || !node) return this._stubScope();
     // Ensure global scope + builtin resolution is done on first access.
     if (!this._globalScope) this._precomputeScopes();
+    // The value of a method can have no index; the parser's scope is found through its parent.
+    if (node.type === 'FunctionExpression' && node._i === undefined && node.parent?._i !== undefined) {
+      const own = this.getScope(node.parent);
+      if (own.block === node) return own;
+    }
     const nodeIdx = (node._i !== undefined && node._i !== null) ? node._i : -1;
     // For Program node in script mode, return the module scope (scope 1) not global (scope 0).
     // The Zig analyzer always creates a module-like scope for top-level decls, even in script mode.
@@ -3049,8 +3046,7 @@ class SourceCode {
 
   /**
    * In `function b() { var b; b; }` es-parser resolves the references in the body
-   * to the function's name. Move them to the `var`. Those in the parameters stay,
-   * unless the local is a parameter itself.
+   * to the function's name. Move them to the `var`. Those in the parameters stay.
    */
   _moveReferencesToLocalVars() {
     const ast = this._ast;
@@ -3070,7 +3066,6 @@ class SourceCode {
       const localId = this._symIdInScopes(ast._symName(nameId), nameId, fnScopeId, bodyScopeId);
       if (localId === NONE) continue;
       const isToLocal = refId => {
-        if (kinds[localId] === BK_PARAMETER) return true;
         let scopeId = ast._refScopeIds[refId];
         while (scopeId !== NONE && scopeId !== fnScopeId && scopeId !== bodyScopeId) scopeId = ast._scopeParents[scopeId];
         return scopeId === bodyScopeId;
@@ -3775,7 +3770,7 @@ class SourceCode {
           if (ref.identifier?.type === 'PrivateIdentifier') { throughUnresolved.push(ref); continue; }
           const name = ref.identifier?.name;
           const variable = name ? set.get(name) : undefined;
-          if (variable) {
+          if (variable && _canMean(ref, variable)) {
             if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
             ref.resolved = variable;
           } else if (ref.resolved === null) {
@@ -3801,7 +3796,7 @@ class SourceCode {
           if (ref.identifier?.type === 'PrivateIdentifier') { throughUnresolved.push(ref); continue; }
           const name = ref.identifier?.name;
           const variable = name ? set.get(name) : undefined;
-          if (variable) {
+          if (variable && _canMean(ref, variable)) {
             if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
             ref.resolved = variable;
           } else {
@@ -3821,7 +3816,7 @@ class SourceCode {
         const ref = throughUnresolved[k];
         const name = ref.identifier?.name;
         const variable = name ? set.get(name) : undefined;
-        if (variable) {
+        if (variable && _canMean(ref, variable)) {
           if (ref.resolved === null) { variable.references.push(ref); resolvedHere.add(variable); }
           ref.resolved = variable;
           throughUnresolved.splice(k, 1);
@@ -4002,61 +3997,7 @@ class SourceCode {
       }
     }
 
-    // (2) Parameter type annotation synth refs.
-    // TypeScript resolves parameter type annotations in the enclosing scope, not
-    // the function scope. Zig resolves them to the parameter (same scope), causing
-    // FN for rules like consistent-type-imports. Build a map of outer-symId →
-    // [{refId, fromScopeId}] for supplemental refs to add to the outer variable.
-    {
-      const refKinds = ast._refKinds;
-      const refSymIds = ast._refSymbolIds;
-      const refScopeIds = ast._refScopeIds;
-      const symKinds = ast._symKinds;
-      const symScopeIds = ast._symScopeIds;
-      const scopeParents = ast._scopeParents;
-      const scopeBindStart = ast._scopeBindStart;
-      const scopeBindCount = ast._scopeBindCount;
-      const scopeSymIds = ast._scopeSymIds;
-      if (refKinds && refSymIds && refScopeIds && symKinds && symScopeIds &&
-          scopeParents && scopeBindStart && scopeBindCount && scopeSymIds) {
-        const NONE32 = 0xFFFFFFFF;
-        const paramTypeAnnotRefs = new Map();
-        for (let refId = 0; refId < refKinds.length; refId++) {
-          if (refKinds[refId] !== 5 /* type_read */) continue;
-          const symId = refSymIds[refId];
-          if (symId === NONE32) continue;
-          if (symKinds[symId] !== BK_PARAMETER) continue;
-          const paramScopeId = symScopeIds[symId];
-          if (paramScopeId === NONE32) continue;
-          const refScopeId = refScopeIds[refId];
-          if (refScopeId !== paramScopeId) continue;
-          // type_read ref from within the same scope as the parameter.
-          // Find the nearest outer binding with the same name.
-          const paramName = ast._symName(symId);
-          if (!paramName) continue;
-          let searchScopeId = scopeParents[paramScopeId];
-          let foundSymId = NONE32;
-          while (searchScopeId !== NONE32 && searchScopeId !== undefined) {
-            const bStart = scopeBindStart[searchScopeId];
-            const bCount = scopeBindCount[searchScopeId];
-            for (let bi = bStart; bi < bStart + bCount; bi++) {
-              const cSym = scopeSymIds[bi];
-              if (ast._symName(cSym) === paramName) { foundSymId = cSym; break; }
-            }
-            if (foundSymId !== NONE32) break;
-            searchScopeId = scopeParents[searchScopeId];
-          }
-          if (foundSymId !== NONE32) {
-            let list = paramTypeAnnotRefs.get(foundSymId);
-            if (!list) { list = []; paramTypeAnnotRefs.set(foundSymId, list); }
-            list.push({ refId, fromScopeId: searchScopeId });
-          }
-        }
-        this._paramTypeAnnotSynthRefs = paramTypeAnnotRefs.size > 0 ? paramTypeAnnotRefs : null;
-      }
-    }
-
-    // (3) JSX pragma synthetic value reference.
+    // (2) JSX pragma synthetic value reference.
     // @typescript-eslint/scope-manager creates a value reference to the JSX pragma
     // ('React' by default) whenever a JSX element is encountered. This prevents
     // consistent-type-imports from falsely flagging `import React from 'react'`
@@ -4276,6 +4217,10 @@ class SourceCode {
     // referenceContainsTypeQuery walks node.parent recursively; a null parent causes a crash.
     // Non-root identifiers with NONE parent data are malformed and should be skipped.
     if (refNode !== null && refNode.parent === null) refNode = null;
+    // typescript-eslint's no-unused-vars does not count `typeof a` as a use of `a`.
+    if (refNode !== null && kind === 5 && symId !== NONE32 && ast._symKinds[symId] === BK_PARAMETER) {
+      refNode = _asTypeQueryName(refNode);
+    }
 
     // Use thin variable for resolved to avoid recursive buildVariable→buildReference cycles.
     const resolved = symId !== NONE32 ? this._buildVariable(symId) : null;
@@ -4632,7 +4577,7 @@ class SourceCode {
       }
       const cached = cache.get(idx);
       if (cached !== undefined) return cached;
-      const result = this._computeDeclaredVariables(node);
+      const result = _withoutSignatureParams(node, this._computeDeclaredVariables(node));
       cache.set(idx, result);
       return result;
     }
@@ -5306,6 +5251,15 @@ class SourceCode {
         // Rules like consistent-function-scoping rely on this to return null for
         // function body blocks (causing the rule to skip those cases).
         if (!node) return null;
+        // The scope of a method without a body has the method as its block.
+        if (node.type === 'TSEmptyBodyFunctionExpression') {
+          const member = node.parent;
+          if (member?._i === undefined) return null;
+          const scope = sc.getScope(member);
+          const own = [scope, ...scope.childScopes].find(s => s.type === 'function' && s.block?._i === member._i);
+          // As in ESLint, `block` is the function, whose `params` rules read.
+          return own ? new Proxy(own, { get: (t, k) => k === 'block' ? node : Reflect.get(t, k) }) : null;
+        }
         if (!_SCOPE_CREATING_TYPES.has(node.type)) return null;
         // Synthetic FunctionExpression (method/getter/setter .value) has no _i when the
         // rule has no FunctionExpression visitor (invokeMethodFnHandlers only sets _i when
@@ -7116,6 +7070,11 @@ function _fingerprintSubtree(nodeTags, pd, nodeCount, rootIdx) {
 
 // ── Rule Query Optimizer: early exit for file-level rules ───────
 //
+/** The rest of a fused list, still in the order of `_sortByDependency`. */
+function _inSameOrder(items) {
+  return { items, length: items.length, _fused: true };
+}
+
 // Rules that only register Program or Program:exit handlers don't need
 // DFS traversal at all. Extract them and run them directly.
 
@@ -7164,7 +7123,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagEnterHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
+      tagEnterHandlers[programTag] = keep.length === 1 ? keep : _inSameOrder(keep);
     }
   }
 
@@ -7181,7 +7140,7 @@ function _extractFileLevelRules(visitorMap, tagNames, tagCount, tagEnterHandlers
     }
     if (keep.length === 0) tagExitHandlers[programTag] = null;
     else if (keep.length !== items.length) {
-      tagExitHandlers[programTag] = keep.length === 1 ? keep : _fuseHandlers(keep);
+      tagExitHandlers[programTag] = keep.length === 1 ? keep : _inSameOrder(keep);
     }
   }
 
@@ -8990,6 +8949,22 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
   const _cfgSubtreeBits      = _cfgHasPhaseCsr ? _cfgGraph._cfgSubtreeBits      : null;
   let _cfgCurrentCp = null;
   const _cfgCpStack = [];
+  let _cfgDeferred = null;
+  // The computed key whose method's code path has not started yet.
+  let _cfgKey = -1, _cfgKeyLeft = false, _cfgKeyStart = null;
+
+  /**
+   * ESLint starts the code path of a method after its computed key, which
+   * belongs to the code around it. Returns whether this is such a method.
+   */
+  function _deferCfgStart(nodeIdx) {
+    const tag = nodeTags[nodeIdx];
+    if (tag !== T.computed_method_def && tag !== T.computed_getter_def && tag !== T.computed_setter_def) return false;
+    _cfgKey = nodeView(ast, nodeIdx).key?._i ?? -1;
+    if (_cfgKey < 0) return false;
+    _cfgKeyStart = nodeIdx;
+    return true;
+  }
 
   function _fireCfgEvents(nodeIdx, phase) {
     if (!_cfgHasPhaseCsr) return;
@@ -8999,84 +8974,112 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
     const starts = phase === 3 ? _cfgAfterEnterStarts : phase === 2 ? _cfgPostStarts : phase === 1 ? _cfgExitStarts : _cfgEnterStarts;
     const start = starts[nodeIdx];
     const end = starts[nodeIdx + 1];
-    if (start === end) return; // node has no events at THIS phase
+    const deferred = phase === 2 && _cfgDeferred?.nodeIdx === nodeIdx ? _cfgDeferred : null;
+    if (start === end && deferred === null) return; // node has no events at THIS phase
     const data = phase === 3 ? _cfgAfterEnterData : phase === 2 ? _cfgPostData : phase === 1 ? _cfgExitData : _cfgEnterData;
     const node = nodeView(ast, nodeIdx);
+    // A function that ends a branch, as in `a ? () => 0 : b`, also carries the
+    // events with which the outer code path moves on, but its own code path only
+    // ends after them, in the next phase. ESLint ends it first.
+    const ending = phase === 1 ? _codePathEndingAfter(nodeIdx) : null;
+    let later = null;
     for (let k = start; k < end; k++) {
-      const base = k * 3;
-      const evType = data[base], d1 = data[base + 1], d2 = data[base + 2];
-      switch (evType) {
-        case 0: { // CODEPATH_START
-          const cp = _cfgGraph.codepath(d1);
-          if (cp) {
-            _cfgCpStack.push(_cfgCurrentCp); _cfgCurrentCp = cp;
-            cp.currentSegments = [cp.initialSegment];
-            if (_cpStartH) {
-              const nt = node.type;
-              let cpNode = (nt === 'MethodDefinition' || nt === 'Property') ? (node.value || node) : node;
-              // When globalReturn=true, Zig emits a synthetic function code path on the
-              // Program node (the top-level globalReturn wrapper). ESLint does not emit this.
-              // Rules like no-invalid-this call isDefaultThisBinding(cpNode, ...) which accesses
-              // cpNode.parent.type — throws for null parent (root node). Wrap the node so parent
-              // returns a safe synthetic ancestor (Program-level expression statement) so
-              // isDefaultThisBinding falls through to `default: return true` without crashing.
-              if (nodeIdx === 0 && cp.origin === 'function' && context.sourceCode._globalReturn) {
-                const _synthParent = { type: 'ExpressionStatement', parent: null };
-                cpNode = Object.create(cpNode);
-                Object.defineProperty(cpNode, 'parent', { value: _synthParent, configurable: true });
-              }
-              const hn = _cpStartH.length;
-              let h = 0;
-              try {
-                for (; h < hn; h++) _cpStartH[h]._state.inner(cp, cpNode);
-              } catch (e) {
-                context._reports.push({ ruleId: _cpStartH[h].ruleId, message: `Plugin error: ${e.message}` });
-                for (let k = h + 1; k < hn; k++) {
-                  try { _cpStartH[k]._state.inner(cp, cpNode); }
-                  catch (e2) { context._reports.push({ ruleId: _cpStartH[k].ruleId, message: `Plugin error: ${e2.message}` }); }
-                }
+      const type = data[k * 3];
+      if (ending !== null && type >= 2 && type <= 5 && !_cfgGraph.segment(data[k * 3 + 1])?.id.startsWith(`${ending.id}_`)) {
+        (later ??= []).push(k);
+      } else {
+        _fireCfgEvent(node, data, k);
+      }
+    }
+    if (later !== null) _cfgDeferred = { nodeIdx, data, events: later };
+    if (deferred !== null) {
+      _cfgDeferred = null;
+      for (const k of deferred.events) _fireCfgEvent(node, deferred.data, k);
+    }
+  }
+
+  function _codePathEndingAfter(nodeIdx) {
+    for (let k = _cfgPostStarts[nodeIdx]; k < _cfgPostStarts[nodeIdx + 1]; k++) {
+      if (_cfgPostData[k * 3] === 1 /* CODEPATH_END */) return _cfgGraph.codepath(_cfgPostData[k * 3 + 1]) ?? null;
+    }
+    return null;
+  }
+
+  function _fireCfgEvent(node, data, k) {
+    const base = k * 3;
+    const evType = data[base], d1 = data[base + 1], d2 = data[base + 2];
+    const nodeIdx = node._i;
+    switch (evType) {
+      case 0: { // CODEPATH_START
+        const cp = _cfgGraph.codepath(d1);
+        if (cp) {
+          _cfgCpStack.push(_cfgCurrentCp); _cfgCurrentCp = cp;
+          cp.currentSegments = [cp.initialSegment];
+          if (_cpStartH) {
+            const nt = node.type;
+            let cpNode = (nt === 'MethodDefinition' || nt === 'Property') ? (node.value || node) : node;
+            // When globalReturn=true, Zig emits a synthetic function code path on the
+            // Program node (the top-level globalReturn wrapper). ESLint does not emit this.
+            // Rules like no-invalid-this call isDefaultThisBinding(cpNode, ...) which accesses
+            // cpNode.parent.type — throws for null parent (root node). Wrap the node so parent
+            // returns a safe synthetic ancestor (Program-level expression statement) so
+            // isDefaultThisBinding falls through to `default: return true` without crashing.
+            if (nodeIdx === 0 && cp.origin === 'function' && context.sourceCode._globalReturn) {
+              const _synthParent = { type: 'ExpressionStatement', parent: null };
+              cpNode = Object.create(cpNode);
+              Object.defineProperty(cpNode, 'parent', { value: _synthParent, configurable: true });
+            }
+            const hn = _cpStartH.length;
+            let h = 0;
+            try {
+              for (; h < hn; h++) _cpStartH[h]._state.inner(cp, cpNode);
+            } catch (e) {
+              context._reports.push({ ruleId: _cpStartH[h].ruleId, message: `Plugin error: ${e.message}` });
+              for (let k = h + 1; k < hn; k++) {
+                try { _cpStartH[k]._state.inner(cp, cpNode); }
+                catch (e2) { context._reports.push({ ruleId: _cpStartH[k].ruleId, message: `Plugin error: ${e2.message}` }); }
               }
             }
           }
-          break;
         }
-        case 1: { // CODEPATH_END
-          const cp = _cfgGraph.codepath(d1);
-          if (cp) {
-            if (_cpEndH) {
-              const nt = node.type;
-              const cpNode = (nt === 'MethodDefinition' || nt === 'Property') ? (node.value || node) : node;
-              const hn = _cpEndH.length;
-              let h = 0;
-              try {
-                for (; h < hn; h++) _cpEndH[h]._state.inner(cp, cpNode);
-              } catch (e) {
-                context._reports.push({ ruleId: _cpEndH[h].ruleId, message: `Plugin error: ${e.message}` });
-                for (let k = h + 1; k < hn; k++) {
-                  try { _cpEndH[k]._state.inner(cp, cpNode); }
-                  catch (e2) { context._reports.push({ ruleId: _cpEndH[k].ruleId, message: `Plugin error: ${e2.message}` }); }
-                }
+        break;
+      }
+      case 1: { // CODEPATH_END
+        const cp = _cfgGraph.codepath(d1);
+        if (cp) {
+          if (_cpEndH) {
+            const nt = node.type;
+            const cpNode = (nt === 'MethodDefinition' || nt === 'Property') ? (node.value || node) : node;
+            const hn = _cpEndH.length;
+            let h = 0;
+            try {
+              for (; h < hn; h++) _cpEndH[h]._state.inner(cp, cpNode);
+            } catch (e) {
+              context._reports.push({ ruleId: _cpEndH[h].ruleId, message: `Plugin error: ${e.message}` });
+              for (let k = h + 1; k < hn; k++) {
+                try { _cpEndH[k]._state.inner(cp, cpNode); }
+                catch (e2) { context._reports.push({ ruleId: _cpEndH[k].ruleId, message: `Plugin error: ${e2.message}` }); }
               }
             }
-            _cfgCurrentCp = _cfgCpStack.pop() || null;
           }
-          break;
+          _cfgCurrentCp = _cfgCpStack.pop() || null;
         }
-        case 2: { const seg = _cfgGraph.segment(d1); if (seg) { if (_cfgCurrentCp) _cfgCurrentCp.currentSegments = [seg]; if (_segStartH) _dispatchSeg(_segStartH, seg, node); } break; }
-        case 3: { const seg = _cfgGraph.segment(d1); if (seg && _segEndH) _dispatchSeg(_segEndH, seg, node); break; }
-        case 4: { const seg = _cfgGraph.segment(d1); if (seg) { if (_cfgCurrentCp) _cfgCurrentCp.currentSegments = [seg]; if (_unreachStartH) _dispatchSeg(_unreachStartH, seg, node); } break; }
-        case 5: { const seg = _cfgGraph.segment(d1); if (seg && _unreachEndH) _dispatchSeg(_unreachEndH, seg, node); break; }
-        case 6: {
-          const fromSeg = _cfgGraph.segment(d1), toSeg = _cfgGraph.segment(d2);
-          if (fromSeg && toSeg) {
-            if (!toSeg.prevSegments.includes(fromSeg)) toSeg.prevSegments.push(fromSeg);
-            if (!toSeg.allPrevSegments.includes(fromSeg)) toSeg.allPrevSegments.push(fromSeg);
-            if (!fromSeg.nextSegments.includes(toSeg)) fromSeg.nextSegments.push(toSeg);
-            if (!fromSeg.allNextSegments.includes(toSeg)) fromSeg.allNextSegments.push(toSeg);
-            if (fromSeg.reachable) _dispatchSegLoop(fromSeg, toSeg, node);
-          }
-          break;
+        break;
+      }
+      case 2: { const seg = _cfgGraph.segment(d1); if (seg) { if (_cfgCurrentCp) _cfgCurrentCp.currentSegments = [seg]; if (_segStartH) _dispatchSeg(_segStartH, seg, node); } break; }
+      case 3: { const seg = _cfgGraph.segment(d1); if (seg && _segEndH) _dispatchSeg(_segEndH, seg, node); break; }
+      case 4: { const seg = _cfgGraph.segment(d1); if (seg) { if (_cfgCurrentCp) _cfgCurrentCp.currentSegments = [seg]; if (_unreachStartH) _dispatchSeg(_unreachStartH, seg, node); } break; }
+      case 5: { const seg = _cfgGraph.segment(d1); if (seg && _unreachEndH) _dispatchSeg(_unreachEndH, seg, node); break; }
+      case 6: {
+        const fromSeg = _cfgGraph.segment(d1), toSeg = _cfgGraph.segment(d2);
+        if (fromSeg && toSeg) {
+          if (!toSeg.prevSegments.includes(fromSeg)) toSeg.prevSegments.push(fromSeg);
+          if (!toSeg.allPrevSegments.includes(fromSeg)) toSeg.allPrevSegments.push(fromSeg);
+          if (!fromSeg.nextSegments.includes(toSeg)) fromSeg.nextSegments.push(toSeg);
+          if (!fromSeg.allNextSegments.includes(toSeg)) fromSeg.allNextSegments.push(toSeg);
+          if (fromSeg.reachable) _dispatchSegLoop(fromSeg, toSeg, node);
         }
+        break;
       }
     }
   }
@@ -9586,6 +9589,11 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
   for (let i = 0; i < dfsCount; i++) {
     if (skipSet._allSkipped) break; // direct field access skips getter dispatch
     const ev = dfsEvents[i];
+    if (_cfgKey >= 0) {
+      // The event after the key's exit, so its exit handlers have run.
+      if (_cfgKeyLeft) { _cfgKey = -1; _cfgKeyLeft = false; _fireCfgEvents(_cfgKeyStart, 0); }
+      else if (ev === ~_cfgKey) _cfgKeyLeft = true;
+    }
     if (ev >= 0) {
       // Enter event
       const idx = ev;
@@ -9617,7 +9625,7 @@ function walkNodes(ast, visitorMapResult, context, tagNames, plugins) {
         }
       }
 
-      if (_cfgNodeBits !== null && _cfgNodeBits[idx]) _fireCfgEvents(idx, 0);
+      if (_cfgNodeBits !== null && _cfgNodeBits[idx] && !_deferCfgStart(idx)) _fireCfgEvents(idx, 0);
       // ESLint fires CSS selector handlers (e.g. `:statement`) BEFORE type-specific handlers
       // (e.g. `BlockStatement`). This matches ESLint's NodeEventGenerator behavior where all
       // pseudo-class selectors are evaluated before direct-type dispatches for the same node.

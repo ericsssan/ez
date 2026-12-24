@@ -17,6 +17,7 @@ const Ast = parser.ast.Ast;
 const Lexer = parser.Lexer;
 const Parser = parser.Parser;
 const semantic = parser.semantic;
+const type_refs = @import("../type_refs.zig");
 const Language = parser.token.Language;
 const checker_mod = @import("ez_checker");
 const tymod = checker_mod.types;
@@ -132,6 +133,7 @@ fn openImpl(source_ptr: [*]const u8, source_len: u32, lang_val: u8, source_flags
     ctx.sem = try semantic.SemanticAnalyzer.analyzeWithOptions(a, &ctx.ast, .{
         .is_module = mod, .globals = &.{}, .build_parents = true,
     });
+    try type_refs.rebind(a, &ctx.ast, &ctx.sem);
     ctx.checker = try Checker.init(a, &ctx.ast, &ctx.sem, .{});
     return registerCtx(ctx);
 }
