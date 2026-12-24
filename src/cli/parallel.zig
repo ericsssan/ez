@@ -1205,6 +1205,7 @@ pub const ParallelRunner = struct {
             lex_result.comment_starts,
             lex_result.comment_ends,
             lex_result.comment_kinds,
+            &tree,
         ) catch InlineDisables.empty();
         const diagnostics = linter_mod.filterByInlineDisables(arena, raw_diagnostics, &disables, line_starts, source) catch raw_diagnostics;
 
