@@ -24,10 +24,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - In TypeScript modules, `delete x`, and `yield`, `let`, `static`, `implements`
   and `interface` as binding names, fail to parse. So does `await` as a
   variable, parameter, function or `catch` binding name (`var { await } = o;`,
-  `function await() {}`, `let await = 1;`, `catch (await)`), and in `.d.ts`
-  files also in `var o = { await };` and as an `await:` label.
+  `function await() {}`, `let await = 1;`, `catch (await)`), as do
+  `var o = { await };` and an `await:` label.
 - The native CLI writes stdout as a stream, so appending with `>>` keeps earlier
   output (#116).
+- The native CLI honours ESLint's comment directives: `eslint-disable`,
+  `eslint-enable`, `eslint-disable-line`, `eslint-disable-next-line` and
+  `/* eslint rule: off */`. Rule options in such a comment are ignored, and
+  there is no `noInlineConfig` (#117).
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).
