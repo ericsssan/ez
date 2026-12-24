@@ -16,6 +16,7 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Fixed the end position of an export list.
 - `@typescript-eslint/no-unsafe-declaration-merging` no longer hangs on some
   files with `export {}` or another `export { … }` list (#115).
 - The native CLI now parses `.js`, `.jsx`, `.ts` and `.tsx` as modules unless

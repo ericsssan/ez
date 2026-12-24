@@ -5703,11 +5703,13 @@ pub const LintContext = struct {
         }
         // export default <expr|fn|class> / export <decl> — lhs holds the
         // wrapped declaration/expression; recurse so the parent export
-        // node ends past the wrapped construct's `}` / `;`.
+        // node ends past the wrapped construct's `}` / `;`.  In an
+        // `export { … }` list, lhs/rhs are an extra_data range instead.
         if (tag == .export_default_expr or tag == .export_default_fn
             or tag == .export_default_class or tag == .export_named) {
             const data = self.nodeData(index);
-            if (data.lhs != .none) {
+            const is_list = tag == .export_named and data.rhs != .none;
+            if (!is_list and data.lhs != .none) {
                 const inner_span = self.nodeSpan(data.lhs);
                 if (inner_span.end > end) end = inner_span.end;
             }
