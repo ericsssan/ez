@@ -1040,6 +1040,20 @@ test "no rule reports more for an unexpanded conditional type than for its resul
     defer arena.deinit();
     const allocator = arena.allocator();
 
+    // Lines after the functions that do not depend on any of `types`. The file
+    // then ends on a value of such a type.
+    const unrelated =
+        \\const k = 1;
+        \\k = 2;
+        \\missing();
+        \\debugger;
+        \\if (k == 1) {}
+        \\declare const raw: any;
+        \\const b: string = raw;
+        \\
+    ;
+    var unrelated_line: usize = 0;
+
     // The same lines twice: column 0 of `types`, then column 1.
     var sources: [2][]const u8 = undefined;
     var reports: [2][]const LintDiagnostic = undefined;
@@ -1069,6 +1083,13 @@ test "no rule reports more for an unexpanded conditional type than for its resul
                 }
             }
         }
+        unrelated_line = std.mem.count(u8, source.items, "\n");
+        try source.appendSlice(allocator, unrelated);
+        try source.appendSlice(allocator, try std.fmt.allocPrint(
+            allocator,
+            "declare const last: {s};\nif (last) {{}}\n",
+            .{types[0][side]},
+        ));
         sources[side] = source.items;
         var lex = try Lexer.tokenizeWithLanguage(allocator, source.items, .ts);
         var tree = try Parser.parseWithLanguage(allocator, source.items, lex.tokens.slice(), .ts, false);
@@ -1096,6 +1117,24 @@ test "no rule reports more for an unexpanded conditional type than for its resul
         extra += 1;
     }
     try testing.expectEqual(@as(usize, 0), extra);
+
+    var found: std.AutoHashMapUnmanaged(struct { usize, u16 }, void) = .empty;
+    for (reports[0]) |d| {
+        try found.put(allocator, .{ Line.number(sources[0], d.span.start), d.rule_index }, {});
+    }
+    var checked: usize = 0;
+    var lost: usize = 0;
+    for (reports[1]) |d| {
+        const line = Line.number(sources[1], d.span.start);
+        if (line < unrelated_line or line >= unrelated_line + std.mem.count(u8, unrelated, "\n")) continue;
+        checked += 1;
+        if (found.contains(.{ line, d.rule_index })) continue;
+        std.debug.print("lost {s} on line {d}\n", .{ linter.rule_names[d.rule_index], line - unrelated_line + 1 });
+        lost += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), lost);
+    // no-const-assign, no-undef, no-debugger and others are among them.
+    try testing.expect(checked >= 5);
 }
 
 test "a conditional type does not silence reports that do not depend on it" {
@@ -1420,12 +1459,14 @@ test "fixture: clean code" {
 }
 
 test "a conditional type read by one rule does not silence a later whole-file rule" {
-    // The last node is the one of unknown type.
+    // The last node read by a rule is the one of unknown type.
     const source =
-        \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
-        \\const indirect = eval;
-        \\declare const x: Unwrap<Promise<string>>;
-        \\x;
+        \\type Elem<T> = T extends (infer U)[] ? Elem<U> : T;
+        \\declare const s: Elem<string[]>;
+        \\const k = 1;
+        \\k = 2;
+        \\missing();
+        \\if (s) {}
     ;
     // An arena, so the test need not free the tree.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1436,7 +1477,43 @@ test "a conditional type read by one rule does not silence a later whole-file ru
     var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
     var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
     const all = try linter.lint(allocator, &tree, &sem, null, .ts);
-    try testing.expectEqual(@as(usize, 1), countRule(all, "no-eval"));
-    const named = try linter.lintRulesByName(allocator, &tree, &sem, .ts, &.{ "no-floating-promises", "no-eval" });
-    try testing.expectEqual(@as(usize, 1), countRule(named, "no-eval"));
+    const named = try linter.lintRulesByName(allocator, &tree, &sem, .ts, &.{
+        "strict-boolean-expressions",
+        "no-const-assign",
+        "no-undef",
+    });
+    for ([_][]const LintDiagnostic{ all, named }) |diags| {
+        try testing.expectEqual(@as(usize, 1), countRule(diags, "no-const-assign"));
+        // `missing`, and the `U` of `infer U`.
+        try testing.expectEqual(@as(usize, 2), countRule(diags, "no-undef"));
+    }
+}
+
+test "type member lists stay valid while a rule asks for more types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Enough distinct types for the checker's lists to grow while rules walk them.
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(allocator, "type U<T> = T extends Promise<infer V> ? U<V> : T;\n");
+    for (0..200) |i| {
+        try source.appendSlice(allocator, try std.fmt.allocPrint(allocator,
+            \\function f{d}(a: U<Promise<string>> | {{ a{d}: 1 }}, b: (U<Promise<string>> | {{ b{d}: 1 }})[], c: U<Promise<string>> & {{ c{d}: 1 }}, d: [U<Promise<string>>, {{ d{d}: 1 }}] | {{ e{d}: 1 }}) {{
+            \\  `${{a}}${{b}}${{c}}${{d}}`; a + ""; b + ""; c + ""; d + ""; String(a); String(b); String(c); String(d); b.join();
+            \\}}
+            \\
+        , .{ i, i, i, i, i, i }));
+    }
+
+    try source.appendSlice(allocator, "function g(o: { a: 1 }) { `${o}`; }\n");
+
+    var lex = try Lexer.tokenizeWithLanguage(allocator, source.items, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source.items, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    // An allocator that unmaps what is freed, so that a list read after it moved
+    // is caught. Not `testing.allocator`, which also fails on the checker's leaks.
+    var debug: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const diags = try linter.lintRulesByName(debug.allocator(), &tree, &sem, .ts, &.{"no-base-to-string"});
+    try testing.expectEqual(@as(usize, 1), countRule(diags, "no-base-to-string"));
 }
