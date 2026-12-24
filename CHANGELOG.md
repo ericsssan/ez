@@ -16,6 +16,11 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Linting a file with a recursive conditional type that expands through other
+  generic types now finishes (#127).
+- `restrict-template-expressions`, `restrict-plus-operands` and
+  `no-base-to-string` treat a conditional alias reference that the type checker
+  leaves unexpanded as `any`.
 - Fixed the end position of an export list.
 - `@typescript-eslint/no-unsafe-declaration-merging` no longer hangs on some
   files with `export {}` or another `export { … }` list (#115).

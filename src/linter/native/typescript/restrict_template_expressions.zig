@@ -309,6 +309,7 @@ fn singleAllowed(id: TypeId, kind: tymod.TypeKind, opts: Options, ctx: *const Li
             break :blk true;
         },
         .type_ref => blk: {
+            if (ctx.typeIdIsConditionalAliasRef(id)) break :blk opts.allow_any;
             const name = ctx.typeIdRefName(id);
             if (std.mem.eql(u8, name, "RegExp")) break :blk opts.allow_regexp;
             if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {

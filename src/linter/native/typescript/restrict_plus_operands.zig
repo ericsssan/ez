@@ -152,7 +152,7 @@ fn classify(id: TypeId, opts: Options, out: *Family, depth: u32, ctx: *const Lin
         out.invalid = true;
         return;
     }
-    if (id.eq(tymod.ID_ANY)) {
+    if (id.eq(tymod.ID_ANY) or ctx.typeIdIsConditionalAliasRef(id)) {
         if (!opts.allow_any) {
             out.invalid = true;
             return;

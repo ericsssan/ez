@@ -972,6 +972,58 @@ test "no-unsafe-call" {
     });
 }
 
+test "recursive conditional alias through library generics is linted" {
+    // https://github.com/ericsssan/ez/issues/127
+    const source =
+        \\type D<T> = T extends O<infer S> ? n.O<{ [K in keyof S]: n.P<D<S[K]>> }> : T;
+        \\function f<T>(x: unknown): D<T> { return x as D<T>; }
+    ;
+    // An arena, because ez-checker does not free every type name it builds.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var lex = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    const diags = try linter.lint(allocator, &tree, &sem, null, .ts);
+    try testing.expectEqual(@as(usize, 1), countRule(diags, "no-unsafe-type-assertion"));
+}
+
+test "unexpanded conditional alias references are treated like any" {
+    const source =
+        \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
+        \\declare const x: Unwrap<Promise<Promise<string>>>;
+        \\declare const y: Unwrap<Promise<Promise<Promise<Promise<Promise<number>>>>>>;
+        \\`${x}`;
+        \\x + "";
+        \\String(x);
+        \\`${y}`;
+        \\type A<T> = Unwrap<Promise<T>>;
+        \\declare const a: A<string>;
+        \\declare const u: Unwrap<Promise<Promise<string>>> | number;
+        \\declare const i: Unwrap<Promise<Promise<string>>> & { tag: 1 };
+        \\`${a} ${u} ${i}`;
+        \\a + u;
+        \\u + "";
+        \\i + "";
+        \\String(u);
+        \\String(i);
+    ;
+    // An arena, because ez-checker does not free every type name it builds.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var lex = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    const diags = try linter.lint(allocator, &tree, &sem, null, .ts);
+    for ([_][]const u8{ "restrict-template-expressions", "restrict-plus-operands", "no-base-to-string" }) |rule| {
+        try testing.expectEqual(@as(usize, 0), countRule(diags, rule));
+    }
+}
+
 test "no-unsafe-member-access chains and options" {
     try RuleTester.run(.{
         .rule = "no-unsafe-member-access",

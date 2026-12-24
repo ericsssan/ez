@@ -508,6 +508,13 @@ pub const LintContext = struct {
         return id.eq(tymod.ID_ANY);
     }
 
+    /// True when the type id is a reference to a conditional alias that the
+    /// checker left unexpanded. Its result is unknown; treat it like `any`.
+    pub fn typeIdIsConditionalAliasRef(self: *const LintContext, id: tymod.TypeId) bool {
+        const c = self.ensureChecker() orelse return false;
+        return c.isConditionalAliasRef(id);
+    }
+
     /// True when the type id is in {number, bigint, any, never,
     /// number_literal, bigint_literal} — i.e. assignable to
     /// `number | bigint` per TSe's `unaryMinus` predicate.
