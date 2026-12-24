@@ -99,10 +99,10 @@ mkdir "$TMP/modules"
 printf 'export const count: number = 1;\n' > "$TMP/modules/count.module.ts"
 printf 'import { count } from "./count.module.ts";\nexport const next = count + 1;\n' > "$TMP/modules/next.module.ts"
 printf 'export const label: string = "module";\n' > "$TMP/modules/label.mts"
-printf '<!-- script comment\nconsole.log("script");\n' > "$TMP/modules/script.js"
+printf '<!-- script comment\nconsole.log("script");\n' > "$TMP/modules/script.cjs"
 module_files=("$TMP/modules/"*)
 # Identical source in module mode must leave the HTML opener visible to the parser.
-cp "$TMP/modules/script.js" "$TMP/html-comment.mjs"
+cp "$TMP/modules/script.cjs" "$TMP/html-comment.mjs"
 check_clean() {
   check 0 --rule=no-debugger --format=json "$@"
   if [ "$(cat "$TMP/output")" != '[]' ]; then
@@ -118,15 +118,15 @@ for strategy in '' pool pool2; do
   EZ_STRATEGY="$strategy" check_clean "${module_files[@]}"
   EZ_STRATEGY="$strategy" check_clean "$TMP/modules"
   EZ_STRATEGY="$strategy" check 1 --rule=no-debugger --format=json \
-    "$TMP/modules/script.js" "$TMP/html-comment.mjs"
+    "$TMP/modules/script.cjs" "$TMP/html-comment.mjs"
   if ! grep -q 'html-comment\.mjs","line":1,"column":1,"severity":"error","rule":null,"message":"Expected expression"' "$TMP/output"; then
     cat "$TMP/output"
     echo "Expected a parse error at the HTML comment opener (EZ_STRATEGY=$strategy)"
     exit 1
   fi
-  if grep -q 'script\.js"' "$TMP/output"; then
+  if grep -q 'script\.cjs"' "$TMP/output"; then
     cat "$TMP/output"
-    echo "Expected no diagnostics for script.js (EZ_STRATEGY=$strategy)"
+    echo "Expected no diagnostics for script.cjs (EZ_STRATEGY=$strategy)"
     exit 1
   fi
 done

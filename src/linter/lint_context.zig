@@ -7163,6 +7163,10 @@ pub const LintContext = struct {
         if (self.getLanguageOptionString("sourceType")) |st| {
             if (std.mem.eql(u8, st, "module")) return true;
         }
+        // Modules by default have no explicit option; their scope sits right
+        // under the global one.
+        const scopes_t = &self.semantic.scopes;
+        if (scopes_t.len() > 1 and scopes_t.kind(scope_mod.ScopeId.fromInt(1)) == .module) return true;
         if (self.languageOptionImpliedStrict()) return true;
         // Any enclosing class makes the context strict.
         var p = self.parentOf(node);
