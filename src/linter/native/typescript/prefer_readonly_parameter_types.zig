@@ -11,7 +11,6 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const token_mod = @import("es_parser").token;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -318,22 +317,16 @@ fn typeNodeIsDeeplyReadonly(node: NodeIndex, opts: Options, ctx: *const LintCont
             {
                 return true;
             }
-            // Each declaration is answered once; one asked about again while
-            // being answered counts as readonly.
-            for (types.referenced(node, ctx)) |decl| {
+            const decl = ctx.typeDeclNode(name);
+            if (decl != .none) {
                 const dtag = ctx.nodeTag(decl);
-                if (dtag != .ts_interface_decl and dtag != .ts_type_alias_decl) continue;
-                switch (types.open(bool, .readonly, decl, true, ctx)) {
-                    .known => |value| return value,
-                    .new => |question| {
-                        const value = if (dtag == .ts_interface_decl)
-                            interfaceIsDeeplyReadonly(decl, opts, ctx, 0)
-                        else if (types.aliasBody(decl, ctx)) |body|
-                            typeNodeIsDeeplyReadonly(body, opts, ctx, 0)
-                        else
-                            true;
-                        return types.close(bool, question, value, true, ctx);
-                    },
+                if (dtag == .ts_interface_decl) {
+                    return interfaceIsDeeplyReadonly(decl, opts, ctx, depth + 1);
+                }
+                if (dtag == .ts_type_alias_decl) {
+                    const body = ctx.typeAliasBodyNode(name);
+                    if (body == .none) return true;
+                    return typeNodeIsDeeplyReadonly(body, opts, ctx, depth + 1);
                 }
             }
             return true;
@@ -460,11 +453,10 @@ fn typeNodeIsPrimitive(node: NodeIndex, ctx: *const LintContext) bool {
         std.mem.eql(u8, name, "void") or
         std.mem.eql(u8, name, "never")) return true;
     // Follow type aliases that resolve to primitive-only types.
-    if (types.target(n, ctx)) |found| {
-        if (ctx.nodeTag(found.decl) != .ts_type_alias_decl) return false;
-        // A self-dependent alias is `any`: nothing to make readonly.
-        if (found.circular) return true;
-        return types.ask(bool, .readonly_primitive, found.decl, false, found.type_node, typeNodeIsPrimitive, ctx);
+    const decl = ctx.typeDeclNode(name);
+    if (decl != .none and ctx.nodeTag(decl) == .ts_type_alias_decl) {
+        const body = ctx.typeAliasBodyNode(name);
+        if (body != .none) return typeNodeIsPrimitive(body, ctx);
     }
     return false;
 }
@@ -498,31 +490,34 @@ fn innerOfReadonlyOk(node: NodeIndex, opts: Options, ctx: *const LintContext, de
             if (name_node == .none) return true;
             const name = ctx.tokenText(ctx.nodeMainToken(name_node));
             if (isMutableBuiltin(name)) return false;
-            const decl = types.interfaceIn(types.referenced(n, ctx), ctx) orelse return true;
-            switch (types.open(bool, .readonly_inner, decl, true, ctx)) {
-                .known => |value| return value,
-                .new => |question| return types.close(bool, question, interfaceValuesReadonly(decl, opts, ctx), true, ctx),
+            const decl = ctx.typeDeclNode(name);
+            if (decl != .none) {
+                const dtag = ctx.nodeTag(decl);
+                if (dtag == .ts_interface_decl) {
+                    // Outer Readonly only makes prop keys readonly —
+                    // each prop's VALUE type still needs to be
+                    // deeply-readonly.  Check extends + members' value
+                    // types only (skip propertyHasReadonly).
+                    if (interfaceExtendsList(decl, ctx)) |ext| {
+                        for (ctx.ast.extra_data[ext.start..ext.end]) |raw| {
+                            const t: NodeIndex = @enumFromInt(raw);
+                            if (!typeNodeIsDeeplyReadonly(t, opts, ctx, depth + 1)) return false;
+                        }
+                    }
+                    const members = ctx.interfaceDeclMembers(decl) orelse return true;
+                    if (members.end > members.start and members.end <= ctx.ast.extra_data.len) {
+                        for (ctx.ast.extra_data[members.start..members.end]) |raw| {
+                            const m: NodeIndex = @enumFromInt(raw);
+                            if (!memberValueTypeIsDeeplyReadonly(m, opts, ctx, depth + 1)) return false;
+                        }
+                    }
+                    return true;
+                }
             }
+            return true;
         },
         else => return true, // primitives / others — lenient
     }
-}
-
-/// Outer Readonly only makes prop keys readonly: each prop's VALUE type still
-/// needs to be deeply readonly.  Checks extends and members' value types only.
-fn interfaceValuesReadonly(decl: NodeIndex, opts: Options, ctx: *const LintContext) bool {
-    if (interfaceExtendsList(decl, ctx)) |ext| {
-        for (ctx.ast.extra_data[ext.start..ext.end]) |raw| {
-            if (!typeNodeIsDeeplyReadonly(@enumFromInt(raw), opts, ctx, 0)) return false;
-        }
-    }
-    const members = ctx.interfaceDeclMembers(decl) orelse return true;
-    if (members.end > members.start and members.end <= ctx.ast.extra_data.len) {
-        for (ctx.ast.extra_data[members.start..members.end]) |raw| {
-            if (!memberValueTypeIsDeeplyReadonly(@enumFromInt(raw), opts, ctx, 0)) return false;
-        }
-    }
-    return true;
 }
 
 fn interfaceIsDeeplyReadonly(decl: NodeIndex, opts: Options, ctx: *const LintContext, depth: u32) bool {

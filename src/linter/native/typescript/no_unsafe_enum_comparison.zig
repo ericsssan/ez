@@ -10,7 +10,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -225,8 +224,7 @@ fn enumNameFromType(node: NodeIndex, ctx: *const LintContext, depth: u8) ?[]cons
     if (tag == .ts_type_reference) {
         const tname = ctx.tokenText(ctx.nodeMainToken(ty));
         if (ctx.enumKindOf(tname)) |_| return tname;
-        if (types.alias(ty, ctx)) |found| {
-            const body = found.type_node;
+        if (typeAliasBody(tname, ctx)) |body| {
             return enumNameFromType(body, ctx, depth + 1);
         }
         return null;
@@ -284,6 +282,24 @@ fn unionArmEscapesEnum(node: NodeIndex, ctx: *const LintContext) bool {
             std.mem.eql(u8, tname, "boolean") or std.mem.eql(u8, tname, "bigint")) return true;
     }
     return false;
+}
+
+/// Returns the body of `type <name> = <body>` if present.
+fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ctx.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const d = ctx.nodeData(ni);
+        if (d.lhs == .none) continue;
+        const td = ctx.extraData(ast.TypeAliasData, @intFromEnum(d.lhs));
+        const nm = ctx.tokenText(td.name);
+        if (!std.mem.eql(u8, nm, name)) continue;
+        if (td.type_node == .none) return null;
+        return td.type_node;
+    }
+    return null;
 }
 
 fn enumNameByDeclSearch(name: []const u8, ctx: *const LintContext) ?[]const u8 {

@@ -24,7 +24,6 @@ const parser = @import("es_parser");
 const ast = @import("es_parser").ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -135,7 +134,8 @@ fn jsxPropTypeNode(tag_ident: NodeIndex, attr_name: []const u8, ctx: *const Lint
     if (ty_node == .none) return null;
     // Resolve type-reference to an alias body (one hop).
     if (ctx.nodeTag(ty_node) == .ts_type_reference) {
-        if (types.alias(ty_node, ctx)) |found| ty_node = found.type_node;
+        const tname = ctx.tokenText(ctx.nodeMainToken(ty_node));
+        if (resolveAliasBody(tname, ctx)) |body| ty_node = body;
     }
     // ty_node should now be a ts_type_literal — walk members for attr_name.
     if (ctx.nodeTag(ty_node) != .ts_type_literal) return null;
@@ -167,6 +167,21 @@ fn paramAnnotationType(param: NodeIndex, ctx: *const LintContext) NodeIndex {
     if (bd.rhs == .none) return .none;
     if (ctx.nodeTag(bd.rhs) != .ts_type_annotation) return .none;
     return ctx.nodeData(bd.rhs).lhs;
+}
+
+fn resolveAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    const tree = ctx.ast;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const dd = tree.nodeData(ni);
+        const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+        if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+        return ad.type_node;
+    }
+    return null;
 }
 
 /// Function-parameter default-value destructuring:

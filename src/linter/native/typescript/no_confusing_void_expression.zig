@@ -13,7 +13,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -449,8 +448,12 @@ fn applyPathToAnnotation(
     // After the path, `cursor` should be a void-bearing type.
     var n = cursor;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    while (ctx.nodeTag(n) == .ts_type_reference) {
-        n = (types.alias(n, ctx) orelse break).type_node;
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) break;
+        n = body;
     }
     const tag = ctx.nodeTag(n);
     if (tag == .ts_union_type or tag == .ts_intersection_type) {
@@ -473,11 +476,13 @@ fn applyPathToAnnotation(
 fn typeNodeContainsVoid(node: NodeIndex, ctx: *const LintContext) bool {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    if (ctx.nodeTag(n) == .ts_type_reference) {
-        if (std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(n)), "void")) return true;
-        if (types.alias(n, ctx)) |found| {
-            return types.ask(bool, .void_contains, found.decl, false, found.type_node, typeNodeContainsVoid, ctx);
-        }
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        if (std.mem.eql(u8, name, "void")) return true;
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) break;
+        n = body;
     }
     const tag = ctx.nodeTag(n);
     if (tag == .ts_union_type or tag == .ts_intersection_type) {
@@ -500,9 +505,13 @@ fn typeNodeContainsVoid(node: NodeIndex, ctx: *const LintContext) bool {
 fn functionTypeReturnNode(node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    if (ctx.nodeTag(n) == .ts_type_reference) {
-        const found = types.alias(n, ctx) orelse return null;
-        return types.ask(?NodeIndex, .void_return_node, found.decl, null, found.type_node, functionTypeReturnNode, ctx);
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) return null;
+        n = body;
+        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     }
     if (ctx.nodeTag(n) == .ts_union_type or ctx.nodeTag(n) == .ts_intersection_type) {
         // Pick the first member that's a function-type — TSe falls back
@@ -576,27 +585,18 @@ fn typeofReturnNode(node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
 /// matches `key`; return its annotated-type node when found.  Peels
 /// parens / unions / intersections so `{a: T} | {a: U}` matches.
 fn typeLiteralPropertyTypeNode(node: NodeIndex, key: []const u8, ctx: *const LintContext) ?NodeIndex {
-    var searched: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-    defer searched.deinit(ctx.allocator);
-    return propertyTypeIn(node, key, &searched, ctx);
-}
-
-fn propertyTypeIn(
-    node: NodeIndex,
-    key: []const u8,
-    searched: *std.AutoHashMapUnmanaged(NodeIndex, void),
-    ctx: *const LintContext,
-) ?NodeIndex {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    // `Foo` naming a type alias or an interface declared in this file.
-    if (ctx.nodeTag(n) == .ts_type_reference) {
-        if (types.alias(n, ctx)) |found| {
-            const entry = searched.getOrPut(ctx.allocator, found.decl) catch return null;
-            if (entry.found_existing) return null;
-            return propertyTypeIn(found.type_node, key, searched, ctx);
-        }
-        n = types.interfaceIn(types.referenced(n, ctx), ctx) orelse return null;
+    // Resolve `Foo` (type alias / interface reference) to its body
+    // once before descending.  Limit recursion to 6 levels to avoid
+    // pathological self-recursion.
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) return null;
+        n = body;
+        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     }
     // Interface declarations: walk their members (same layout as type
     // literal members).
@@ -612,7 +612,7 @@ fn propertyTypeIn(
         if (e > s and e <= ctx.ast.extra_data.len) {
             for (ctx.ast.extra_data[s..e]) |raw| {
                 const m: NodeIndex = @enumFromInt(raw);
-                if (propertyTypeIn(m, key, searched, ctx)) |t| return t;
+                if (typeLiteralPropertyTypeNode(m, key, ctx)) |t| return t;
             }
         }
         return null;
@@ -756,8 +756,12 @@ fn paramAnnotationAt(
 fn functionTypeParamNode(node: NodeIndex, idx: usize, ctx: *const LintContext) ?NodeIndex {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    while (ctx.nodeTag(n) == .ts_type_reference) {
-        n = (types.alias(n, ctx) orelse return null).type_node;
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) return null;
+        n = body;
     }
     if (ctx.nodeTag(n) != .ts_function_type) return null;
     const d = ctx.nodeData(n);
@@ -770,10 +774,14 @@ fn functionTypeParamNode(node: NodeIndex, idx: usize, ctx: *const LintContext) ?
 fn annotationFunctionReturnsVoid(ann: NodeIndex, ctx: *const LintContext) bool {
     var n = ann;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
-    // Follow a type-alias reference: `type Foo = () => void; ...: Foo`.
-    if (ctx.nodeTag(n) == .ts_type_reference) {
-        const found = types.alias(n, ctx) orelse return false;
-        return types.ask(bool, .void_annotation, found.decl, false, found.type_node, annotationFunctionReturnsVoid, ctx);
+    // Peel a type-alias reference: `type Foo = () => void; ...: Foo`.
+    var hop: u8 = 0;
+    while (ctx.nodeTag(n) == .ts_type_reference and hop < 6) : (hop += 1) {
+        const name = ctx.tokenText(ctx.nodeMainToken(n));
+        const body = ctx.typeAliasBodyNode(name);
+        if (body == .none) break;
+        n = body;
+        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     }
     const t = ctx.nodeTag(n);
     if (t == .ts_function_type) {

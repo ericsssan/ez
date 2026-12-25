@@ -209,8 +209,6 @@ pub const LintContext = struct {
     /// not provide type-checker storage; type-aware helpers degrade to
     /// "everything is any" in that case.
     checker_storage: ?*?Checker = null,
-    /// Type declarations of the file, indexed on first use.
-    type_names: ?*@import("type_names.zig").TypeNames = null,
 
     /// Set when the running rule was given a type that holds an unexpanded
     /// conditional alias reference; its reports are then dropped. Null when

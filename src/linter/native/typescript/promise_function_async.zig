@@ -15,7 +15,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const Span = parser.span.Span;
@@ -391,13 +390,10 @@ fn typeNodeIsPromiseShaped(ty: NodeIndex, allow_any: bool, ctx: *const LintConte
     if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Thenable"))
         return true;
     if (allowedPromiseNamesContains(name, ctx)) return true;
-    if (interfaceExtendsPromise(inner, name, ctx)) return true;
-    if (types.alias(inner, ctx)) |found| {
+    if (interfaceExtendsPromise(name, ctx)) return true;
+    if (typeAliasBody(name, ctx)) |alias| {
         // Strict for an alias: must resolve to an all-Promise type.
-        switch (types.open(bool, .async_all_promise, found.decl, false, ctx)) {
-            .known => |value| return value,
-            .new => |question| return types.close(bool, question, annotationAllPromise(found.type_node, true, allow_any, ctx), false, ctx),
-        }
+        return annotationAllPromise(alias, true, allow_any, ctx);
     }
     return false;
 }
@@ -421,9 +417,9 @@ fn typeContainsPromise(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Thenable")) return true;
             if (allowedPromiseNamesContains(name, ctx)) return true;
             // Follow type alias.
-            if (types.alias(ty, ctx)) |found| return types.ask(bool, .async_contains_promise, found.decl, false, found.type_node, typeContainsPromise, ctx);
+            if (typeAliasBody(name, ctx)) |body| return typeContainsPromise(body, ctx);
             // Follow interface extends.
-            if (interfaceExtendsPromise(ty, name, ctx)) return true;
+            if (interfaceExtendsPromise(name, ctx)) return true;
             return false;
         },
         else => return false,
@@ -472,21 +468,48 @@ fn allowedPromiseNamesContains(name: []const u8, ctx: *const LintContext) bool {
     return false;
 }
 
-/// True if there's an interface declared with this name that (directly
-/// or transitively) extends Promise / PromiseLike / Thenable.
-fn interfaceExtendsPromise(from: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
-    return types.anyInterface(types.find(from, name, ctx), .async_extends_promise, heritageHasPromise, ctx);
+fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ctx.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const d = ctx.nodeData(ni);
+        if (d.lhs == .none) continue;
+        const td = ctx.extraData(ast.TypeAliasData, @intFromEnum(d.lhs));
+        const nm = ctx.tokenText(td.name);
+        if (!std.mem.eql(u8, nm, name)) continue;
+        if (td.type_node == .none) return null;
+        return td.type_node;
+    }
+    return null;
 }
 
-fn heritageHasPromise(decl: NodeIndex, ctx: *const LintContext) bool {
-    for (types.heritage(decl, ctx)) |raw| {
-        const ref: NodeIndex = @enumFromInt(raw);
-        if (ref == .none) continue;
-        const name = ctx.tokenText(ctx.nodeMainToken(ref));
-        if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or
-            std.mem.eql(u8, name, "Thenable")) return true;
-        if (allowedPromiseNamesContains(name, ctx)) return true;
-        if (interfaceExtendsPromise(ref, name, ctx)) return true;
+/// True if there's an interface declared with this name that (directly
+/// or transitively) extends Promise / PromiseLike / Thenable.
+fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ctx.nodeTag(ni) != .ts_interface_decl) continue;
+        const d = ctx.nodeData(ni);
+        if (d.lhs == .none) continue;
+        const id = ctx.extraData(ast.InterfaceData, @intFromEnum(d.lhs));
+        const nm = ctx.tokenText(id.name);
+        if (!std.mem.eql(u8, nm, name)) continue;
+        // Iterate extends list.
+        if (id.extends_start >= id.extends_end or id.extends_end > ctx.ast.extra_data.len) return false;
+        for (ctx.ast.extra_data[id.extends_start..id.extends_end]) |raw| {
+            const ref: NodeIndex = @enumFromInt(raw);
+            if (ref == .none) continue;
+            const ref_name = ctx.tokenText(ctx.nodeMainToken(ref));
+            if (std.mem.eql(u8, ref_name, "Promise") or std.mem.eql(u8, ref_name, "PromiseLike") or
+                std.mem.eql(u8, ref_name, "Thenable")) return true;
+            if (allowedPromiseNamesContains(ref_name, ctx)) return true;
+            if (interfaceExtendsPromise(ref_name, ctx)) return true;
+        }
+        return false;
     }
     return false;
 }
@@ -634,7 +657,7 @@ fn newExprIsPromise(new_node: NodeIndex, ctx: *const LintContext) bool {
     const name = ctx.tokenText(ctx.nodeMainToken(callee));
     if (std.mem.eql(u8, name, "Promise")) return true;
     if (allowedPromiseNamesContains(name, ctx)) return true;
-    if (interfaceExtendsPromise(callee, name, ctx)) return true;
+    if (interfaceExtendsPromise(name, ctx)) return true;
     // Check `class PromiseType extends Promise`? Currently no class
     // inheritance tracking — but allowedPromiseNames handles the docs
     // case.

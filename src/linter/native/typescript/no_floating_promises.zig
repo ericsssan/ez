@@ -28,7 +28,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -226,8 +225,20 @@ fn tsTypeIsPromiseTuple(ty: NodeIndex, ctx: *const LintContext) bool {
             return false;
         },
         .ts_type_reference => {
-            const found = types.alias(ty, ctx) orelse return false;
-            return types.ask(bool, .floating_promise_tuple, found.decl, false, found.type_node, tsTypeIsPromiseTuple, ctx);
+            const name = ctx.tokenText(ctx.nodeMainToken(ty));
+            // Resolve type aliases one hop.
+            const tree = ctx.ast;
+            const total: u32 = @intCast(tree.nodes.len);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const ni: NodeIndex = @enumFromInt(i);
+                if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
+                const dd = tree.nodeData(ni);
+                const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+                return tsTypeIsPromiseTuple(ad.type_node, ctx);
+            }
+            return false;
         },
         else => return false,
     }
@@ -321,10 +332,29 @@ fn tsTypeIsPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
                 return typeRefFirstArgIsPromise(ty, ctx);
             }
-            // Resolve type aliases and constraints.
-            const found = types.target(ty, ctx) orelse return false;
-            if (found.circular) return false;
-            return types.ask(bool, .floating_promise_array, found.decl, false, found.type_node, tsTypeIsPromiseArray, ctx);
+            // Resolve type aliases / type parameters (one hop).
+            const tree = ctx.ast;
+            const total: u32 = @intCast(tree.nodes.len);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const ni: NodeIndex = @enumFromInt(i);
+                const tag = tree.nodeTag(ni);
+                if (tag == .ts_type_alias_decl) {
+                    const dd = tree.nodeData(ni);
+                    const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                    if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+                    return tsTypeIsPromiseArray(ad.type_node, ctx);
+                }
+                if (tag == .ts_type_parameter) {
+                    const tp_name = tree.tokenText(tree.nodeMainToken(ni));
+                    if (!std.mem.eql(u8, tp_name, name)) continue;
+                    // Per parser layout: lhs = constraint, rhs = default.
+                    const dd = tree.nodeData(ni);
+                    if (dd.lhs == .none) continue;
+                    return tsTypeIsPromiseArray(dd.lhs, ctx);
+                }
+            }
+            return false;
         },
         else => return false,
     }
@@ -352,10 +382,28 @@ fn tsTypeIsArrayOfPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
                 return typeRefFirstArgIsPromiseArray(ty, ctx);
             }
-            // Resolve type aliases and constraints.
-            const found = types.target(ty, ctx) orelse return false;
-            if (found.circular) return false;
-            return types.ask(bool, .floating_promise_array_array, found.decl, false, found.type_node, tsTypeIsArrayOfPromiseArray, ctx);
+            // Resolve type aliases / type parameters one hop.
+            const tree = ctx.ast;
+            const total: u32 = @intCast(tree.nodes.len);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const ni: NodeIndex = @enumFromInt(i);
+                const ntag = tree.nodeTag(ni);
+                if (ntag == .ts_type_alias_decl) {
+                    const dd = tree.nodeData(ni);
+                    const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                    if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+                    return tsTypeIsArrayOfPromiseArray(ad.type_node, ctx);
+                }
+                if (ntag == .ts_type_parameter) {
+                    const tp_name = tree.tokenText(tree.nodeMainToken(ni));
+                    if (!std.mem.eql(u8, tp_name, name)) continue;
+                    const dd = tree.nodeData(ni);
+                    if (dd.lhs == .none) continue;
+                    return tsTypeIsArrayOfPromiseArray(dd.lhs, ctx);
+                }
+            }
+            return false;
         },
         else => return false,
     }
@@ -945,14 +993,14 @@ fn tsTypeIsPromise(ty: NodeIndex, ctx: *const LintContext) bool {
             const name = ctx.tokenText(ctx.nodeMainToken(ty));
             if (std.mem.eql(u8, name, "Promise")) return true;
             // Class extending Promise (in this file).
-            if (types.extendsPromise(ty, name, ctx)) return true;
+            if (classExtendsPromise(name, ctx)) return true;
             // `checkThenables:true` treats PromiseLike + interfaces that
             // declare a callable `.then` as Promise-flavored.
             if (optionCheckThenables(ctx)) {
                 if (std.mem.eql(u8, name, "PromiseLike")) return true;
-                if (interfaceHasThenMethod(ty, ctx)) return true;
+                if (interfaceHasThenMethod(name, ctx)) return true;
             }
-            return typeAliasBodyIsPromise(ty, ctx);
+            return typeAliasBodyIsPromise(name, ctx);
         },
         else => return false,
     }
@@ -969,16 +1017,23 @@ fn optionCheckThenables(ctx: *const LintContext) bool {
 /// Walk ts_interface_decl nodes for a matching name with a `.then`
 /// method.  Used when checkThenables:true to flag user-defined
 /// thenable interfaces as Promise-flavored.
-fn interfaceHasThenMethod(ref: NodeIndex, ctx: *const LintContext) bool {
+fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
-    for (types.referenced(ref, ctx)) |decl| {
-        if (ctx.nodeTag(decl) != .ts_interface_decl) continue;
-        const idata = types.interfaceData(decl, ctx);
-        if (idata.body_start > idata.body_end or idata.body_end > tree.extra_data.len) continue;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .ts_interface_decl) continue;
+        const dd = tree.nodeData(ni);
+        const idata = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
+        if (!std.mem.eql(u8, tree.tokenText(idata.name), name)) continue;
+        const ext_len: u32 = @intCast(tree.extra_data.len);
+        if (idata.body_start > idata.body_end or idata.body_end > ext_len) return false;
         for (tree.extra_data[idata.body_start..idata.body_end]) |raw| {
             const m: NodeIndex = @enumFromInt(raw);
+            const mtag = tree.nodeTag(m);
             const md = tree.nodeData(m);
-            const key_node: NodeIndex = switch (tree.nodeTag(m)) {
+            const key_node: NodeIndex = switch (mtag) {
                 // ts_method_signature stores InterfaceSigData via extra index.
                 .ts_method_signature => blk: {
                     const sig = tree.extraData(ast.InterfaceSigData, @intFromEnum(md.lhs));
@@ -988,16 +1043,36 @@ fn interfaceHasThenMethod(ref: NodeIndex, ctx: *const LintContext) bool {
                 else => continue,
             };
             if (key_node == .none) continue;
-            if (std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(key_node)), "then")) return true;
+            const key_name = tree.tokenText(tree.nodeMainToken(key_node));
+            if (std.mem.eql(u8, key_name, "then")) return true;
         }
+        return false;
     }
     return false;
 }
 
 /// Look for `type X = ...` and check if RHS is Promise-flavored.
-fn typeAliasBodyIsPromise(ref: NodeIndex, ctx: *const LintContext) bool {
-    const found = types.alias(ref, ctx) orelse return false;
-    return types.ask(bool, .floating_promise, found.decl, false, found.type_node, tsTypeIsPromise, ctx);
+fn typeAliasBodyIsPromise(name: []const u8, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const data = tree.nodeData(ni);
+        const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
+        const alias_name = tree.tokenText(ad.name);
+        if (!std.mem.eql(u8, alias_name, name)) continue;
+        return tsTypeIsPromise(ad.type_node, ctx);
+    }
+    return false;
+}
+
+/// Walk class_decl nodes; if any has the given name AND `extends Promise`
+/// (transitive), treat the type as Promise-flavored.  Generic args
+/// don't matter for floating detection.
+fn classExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
+    return ctx.declaredTypeInheritsFrom(name, "Promise");
 }
 
 /// `Promise.resolve(...)`, `Promise.reject(...)`, `Promise.all(...)`, etc.
@@ -1027,10 +1102,10 @@ fn calleeIsPromiseConstructor(new_expr: NodeIndex, ctx: *const LintContext) bool
     if (ctx.nodeTag(callee) != .identifier) return false;
     const name = ctx.tokenText(ctx.nodeMainToken(callee));
     if (std.mem.eql(u8, name, "Promise")) return true;
-    if (types.extendsPromise(callee, name, ctx)) return true;
+    if (classExtendsPromise(name, ctx)) return true;
     // checkThenables:true — `new X()` where X's class body declares a
     // `.then` method counts as Promise-flavored.
-    if (optionCheckThenables(ctx) and classHasThenMethod(callee, name, ctx)) return true;
+    if (optionCheckThenables(ctx) and classHasThenMethod(name, ctx)) return true;
     // `declare const X: SomeConstructor;` where SomeConstructor extends
     // PromiseConstructor (transitively).  Walking through identifier →
     // declared interface name → extends chain catches the
@@ -1049,20 +1124,32 @@ fn calleeIdentifierResolvesToPromiseConstructor(ident: NodeIndex, ctx: *const Li
     if (bd.rhs == .none or ctx.nodeTag(bd.rhs) != .ts_type_annotation) return false;
     const ty = ctx.nodeData(bd.rhs).lhs;
     if (ty == .none or ctx.nodeTag(ty) != .ts_type_reference) return false;
-    return interfaceExtendsPromiseConstructor(ty, ctx);
+    const ifname = ctx.tokenText(ctx.nodeMainToken(ty));
+    return interfaceExtendsPromiseConstructor(ifname, ctx);
 }
 
 /// True when `name` is an interface that transitively extends
 /// PromiseConstructor.  One hop only.
-fn interfaceExtendsPromiseConstructor(ref: NodeIndex, ctx: *const LintContext) bool {
-    return types.anyInterface(types.referenced(ref, ctx), .floating_extends_constructor, heritageHasPromiseConstructor, ctx);
-}
-
-fn heritageHasPromiseConstructor(decl: NodeIndex, ctx: *const LintContext) bool {
-    for (types.heritage(decl, ctx)) |raw| {
-        const ref: NodeIndex = @enumFromInt(raw);
-        if (std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(ref)), "PromiseConstructor")) return true;
-        if (interfaceExtendsPromiseConstructor(ref, ctx)) return true;
+fn interfaceExtendsPromiseConstructor(name: []const u8, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .ts_interface_decl) continue;
+        const dd = tree.nodeData(ni);
+        const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
+        if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
+        if (id.extends_end <= id.extends_start) return false;
+        const ext_len: u32 = @intCast(tree.extra_data.len);
+        if (id.extends_end > ext_len) return false;
+        for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
+            const ext_name = tree.tokenText(tok);
+            if (std.mem.eql(u8, ext_name, "PromiseConstructor")) return true;
+            // One-hop transitively.
+            if (interfaceExtendsPromiseConstructor(ext_name, ctx)) return true;
+        }
+        return false;
     }
     return false;
 }
@@ -1070,26 +1157,37 @@ fn heritageHasPromiseConstructor(decl: NodeIndex, ctx: *const LintContext) bool 
 /// Scan class_decl nodes for a matching name whose body has a `.then`
 /// method.  Used under checkThenables:true to flag user-defined
 /// thenable classes as Promise-flavored.
-fn classHasThenMethod(from: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
+fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
-    const cd = types.classData(types.classIn(types.find(from, name, ctx), ctx) orelse return false, ctx);
-    // Class body is a class_body node whose lhs/rhs span the members.
-    const body = cd.body;
-    if (body == .none) return false;
-    const bd = tree.nodeData(body);
-    const ext_len: u32 = @intCast(tree.extra_data.len);
-    const s = @intFromEnum(bd.lhs);
-    const e = @intFromEnum(bd.rhs);
-    if (s > e or e > ext_len) return false;
-    for (tree.extra_data[s..e]) |raw| {
-        const m: NodeIndex = @enumFromInt(raw);
-        const mtag = tree.nodeTag(m);
-        if (mtag != .method_def and mtag != .computed_method_def and
-            mtag != .property_def and mtag != .computed_property_def) continue;
-        const md = tree.nodeData(m);
-        if (md.lhs == .none) continue;
-        const key_name = tree.tokenText(tree.nodeMainToken(md.lhs));
-        if (std.mem.eql(u8, key_name, "then")) return true;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .class_decl) continue;
+        const data = tree.nodeData(ni);
+        const cd = tree.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        if (cd.name == .none) continue;
+        const cname = tree.tokenText(tree.nodeMainToken(cd.name));
+        if (!std.mem.eql(u8, cname, name)) continue;
+        // Class body is a class_body node whose lhs/rhs span the members.
+        const body = cd.body;
+        if (body == .none) return false;
+        const bd = tree.nodeData(body);
+        const ext_len: u32 = @intCast(tree.extra_data.len);
+        const s = @intFromEnum(bd.lhs);
+        const e = @intFromEnum(bd.rhs);
+        if (s > e or e > ext_len) return false;
+        for (tree.extra_data[s..e]) |raw| {
+            const m: NodeIndex = @enumFromInt(raw);
+            const mtag = tree.nodeTag(m);
+            if (mtag != .method_def and mtag != .computed_method_def and
+                mtag != .property_def and mtag != .computed_property_def) continue;
+            const md = tree.nodeData(m);
+            if (md.lhs == .none) continue;
+            const key_name = tree.tokenText(tree.nodeMainToken(md.lhs));
+            if (std.mem.eql(u8, key_name, "then")) return true;
+        }
+        return false;
     }
     return false;
 }

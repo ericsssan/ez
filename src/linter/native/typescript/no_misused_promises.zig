@@ -23,7 +23,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -1003,7 +1002,7 @@ fn typeIsVoidReturningFnAnnAfterSubst(
             }
         }
         // Type alias — peel and recurse.
-        if (typeAliasBody(ty, ctx)) |body| {
+        if (typeAliasBody(name, ctx)) |body| {
             return typeIsVoidReturningFnAnnAfterSubst(body, names, nodes, ctx);
         }
     }
@@ -1076,7 +1075,8 @@ fn typeIsVoidReturningFnInner(ty: NodeIndex, ctx: *const LintContext) bool {
     }
     if (tag == .ts_type_reference) {
         // Type alias?
-        if (types.alias(inner, ctx)) |found| return types.ask(bool, .misused_void_fn, found.decl, false, found.type_node, typeIsVoidReturningFnInner, ctx);
+        const name = ctx.tokenText(ctx.nodeMainToken(inner));
+        if (typeAliasBody(name, ctx)) |body| return typeIsVoidReturningFnInner(body, ctx);
     }
     if (tag == .ts_type_literal) {
         // `{ (): void }` call signature in type literal.
@@ -1093,7 +1093,8 @@ fn typeIsPromiseReturningFn(ty: NodeIndex, ctx: *const LintContext) bool {
     // is recognised as promise-returning even after substitution.
     var hop: u8 = 0;
     while (ctx.nodeTag(inner) == .ts_type_reference and hop < 6) : (hop += 1) {
-        const body = typeAliasBody(inner, ctx) orelse break;
+        const name = ctx.tokenText(ctx.nodeMainToken(inner));
+        const body = typeAliasBody(name, ctx) orelse break;
         inner = body;
         while (ctx.nodeTag(inner) == .ts_parenthesized_type) inner = ctx.nodeData(inner).lhs;
     }
@@ -1164,7 +1165,7 @@ fn typeContainsPromiseInner(ty: NodeIndex, ctx: *const LintContext) bool {
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
         if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Thenable"))
             return true;
-        if (types.alias(inner, ctx)) |found| return types.ask(bool, .misused_contains_promise, found.decl, false, found.type_node, typeContainsPromiseInner, ctx);
+        if (typeAliasBody(name, ctx)) |body| return typeContainsPromiseInner(body, ctx);
     }
     return false;
 }
@@ -1179,9 +1180,21 @@ fn directRange(node: NodeIndex, ctx: *const LintContext) ?[]const u32 {
     return ctx.ast.extra_data[s..e];
 }
 
-fn typeAliasBody(ref: NodeIndex, ctx: *const LintContext) ?NodeIndex {
-    const found = types.alias(ref, ctx) orelse return null;
-    return found.type_node;
+fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ctx.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const d = ctx.nodeData(ni);
+        if (d.lhs == .none) continue;
+        const td = ctx.extraData(ast.TypeAliasData, @intFromEnum(d.lhs));
+        const nm = ctx.tokenText(td.name);
+        if (!std.mem.eql(u8, nm, name)) continue;
+        if (td.type_node == .none) return null;
+        return td.type_node;
+    }
+    return null;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -1278,7 +1291,7 @@ fn memberAnnotation(node: NodeIndex, ctx: *const LintContext) NodeIndex {
         if (std.mem.eql(u8, name, "Record")) {
             return recordValueType(ty, ctx) orelse .none;
         }
-        if (typeAliasBody(ty, ctx)) |body| ty = body;
+        if (typeAliasBody(name, ctx)) |body| ty = body;
     }
     while (ctx.nodeTag(ty) == .ts_parenthesized_type) ty = ctx.nodeData(ty).lhs;
     if (ctx.nodeTag(ty) == .ts_type_reference) {
@@ -1528,7 +1541,7 @@ fn objectLiteralContextualPropertyType(prop: NodeIndex, ctx: *const LintContext)
             const ta = recordValueType(ty, ctx) orelse return null;
             return ta;
         }
-        if (typeAliasBody(ty, ctx)) |body| ty = body;
+        if (typeAliasBody(name, ctx)) |body| ty = body;
     }
     while (ctx.nodeTag(ty) == .ts_parenthesized_type) ty = ctx.nodeData(ty).lhs;
     // After alias resolution, recurse on Record again.
@@ -1547,7 +1560,8 @@ fn objectLiteralContextualPropertyType(prop: NodeIndex, ctx: *const LintContext)
             var ch = child;
             while (ctx.nodeTag(ch) == .ts_parenthesized_type) ch = ctx.nodeData(ch).lhs;
             if (ctx.nodeTag(ch) == .ts_type_reference) {
-                if (typeAliasBody(ch, ctx)) |body| ch = body;
+                const cname = ctx.tokenText(ctx.nodeMainToken(ch));
+                if (typeAliasBody(cname, ctx)) |body| ch = body;
             }
             if (ctx.nodeTag(ch) == .ts_type_literal) {
                 const found = findPropTypeInTypeLiteral(prop, ch, ctx);
@@ -1648,7 +1662,8 @@ fn contextualReturnTypeFromOuter(fn_node: NodeIndex, ctx: *const LintContext) No
     var ty = ctx.nodeData(id_data.rhs).lhs;
     while (ctx.nodeTag(ty) == .ts_parenthesized_type) ty = ctx.nodeData(ty).lhs;
     if (ctx.nodeTag(ty) == .ts_type_reference) {
-        if (typeAliasBody(ty, ctx)) |body| ty = body;
+        const name = ctx.tokenText(ctx.nodeMainToken(ty));
+        if (typeAliasBody(name, ctx)) |body| ty = body;
     }
     while (ctx.nodeTag(ty) == .ts_parenthesized_type) ty = ctx.nodeData(ty).lhs;
     if (ctx.nodeTag(ty) != .ts_function_type) return .none;
@@ -1761,7 +1776,7 @@ fn checkInheritedMethods(node: NodeIndex, ctx: *const LintContext) void {
             for (tok_slice) |raw_tok| {
                 const tok: ast.TokenIndex = raw_tok;
                 const heritage_name = ctx.tokenText(tok);
-                if (heritageMethodIsVoid(node, heritage_name, name, ctx)) {
+                if (heritageMethodIsVoid(heritage_name, name, ctx)) {
                     ctx.reportSpanWithMessageIdAndData(report_span, "voidReturnInheritedMethod", &[_]@import("../../lint_context.zig").MessageDataEntry{
                         .{ .key = "heritageTypeName", .val = heritage_name },
                     });
@@ -1772,7 +1787,7 @@ fn checkInheritedMethods(node: NodeIndex, ctx: *const LintContext) void {
         }
         if (fired) continue;
         for (src_impls) |heritage_name| {
-            if (heritageMethodIsVoid(node, heritage_name, name, ctx)) {
+            if (heritageMethodIsVoid(heritage_name, name, ctx)) {
                 ctx.reportSpanWithMessageIdAndData(report_span, "voidReturnInheritedMethod", &[_]@import("../../lint_context.zig").MessageDataEntry{
                     .{ .key = "heritageTypeName", .val = heritage_name },
                 });
@@ -1976,7 +1991,7 @@ fn checkInterfaceInheritedMethods(node: NodeIndex, ctx: *const LintContext) void
                 ctx.tokenText(ctx.nodeMainToken(ref_root))
             else
                 continue;
-            if (heritageMethodIsVoidWithRef(ref_root, heritage_name, name, ref_root, ctx)) {
+            if (heritageMethodIsVoidWithRef(heritage_name, name, ref_root, ctx)) {
                 const span = if (report_span_helper == .method_sig)
                     methodSignatureSpan(m, ctx)
                 else
@@ -2011,41 +2026,67 @@ fn propertySignatureSpan(m: NodeIndex, ctx: *const LintContext) @import("es_pars
 /// `heritage_ref` is the original ts_type_reference (or .none) so
 /// callers can supply type-argument bindings.
 fn heritageMethodIsVoidWithRef(
-    at: NodeIndex,
     type_name: []const u8,
     member_name: []const u8,
     heritage_ref: NodeIndex,
     ctx: *const LintContext,
 ) bool {
-    const decls = types.find(at, type_name, ctx);
-    if (types.classIn(decls, ctx)) |decl| return classMethodIsVoid(types.classData(decl, ctx), member_name, ctx);
-    for (decls) |decl| switch (ctx.nodeTag(decl)) {
-        .ts_interface_decl => if (interfaceMethodIsVoid(types.interfaceData(decl, ctx), member_name, ctx)) return true,
-        .ts_type_alias_decl => if (!types.isCircular(decl, ctx)) {
-            const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        const t = ctx.nodeTag(ni);
+        if (t == .class_decl) {
+            const cd = ctx.extraData(ast.ClassData, @intFromEnum(ctx.nodeData(ni).lhs));
+            if (cd.name == .none) continue;
+            const cname = ctx.tokenText(ctx.nodeMainToken(cd.name));
+            if (!std.mem.eql(u8, cname, type_name)) continue;
+            return classMethodIsVoid(cd, member_name, ctx);
+        }
+        if (t == .ts_interface_decl) {
+            const id = ctx.extraData(ast.InterfaceData, @intFromEnum(ctx.nodeData(ni).lhs));
+            const iname = ctx.tokenText(id.name);
+            if (!std.mem.eql(u8, iname, type_name)) continue;
+            return interfaceMethodIsVoid(id, member_name, ctx);
+        }
+        if (t == .ts_type_alias_decl) {
+            const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(ni).lhs));
+            const aname = ctx.tokenText(ad.name);
+            if (!std.mem.eql(u8, aname, type_name)) continue;
             // Collect alias-arg bindings from the heritage reference.
             var names: [4][]const u8 = undefined;
             var nodes: [4]NodeIndex = undefined;
             const n = collectAliasSubstitution(heritage_ref, ad, ctx, &names, &nodes);
             return aliasMethodIsVoidSubst(ad.type_node, member_name, names[0..n], nodes[0..n], ctx, 0);
-        },
-        else => {},
-    };
+        }
+    }
     return false;
 }
 
-fn heritageMethodIsVoid(at: NodeIndex, type_name: []const u8, member_name: []const u8, ctx: *const LintContext) bool {
-    const decls = types.find(at, type_name, ctx);
-    if (types.classIn(decls, ctx)) |decl| return classMethodIsVoid(types.classData(decl, ctx), member_name, ctx);
-    for (decls) |decl| switch (ctx.nodeTag(decl)) {
-        .ts_interface_decl => if (interfaceMethodIsVoid(types.interfaceData(decl, ctx), member_name, ctx)) return true,
-        // Type alias: type Foo = { ... } & { ... }.
-        .ts_type_alias_decl => if (!types.isCircular(decl, ctx)) {
-            const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
-            return aliasMethodIsVoid(ad.type_node, member_name, ctx, 0);
-        },
-        else => {},
-    };
+fn heritageMethodIsVoid(type_name: []const u8, member_name: []const u8, ctx: *const LintContext) bool {
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        const t = ctx.nodeTag(ni);
+        if (t == .class_decl) {
+            const cd = ctx.extraData(ast.ClassData, @intFromEnum(ctx.nodeData(ni).lhs));
+            if (cd.name == .none) continue;
+            const cname = ctx.tokenText(ctx.nodeMainToken(cd.name));
+            if (!std.mem.eql(u8, cname, type_name)) continue;
+            return classMethodIsVoid(cd, member_name, ctx);
+        }
+        if (t == .ts_interface_decl) {
+            const id = ctx.extraData(ast.InterfaceData, @intFromEnum(ctx.nodeData(ni).lhs));
+            const iname = ctx.tokenText(id.name);
+            if (!std.mem.eql(u8, iname, type_name)) continue;
+            return interfaceMethodIsVoid(id, member_name, ctx);
+        }
+    }
+    // Type alias fallback: type Foo = { ... } & { ... }.
+    if (typeAliasBody(type_name, ctx)) |body| {
+        return aliasMethodIsVoid(body, member_name, ctx, 0);
+    }
     return false;
 }
 
@@ -2205,8 +2246,8 @@ fn aliasMethodIsVoid(ty: NodeIndex, member_name: []const u8, ctx: *const LintCon
     }
     if (tag == .ts_type_reference) {
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
-        if (typeAliasBody(inner, ctx)) |body| return aliasMethodIsVoid(body, member_name, ctx, depth + 1);
-        if (heritageMethodIsVoid(inner, name, member_name, ctx)) return true;
+        if (typeAliasBody(name, ctx)) |body| return aliasMethodIsVoid(body, member_name, ctx, depth + 1);
+        if (heritageMethodIsVoid(name, member_name, ctx)) return true;
     }
     // `typeof X` — resolve to X's value type.  When X is bound to a
     // class expression, walk its members.
@@ -2221,7 +2262,7 @@ fn aliasMethodIsVoid(ty: NodeIndex, member_name: []const u8, ctx: *const LintCon
                 if (classDataMethodIsVoid(cd, member_name, ctx)) return true;
             }
             // Or resolve to a known type alias.
-            if (heritageMethodIsVoid(op, op_name, member_name, ctx)) return true;
+            if (heritageMethodIsVoid(op_name, member_name, ctx)) return true;
         }
     }
     return false;
@@ -2514,7 +2555,8 @@ fn annotationFunctionReturnsVoid(ann: NodeIndex, ctx: *const LintContext) bool {
         return found_void;
     }
     if (ctx.nodeTag(ty) == .ts_type_reference) {
-        if (types.alias(ty, ctx)) |found| return types.ask(bool, .misused_void_annotation, found.decl, false, found.type_node, annotationFunctionReturnsVoid, ctx);
+        const name = ctx.tokenText(ctx.nodeMainToken(ty));
+        if (typeAliasBody(name, ctx)) |body| return annotationFunctionReturnsVoid(body, ctx);
         return false;
     }
     if (ctx.nodeTag(ty) != .ts_function_type) return false;
@@ -2588,7 +2630,7 @@ fn tsTypeIsAlwaysPromise(ty: NodeIndex, ctx: *const LintContext) bool {
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
         if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Thenable"))
             return true;
-        if (types.alias(inner, ctx)) |found| return types.ask(bool, .misused_always_promise, found.decl, false, found.type_node, tsTypeIsAlwaysPromise, ctx);
+        if (typeAliasBody(name, ctx)) |body| return tsTypeIsAlwaysPromise(body, ctx);
     }
     return false;
 }

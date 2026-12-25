@@ -19,7 +19,6 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -351,7 +350,7 @@ fn newCalleeIsPromiseLike(callee: NodeIndex, ctx: *const LintContext) bool {
     if (tag == .identifier) {
         const name = ctx.tokenText(ctx.nodeMainToken(callee));
         if (std.mem.eql(u8, name, "Promise")) return true;
-        if (types.extendsPromise(callee, name, ctx)) return true;
+        if (classExtendsPromise(name, ctx)) return true;
         if (identifierAliasesPromise(callee, ctx)) return true;
     } else if (tag == .member_expr or tag == .optional_member_expr) {
         // `new foo.bar(...)` — walk object's annotation, find the
@@ -402,7 +401,7 @@ fn receiverIsPromiseLike(node: NodeIndex, ctx: *const LintContext) bool {
         const name = ctx.tokenText(ctx.nodeMainToken(n));
         if (std.mem.eql(u8, name, "Promise")) return true;
         // Class declared as `class X extends Promise<T>` etc.
-        if (types.extendsPromise(n, name, ctx)) return true;
+        if (classExtendsPromise(name, ctx)) return true;
         // `const foo = Promise; foo.reject()` — alias.
         if (identifierAliasesPromise(n, ctx)) return true;
         // Annotated as PromiseConstructor / Promise / intersection.
@@ -454,6 +453,12 @@ fn identifierAliasesPromise(ident: NodeIndex, ctx: *const LintContext) bool {
     return std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(init)), "Promise");
 }
 
+fn classExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
+    // Use the shared declared-type-inheritance walker.  It handles
+    // both class extends chains and interface extends lists.
+    return ctx.declaredTypeInheritsFrom(name, "Promise");
+}
+
 const ERROR_NAMES = [_][]const u8{
     "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
     "URIError", "EvalError", "AggregateError",
@@ -464,28 +469,37 @@ fn isErrorClassNameStatic(name: []const u8) bool {
     return false;
 }
 
-fn classExtendsErrorLike(from: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
-    const decl = types.classIn(types.find(from, name, ctx), ctx) orelse return false;
-    return types.ask(bool, .reject_extends_error, decl, false, decl, classDeclIsErrorLike, ctx);
-}
-
-fn classDeclIsErrorLike(decl: NodeIndex, ctx: *const LintContext) bool {
+fn classExtendsErrorLike(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
-    const cd = types.classData(decl, ctx);
-    if (cd.super_class != .none) {
-        var sc = cd.super_class;
-        while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
-        if (tree.nodeTag(sc) == .identifier) {
-            const sname = tree.tokenText(tree.nodeMainToken(sc));
-            if (isErrorClassNameStatic(sname)) return true;
-            if (classExtendsErrorLike(sc, sname, ctx)) return true;
+    const total: u32 = @intCast(tree.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (tree.nodeTag(ni) != .class_decl) continue;
+        const data = tree.nodeData(ni);
+        const cd = tree.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        if (cd.name == .none) continue;
+        if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(cd.name)), name)) continue;
+        if (cd.super_class != .none) {
+            var sc = cd.super_class;
+            while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
+            if (tree.nodeTag(sc) == .identifier) {
+                const sname = tree.tokenText(tree.nodeMainToken(sc));
+                if (isErrorClassNameStatic(sname)) return true;
+                if (classExtendsErrorLike(sname, ctx)) return true;
+            }
         }
-    }
-    // Implements: any in ERROR_NAMES counts.
-    if (cd.impls_end > cd.impls_start and cd.impls_end <= tree.extra_data.len) {
-        for (tree.extra_data[cd.impls_start..cd.impls_end]) |tok| {
-            if (isErrorClassNameStatic(tree.tokenText(tok))) return true;
+        // Implements: any in ERROR_NAMES counts.
+        if (cd.impls_end > cd.impls_start) {
+            const ext_len: u32 = @intCast(tree.extra_data.len);
+            if (cd.impls_end <= ext_len) {
+                for (tree.extra_data[cd.impls_start..cd.impls_end]) |tok| {
+                    const iname = tree.tokenText(tok);
+                    if (isErrorClassNameStatic(iname)) return true;
+                }
+            }
         }
+        return false;
     }
     return false;
 }
@@ -565,7 +579,7 @@ fn exprIsErrorLike(node: NodeIndex, ctx: *const LintContext) bool {
             if (ctx.nodeTag(c) != .identifier) return false;
             const name = ctx.tokenText(ctx.nodeMainToken(c));
             if (isErrorClassNameStatic(name) and ctx.isGlobalReference(c)) return true;
-            return classExtendsErrorLike(c, name, ctx);
+            return classExtendsErrorLike(name, ctx);
         },
         .call_expr, .optional_call_expr => {
             var c = ctx.nodeData(n).lhs;
@@ -580,7 +594,7 @@ fn exprIsErrorLike(node: NodeIndex, ctx: *const LintContext) bool {
             if (ctx.nodeTag(c) != .identifier) return false;
             const name = ctx.tokenText(ctx.nodeMainToken(c));
             if (isErrorClassNameStatic(name) and ctx.isGlobalReference(c)) return true;
-            if (classExtendsErrorLike(c, name, ctx)) return true;
+            if (classExtendsErrorLike(name, ctx)) return true;
             // Imports — we don't follow modules; treat as ambiguous so
             // `createError()` from a library doesn't false-positive.
             if (identifierIsExternalImport(c, ctx)) return true;
@@ -850,9 +864,40 @@ fn identifierTypeIsErrorLike(ident: NodeIndex, ctx: *const LintContext) bool {
 }
 
 fn typeParamConstraintIsErrorLike(at: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
-    const parameter = types.typeParameter(at, name, ctx) orelse return false;
-    if (parameter.constraint == .none) return false;
-    return tsTypeIsErrorLike(parameter.constraint, ctx);
+    // Walk enclosing fn/class via spans to find a ts_type_parameter
+    // matching `name` declared inside it; check its constraint.
+    const tree = ctx.ast;
+    const from_span = ctx.nodeSpan(at);
+    var enclosing: NodeIndex = ctx.parentOf(at);
+    while (enclosing != .none) : (enclosing = ctx.parentOf(enclosing)) {
+        const t = ctx.nodeTag(enclosing);
+        if (t == .fn_decl or t == .async_fn_decl or t == .generator_fn_decl or
+            t == .async_generator_fn_decl or t == .ts_declare_function or
+            t == .fn_expr or t == .async_fn_expr or t == .generator_fn_expr or
+            t == .async_generator_fn_expr or t == .arrow_fn or t == .async_arrow_fn or
+            t == .method_def or t == .computed_method_def or
+            t == .class_decl or t == .class_expr)
+        {
+            const enclosing_span = ctx.nodeSpan(enclosing);
+            const total: u32 = @intCast(tree.nodes.len);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const ni: NodeIndex = @enumFromInt(i);
+                if (tree.nodeTag(ni) != .ts_type_parameter) continue;
+                if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(ni)), name)) continue;
+                const tp_span = ctx.nodeSpan(ni);
+                if (tp_span.start >= enclosing_span.start and
+                    tp_span.end <= enclosing_span.end and
+                    tp_span.end <= from_span.start)
+                {
+                    const constraint = tree.nodeData(ni).lhs;
+                    if (constraint == .none) return false;
+                    return tsTypeIsErrorLike(constraint, ctx);
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /// True when `obj[idx]` yields an Error-like value — walks the
@@ -892,11 +937,32 @@ fn resolveType(ty: NodeIndex, ctx: *const LintContext) NodeIndex {
     switch (ctx.nodeTag(t)) {
         .ts_indexed_access_type => return resolveIndexedAccess(t, ctx),
         .ts_type_reference => {
+            const name = ctx.tokenText(ctx.nodeMainToken(t));
             // Resolve type alias: type Wrapper<T> = body — substitute.
-            const found = types.alias(t, ctx) orelse return t;
-            // No args: return the body.  Type arguments aren't substituted here.
-            if (ctx.nodeData(t).rhs == .none) return found.type_node;
-            return substituteAliasBody(found.decl, t, ctx);
+            const tree = ctx.ast;
+            const total: u32 = @intCast(tree.nodes.len);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const ni: NodeIndex = @enumFromInt(i);
+                if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
+                const tad = tree.extraData(ast.TypeAliasData, @intFromEnum(tree.nodeData(ni).lhs));
+                if (!std.mem.eql(u8, tree.tokenText(tad.name), name)) continue;
+                // Found alias.  No args case: return body directly.
+                const rhs = ctx.nodeData(t).rhs;
+                if (rhs == .none) return tad.type_node;
+                // Args case: we don't perform real type-parameter
+                // substitution.  Best-effort: if the alias's body
+                // contains a single type parameter and one type arg,
+                // substitute textually-equivalent nodes by checking
+                // names.  For now, just return the body unchanged —
+                // calls in tsTypeIsErrorLike that walk the body will
+                // see the type parameter as a ts_type_reference whose
+                // name matches the alias's type param.  Substitute
+                // those via the surrounding scope.
+                // We attach the type args range so descendants can find them.
+                return substituteAliasBody(ni, t, ctx);
+            }
+            return t;
         },
         else => return t,
     }
@@ -1030,9 +1096,22 @@ fn indexedAccessIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
     }
     // `cur` is the base.  Must be a type_ref to an alias with type args.
     if (ctx.nodeTag(cur) != .ts_type_reference) return false;
-    const found = types.alias(cur, ctx) orelse return false;
+    const ref_name = ctx.tokenText(ctx.nodeMainToken(cur));
     const tree = ctx.ast;
-    const tad = tree.extraData(ast.TypeAliasData, @intFromEnum(tree.nodeData(found.decl).lhs));
+    const total: u32 = @intCast(tree.nodes.len);
+    var ai: u32 = 0;
+    var alias_decl: NodeIndex = .none;
+    while (ai < total) : (ai += 1) {
+        const ni: NodeIndex = @enumFromInt(ai);
+        if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const tad = tree.extraData(ast.TypeAliasData, @intFromEnum(tree.nodeData(ni).lhs));
+        if (std.mem.eql(u8, tree.tokenText(tad.name), ref_name)) {
+            alias_decl = ni;
+            break;
+        }
+    }
+    if (alias_decl == .none) return false;
+    const tad = tree.extraData(ast.TypeAliasData, @intFromEnum(tree.nodeData(alias_decl).lhs));
     // Build a subst map: alias type params (by name) → type args (NodeIndex).
     var subst_keys_buf: [4][]const u8 = undefined;
     var subst_vals_buf: [4]NodeIndex = undefined;
@@ -1083,7 +1162,7 @@ fn typeIsErrorLikeWithSubst(ty: NodeIndex, keys: []const []const u8, vals: []con
             }
             // Not a type param — apply normal Error-like check.
             if (isErrorClassNameStatic(name)) return true;
-            if (classExtendsErrorLike(t, name, ctx)) return true;
+            if (classExtendsErrorLike(name, ctx)) return true;
             // Utility wrappers (Readonly etc.) — walk arg with subst.
             if (std.mem.eql(u8, name, "Readonly") or std.mem.eql(u8, name, "NonNullable") or
                 std.mem.eql(u8, name, "Required") or std.mem.eql(u8, name, "Partial"))
@@ -1162,7 +1241,7 @@ fn tsTypeIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
     switch (ctx.nodeTag(ty)) {
         .ts_parenthesized_type => return tsTypeIsErrorLike(ctx.nodeData(ty).lhs, ctx),
         .ts_indexed_access_type => {
-            if (types.ask(bool, .reject_indexed, ty, false, ty, indexedAccessIsErrorLike, ctx)) return true;
+            if (indexedAccessIsErrorLike(ty, ctx)) return true;
             return tsTypeElementIsErrorLike(ctx.nodeData(ty).lhs, ctx);
         },
         .ts_union_type => {
@@ -1192,7 +1271,7 @@ fn tsTypeIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
         .ts_type_reference => {
             const name = ctx.tokenText(ctx.nodeMainToken(ty));
             if (isErrorClassNameStatic(name)) return true;
-            if (classExtendsErrorLike(ty, name, ctx)) return true;
+            if (classExtendsErrorLike(name, ctx)) return true;
             // Utility wrappers: Readonly<T> / NonNullable<T> / Required<T>
             // preserve the underlying type.  Walk the first type arg.
             if (std.mem.eql(u8, name, "Readonly") or std.mem.eql(u8, name, "NonNullable") or

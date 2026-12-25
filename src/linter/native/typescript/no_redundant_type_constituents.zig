@@ -11,7 +11,6 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
-const type_names = @import("../../type_names.zig");
 
 pub const meta = RuleMeta{
     .name = "no-redundant-type-constituents",
@@ -25,31 +24,32 @@ pub const needs_semantic = true;
 
 pub const relevant_tags = [_]Node.Tag{ .ts_union_type, .ts_intersection_type };
 
-const Primitive = enum { number, string, boolean, bigint };
-
-/// The upstream type flags the rule distinguishes.
-const Flag = enum {
+const Kind = enum {
+    other,
     any,
     never,
-    unknown,
-    primitive,
-    literal,
-    /// `boolean` reached through an alias.  It is the union `false | true`,
-    /// so it overrides literals in a union but is not the `boolean` keyword
-    /// in an intersection.
-    boolean_union,
-    other,
-    /// A name with no declaration the file can follow.  Only meaningful for a
-    /// direct constituent; inside an alias body it is treated as `other`.
-    unresolved,
+    unknown_t,
+    number_prim,
+    string_prim,
+    boolean_prim,
+    bigint_prim,
+    number_literal,
+    string_literal,
+    boolean_literal,
+    bigint_literal,
+    error_type,
+    /// Alias reference whose body is a UNION of literals (mixed or
+    /// not).  TSe reports on the alias rather than the primitive in
+    /// `T & primitive` cases.
+    number_literal_alias_union,
+    string_literal_alias_union,
+    boolean_literal_alias_union,
+    bigint_literal_alias_union,
 };
 
-/// One constituent of the type a node resolves to.
-const Part = struct {
-    flag: Flag,
-    primitive: Primitive = .string,
-    /// Source spelling of a literal; null is a template literal type.
-    spelling: ?[]const u8 = null,
+const MemberInfo = struct {
+    node: NodeIndex,
+    kind: Kind,
 };
 
 pub fn run(node: NodeIndex, ctx: *const LintContext) void {
@@ -65,39 +65,40 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     // Skip when inside a function return type — `string | never` etc.
     // are intentional there per TSe's checker behavior.
     if (isInReturnTypePosition(node, ctx)) return;
-    const raw_members = rangeOf(node, ctx);
-    if (raw_members.len < 2) return;
-
-    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer arena.deinit();
-    var eval: Evaluator = .{ .ctx = ctx, .arena = arena.allocator() };
-
-    var members: std.ArrayList(Member) = .empty;
-    for (raw_members) |raw| {
-        // Report on the inner expression rather than the surrounding parens.
-        const n = unparenthesized(@enumFromInt(raw), ctx);
-        const parts = eval.nodeParts(n) catch return;
-        members.append(eval.arena, .{ .node = n, .parts = parts }) catch return;
-    }
-
-    if (tag == .ts_union_type) {
-        reportUnion(members.items, eval.arena, ctx);
-    } else {
-        reportIntersection(members.items, ctx);
-    }
-}
-
-const Member = struct {
-    node: NodeIndex,
-    parts: []const Part,
-};
-
-fn rangeOf(node: NodeIndex, ctx: *const LintContext) []const u32 {
     const data = ctx.nodeData(node);
     const s = @intFromEnum(data.lhs);
     const e = @intFromEnum(data.rhs);
-    if (s >= e or e > ctx.ast.extra_data.len) return &.{};
-    return ctx.ast.extra_data[s..e];
+    if (s >= e or e > ctx.ast.extra_data.len) return;
+    const raw_members = ctx.ast.extra_data[s..e];
+    if (raw_members.len < 2) return;
+
+    // For each top-level member, classify it into ONE kind for the
+    // membership analysis.  Nested unions are treated as a single
+    // "literal_group" if all members are literals; this lets us
+    // report once on `(0 | 1)` rather than each literal individually.
+    var members_buf: [64]MemberInfo = undefined;
+    var members_len: usize = 0;
+    for (raw_members) |raw| {
+        if (members_len >= members_buf.len) break;
+        const m: NodeIndex = @enumFromInt(raw);
+        var n = m;
+        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
+        const k = if (ctx.nodeTag(n) == tag)
+            classifyNestedUnion(n, tag, ctx)
+        else
+            classifyMember(n, ctx);
+        // Report on `n` (parens stripped) so the diag matches the
+        // inner expression rather than the surrounding parens.
+        members_buf[members_len] = .{ .node = n, .kind = k };
+        members_len += 1;
+    }
+
+    if (tag == .ts_union_type) {
+        reportUnion(members_buf[0..members_len], ctx);
+        reportLiteralOverrides(raw_members, ctx);
+    } else {
+        reportIntersection(members_buf[0..members_len], ctx);
+    }
 }
 
 /// Compute the span for a ts_union_type / ts_intersection_type node
@@ -143,9 +144,138 @@ fn memberSpan(node: NodeIndex, ctx: *const LintContext) parser.span.Span {
     return sp;
 }
 
-fn reportNode(node: NodeIndex, msgid: []const u8, ctx: *const LintContext) void {
-    ctx.reportSpanWithMessageId(memberSpan(node, ctx), msgid);
+fn reportMember(m: MemberInfo, msgid: []const u8, ctx: *const LintContext) void {
+    ctx.reportSpanWithMessageId(memberSpan(m.node, ctx), msgid);
 }
+
+/// Nested same-kind union/intersection: classify as the FIRST member's
+/// kind if all members share a literal kind; otherwise .other.  This
+/// lets `(0 | 1)` report once when surrounded by a primitive.
+fn classifyNestedUnion(node: NodeIndex, expected_tag: Node.Tag, ctx: *const LintContext) Kind {
+    const data = ctx.nodeData(node);
+    const s = @intFromEnum(data.lhs);
+    const e = @intFromEnum(data.rhs);
+    if (s >= e or e > ctx.ast.extra_data.len) return .other;
+    var first: ?Kind = null;
+    for (ctx.ast.extra_data[s..e]) |raw| {
+        const m: NodeIndex = @enumFromInt(raw);
+        var n = m;
+        while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
+        const k = if (ctx.nodeTag(n) == expected_tag)
+            classifyNestedUnion(n, expected_tag, ctx)
+        else
+            classifyMember(n, ctx);
+        // Normalize alias-union variants to their base literal kind so
+        // mixed direct/aliased members of the same kind can group.
+        const norm = switch (k) {
+            .number_literal_alias_union => Kind.number_literal,
+            .string_literal_alias_union => Kind.string_literal,
+            .boolean_literal_alias_union => Kind.boolean_literal,
+            .bigint_literal_alias_union => Kind.bigint_literal,
+            else => k,
+        };
+        switch (norm) {
+            .number_literal, .string_literal, .bigint_literal, .boolean_literal => {
+                if (first == null) {
+                    first = norm;
+                } else if (first.? != norm) {
+                    return .other; // mixed literal kinds — too complex
+                }
+            },
+            else => return .other,
+        }
+    }
+    return first orelse .other;
+}
+
+fn classifyMember(node: NodeIndex, ctx: *const LintContext) Kind {
+    var n = node;
+    while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
+    const tag = ctx.nodeTag(n);
+    // Direct literal types (TS literal type position uses value-like nodes).
+    if (tag == .number_literal) return .number_literal;
+    if (tag == .string_literal) return .string_literal;
+    if (tag == .bigint_literal) return .bigint_literal;
+    if (tag == .template_literal or tag == .ts_template_literal_type) {
+        return .string_literal;
+    }
+    if (tag == .boolean_literal) return .boolean_literal;
+    if (tag == .unary_minus or tag == .unary_plus) {
+        const inner = classifyMember(ctx.nodeData(n).lhs, ctx);
+        if (inner == .number_literal or inner == .bigint_literal) return inner;
+        return .other;
+    }
+    if (tag == .ts_type_reference) {
+        // In TS type position, literal types (`'a'`, `0`, `42n`, `true`)
+        // and keyword types (`void`, `null`) all become ts_type_reference
+        // nodes whose main_token is the literal/keyword.  Inspect the
+        // token tag to recover the literal kind.
+        const main_tok = ctx.nodeMainToken(n);
+        const tok_tag = ctx.ast.tokenTag(main_tok);
+        switch (tok_tag) {
+            .number_literal => return .number_literal,
+            .bigint_literal => return .bigint_literal,
+            .string_literal => return .string_literal,
+            .kw_true, .kw_false => return .boolean_literal,
+            .kw_null, .kw_void, .kw_this => return .other,
+            .minus => {
+                // Negative numeric literal type `-1` / `-1n`. Parser
+                // points main_token at `-`; the literal follows.
+                if (main_tok + 1 < ctx.ast.tokens.len) {
+                    const next_tag = ctx.ast.tokenTag(main_tok + 1);
+                    if (next_tag == .number_literal) return .number_literal;
+                    if (next_tag == .bigint_literal) return .bigint_literal;
+                }
+            },
+            else => {},
+        }
+        const name = ctx.tokenText(main_tok);
+        if (std.mem.eql(u8, name, "any")) return .any;
+        if (std.mem.eql(u8, name, "never")) return .never;
+        if (std.mem.eql(u8, name, "unknown")) return .unknown_t;
+        if (std.mem.eql(u8, name, "number")) return .number_prim;
+        if (std.mem.eql(u8, name, "string")) return .string_prim;
+        if (std.mem.eql(u8, name, "boolean")) return .boolean_prim;
+        if (std.mem.eql(u8, name, "bigint")) return .bigint_prim;
+        // null / undefined / void / symbol / object / this — built-in
+        // type keywords that aren't error types but also aren't part of
+        // the literal-vs-primitive analysis.
+        if (std.mem.eql(u8, name, "null") or std.mem.eql(u8, name, "undefined") or
+            std.mem.eql(u8, name, "void") or std.mem.eql(u8, name, "symbol") or
+            std.mem.eql(u8, name, "object") or std.mem.eql(u8, name, "this") or
+            std.mem.eql(u8, name, "Date") or std.mem.eql(u8, name, "Promise") or
+            std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")
+        ) return .other;
+        // User-named type reference: look up the alias declaration's
+        // body AST and classify recursively. This preserves literal
+        // types (the checker widens them to primitives).
+        if (aliasBodyClassification(name, n, ctx)) |k| return k;
+        // No alias found — unresolved name → error type.
+        return .error_type;
+    }
+    // Negative literal type `-1`, `-1n`: parser wraps as ts_type_reference
+    // with main_token = `-`.  Already covered above.  Just in case the
+    // parser produces a unary_minus structure, fall back here.
+    return .other;
+}
+
+const Primitive = enum { number, string, boolean, bigint };
+
+const LiteralPart = struct {
+    primitive: Primitive,
+    // Null represents the upstream "template literal type" description.
+    spelling: ?[]const u8,
+    owns_spelling: bool = false,
+
+    fn deinit(self: LiteralPart, allocator: std.mem.Allocator) void {
+        if (self.owns_spelling) allocator.free(self.spelling.?);
+    }
+};
+
+const UnionParts = struct {
+    primitives: std.EnumSet(Primitive) = .{},
+    literals: std.ArrayList(struct { member: NodeIndex, part: LiteralPart }) = .empty,
+};
 
 fn unparenthesized(node: NodeIndex, ctx: *const LintContext) NodeIndex {
     var current = node;
@@ -155,7 +285,7 @@ fn unparenthesized(node: NodeIndex, ctx: *const LintContext) NodeIndex {
     return current;
 }
 
-fn directLiteral(node: NodeIndex, arena: std.mem.Allocator, ctx: *const LintContext) ?Part {
+fn directLiteral(node: NodeIndex, ctx: *const LintContext) ?LiteralPart {
     var tok = ctx.nodeMainToken(node);
     const negative = ctx.ast.tokenTag(tok) == .minus;
     if (negative) {
@@ -171,17 +301,31 @@ fn directLiteral(node: NodeIndex, arena: std.mem.Allocator, ctx: *const LintCont
     };
     const token = ctx.tokenText(tok);
     return .{
-        .flag = .literal,
         .primitive = primitive,
-        .spelling = if (negative) std.fmt.allocPrint(arena, "-{s}", .{token}) catch return null else token,
+        .spelling = if (negative) std.fmt.allocPrint(ctx.allocator, "-{s}", .{token}) catch return null else token,
+        .owns_spelling = negative,
     };
 }
 
-fn templateLiteral(node: NodeIndex, ctx: *const LintContext) ?Part {
+/// Only expand simple aliases bound by the parser's type references.
+/// Compound alias bodies are reduced types in upstream and must not
+/// be flattened as if their syntax were present at the reference.
+fn localAliasBody(node: NodeIndex, ctx: *const LintContext) NodeIndex {
+    const reference = ctx.nodeData(node);
+    if (reference.rhs != .none) return .none;
+    const binding = ctx.declOf(reference.lhs) orelse return .none;
+    const decl = ctx.parentOf(binding);
+    if (decl == .none or ctx.nodeTag(decl) != .ts_type_alias_decl) return .none;
+    const data = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
+    if (data.type_params != data.type_params_end) return .none;
+    return unparenthesized(data.type_node, ctx);
+}
+
+fn templateLiteral(node: NodeIndex, ctx: *const LintContext) ?LiteralPart {
     const head = ctx.nodeMainToken(node);
     const prefix = ctx.tokenText(head);
     if (ctx.ast.tokenTag(head) == .template_no_sub) {
-        return .{ .flag = .literal, .primitive = .string, .spelling = prefix };
+        return .{ .primitive = .string, .spelling = prefix };
     }
     // Limit interpolation to a single known open primitive. The checker
     // cannot reliably distinguish all finite, opaque and unresolved templates.
@@ -204,385 +348,77 @@ fn templateLiteral(node: NodeIndex, ctx: *const LintContext) ?Part {
         const has_suffix = suffix.len > 2 and std.mem.indexOfScalar(u8, suffix, '\\') == null;
         if (!has_prefix and !has_suffix) return null;
     }
-    return .{ .flag = .literal, .primitive = .string, .spelling = null };
+    return .{ .primitive = .string, .spelling = null };
 }
 
-/// An alias whose body is being classified.
-const Frame = struct {
-    decl: NodeIndex,
-    parent: ?*Frame,
-    depth: u32,
-    /// Set when the alias turns out to depend on itself.
-    circular: bool = false,
-};
-
-/// Where a type node is being read from.
-const Scope = struct {
-    frame: ?*Frame = null,
-    /// Type parameters of the alias being expanded, the arguments given for
-    /// them, and the scope those arguments were written in.
-    params: []const u32 = &.{},
-    args: []const u32 = &.{},
-    caller: ?*const Scope = null,
-};
-
-/// Bounds on expansion of generic aliases, which are not cached.  Cycles end
-/// through the frame stack, not through these.
-const max_depth = 128;
-const max_steps = 4096;
-const max_combinations = 64;
-
-const any_part = [_]Part{.{ .flag = .any }};
-const never_part = [_]Part{.{ .flag = .never }};
-const other_part = [_]Part{.{ .flag = .other }};
-
-const EvalError = std.mem.Allocator.Error;
-
-/// Resolves type nodes to the constituents upstream's checker would report:
-/// aliases are followed, unions flattened and reduced, and an alias that
-/// depends on itself is `any`.
-const Evaluator = struct {
-    ctx: *const LintContext,
-    arena: std.mem.Allocator,
-    cache: std.AutoHashMapUnmanaged(NodeIndex, []const Part) = .empty,
-    steps: u32 = 0,
-
-    /// Constituents of a direct member of a union or intersection.
-    fn nodeParts(self: *Evaluator, node: NodeIndex) EvalError![]const Part {
-        const n = unparenthesized(node, self.ctx);
-        if (n == .none) return &other_part;
-        if (self.ctx.nodeTag(n) == .ts_union_type) {
-            var all: std.ArrayList(Part) = .empty;
-            for (rangeOf(n, self.ctx)) |raw| {
-                try all.appendSlice(self.arena, try self.nodeParts(@enumFromInt(raw)));
-            }
-            return all.items;
-        }
-        self.steps = 0;
-        const parts = try self.typeOf(n, &.{});
-        const is_keyword = self.ctx.nodeTag(n) == .ts_type_reference and
-            std.mem.eql(u8, self.ctx.tokenText(self.ctx.nodeMainToken(n)), "boolean");
-        if (!is_keyword and isBoolean(parts)) {
-            return try self.single(.{ .flag = .boolean_union, .primitive = .boolean });
-        }
-        return parts;
+fn collectUnionParts(node: NodeIndex, member: NodeIndex, parts: *UnionParts, ctx: *const LintContext) void {
+    const current = unparenthesized(node, ctx);
+    if (current == .none) return;
+    if (ctx.nodeTag(current) == .ts_union_type) {
+        const data = ctx.nodeData(current);
+        const start = @intFromEnum(data.lhs);
+        const end = @intFromEnum(data.rhs);
+        if (start >= end or end > ctx.ast.extra_data.len) return;
+        for (ctx.ast.extra_data[start..end]) |raw| collectUnionParts(@enumFromInt(raw), member, parts, ctx);
+        return;
     }
 
-    fn single(self: *Evaluator, part: Part) EvalError![]const Part {
-        return try self.arena.dupe(Part, &.{part});
+    const tag = ctx.nodeTag(current);
+    const alias = if (tag == .ts_type_reference) localAliasBody(current, ctx) else .none;
+    const leaf = if (alias == .none) current else alias;
+    const leaf_tag = ctx.nodeTag(leaf);
+    const part = switch (leaf_tag) {
+        .ts_type_reference, .string_literal, .number_literal, .bigint_literal, .boolean_literal, .unary_minus => directLiteral(leaf, ctx),
+        .ts_template_literal_type => templateLiteral(leaf, ctx),
+        else => null,
+    };
+    if (part) |literal| {
+        parts.literals.append(ctx.allocator, .{ .member = member, .part = literal }) catch literal.deinit(ctx.allocator);
+        return;
     }
-
-    fn typeOf(self: *Evaluator, node: NodeIndex, scope: *const Scope) EvalError![]const Part {
-        const ctx = self.ctx;
-        const n = unparenthesized(node, ctx);
-        if (n == .none) return &other_part;
-        self.steps += 1;
-        if (self.steps > max_steps) return &other_part;
-        switch (ctx.nodeTag(n)) {
-            .ts_union_type => {
-                var all: std.ArrayList(Part) = .empty;
-                for (rangeOf(n, ctx)) |raw| {
-                    try all.appendSlice(self.arena, try self.typeOf(@enumFromInt(raw), scope));
-                }
-                return self.unite(all.items);
-            },
-            .ts_intersection_type => return self.intersect(rangeOf(n, ctx), scope),
-            .ts_type_reference => return self.reference(n, scope),
-            .string_literal, .number_literal, .bigint_literal, .boolean_literal, .unary_minus => {
-                return if (directLiteral(n, self.arena, ctx)) |part| self.single(part) else &other_part;
-            },
-            .template_literal, .ts_template_literal_type => {
-                return if (templateLiteral(n, ctx)) |part| self.single(part) else &other_part;
-            },
-            .ts_keyof_type => {
-                // `keyof X` depends on X; `readonly X[]` shares the node tag.
-                if (ctx.ast.tokenTag(ctx.nodeMainToken(n)) == .kw_keyof) {
-                    _ = try self.typeOf(ctx.nodeData(n).lhs, scope);
-                }
-                return &other_part;
-            },
-            .ts_indexed_access_type => {
-                _ = try self.typeOf(ctx.nodeData(n).lhs, scope);
-                _ = try self.typeOf(ctx.nodeData(n).rhs, scope);
-                return &other_part;
-            },
-            else => return &other_part,
-        }
-    }
-
-    fn reference(self: *Evaluator, node: NodeIndex, scope: *const Scope) EvalError![]const Part {
-        const ctx = self.ctx;
-        const data = ctx.nodeData(node);
-        const main_tok = ctx.nodeMainToken(node);
-        switch (ctx.ast.tokenTag(main_tok)) {
-            .number_literal, .bigint_literal, .string_literal, .kw_true, .kw_false, .minus => {
-                return if (directLiteral(node, self.arena, ctx)) |part| self.single(part) else &other_part;
-            },
-            .kw_null, .kw_void, .kw_this => return &other_part,
-            else => {},
-        }
-        const name = ctx.tokenText(main_tok);
-        if (std.mem.eql(u8, name, "any")) return &any_part;
-        if (std.mem.eql(u8, name, "never")) return &never_part;
-        if (std.mem.eql(u8, name, "unknown")) return self.single(.{ .flag = .unknown });
-        if (std.meta.stringToEnum(Primitive, name)) |primitive| {
-            return self.single(.{ .flag = .primitive, .primitive = primitive });
-        }
-        if (std.mem.eql(u8, name, "undefined") or std.mem.eql(u8, name, "symbol") or
-            std.mem.eql(u8, name, "object")) return &other_part;
-
-        for (scope.params, 0..) |raw, i| {
-            const param: NodeIndex = @enumFromInt(raw);
-            if (!std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(param)), name)) continue;
-            if (i < scope.args.len) return self.typeOf(@enumFromInt(scope.args[i]), scope.caller.?);
-            // A default sees only the parameters before its own.
-            var earlier = scope.*;
-            earlier.params = scope.params[0..i];
-            return self.typeOf(ctx.nodeData(param).rhs, &earlier);
-        }
-
-        // A qualified name is a `member_expr`; its root says whether the file
-        // declares anything by that name.
-        var root = data.lhs;
-        while (root != .none and ctx.nodeTag(root) == .member_expr) root = ctx.nodeData(root).lhs;
-        const binding = ctx.declOf(root);
-        const imported = if (binding) |b| isImported(b, ctx) else false;
-        // Finds what `declOf` cannot: a type exported by another block of a
-        // merged namespace.
-        if (!imported and root == data.lhs) {
-            const decls = type_names.find(node, name, ctx);
-            for (decls) |decl| {
-                if (ctx.nodeTag(decl) == .ts_type_alias_decl) return self.alias(decl, data.rhs, scope);
-            }
-            if (decls.len != 0) return &other_part;
-        }
-        if (binding != null and !imported) return &other_part;
-        if (std.mem.eql(u8, name, "Date") or std.mem.eql(u8, name, "Promise") or
-            std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) return &other_part;
-        return self.single(.{ .flag = .unresolved });
-    }
-
-    fn alias(self: *Evaluator, decl: NodeIndex, type_args: NodeIndex, scope: *const Scope) EvalError![]const Part {
-        const ctx = self.ctx;
-        var open = scope.frame;
-        while (open) |frame| : (open = frame.parent) {
-            if (frame.decl != decl) continue;
-            // Every alias from here back to the repeated one is in the cycle.
-            var member = scope.frame;
-            while (member) |m| : (member = m.parent) {
-                m.circular = true;
-                if (m == frame) break;
-            }
-            return &any_part;
-        }
-
-        const data = aliasData(decl, ctx);
-        const generic = data.type_params != data.type_params_end;
-        if (!generic) {
-            if (self.cache.get(decl)) |parts| return parts;
-        }
-        const depth = if (scope.frame) |f| f.depth + 1 else 0;
-        if (depth >= max_depth) return &other_part;
-
-        var frame: Frame = .{ .decl = decl, .parent = scope.frame, .depth = depth };
-        var inner: Scope = .{ .frame = &frame, .caller = scope };
-        if (generic and data.type_params_end <= ctx.ast.extra_data.len) {
-            inner.params = ctx.ast.extra_data[data.type_params..data.type_params_end];
-            if (type_args != .none) {
-                const range = ctx.extraData(ast.SubRange, @intFromEnum(type_args));
-                if (range.start <= range.end and range.end <= ctx.ast.extra_data.len) {
-                    inner.args = ctx.ast.extra_data[range.start..range.end];
-                }
-            }
-        }
-        var parts = try self.typeOf(data.type_node, &inner);
-        if (frame.circular) {
-            parts = &any_part;
-        } else if (parts.len == 1 and parts[0].flag == .unresolved) {
-            parts = &other_part;
-        }
-        if (!generic) try self.cache.put(self.arena, decl, parts);
-        return parts;
-    }
-
-    /// Union reduction: `any` and `unknown` absorb, `never` drops out,
-    /// repeated literals collapse, and a primitive absorbs its literals.
-    fn unite(self: *Evaluator, parts: []const Part) EvalError![]const Part {
-        var primitives: std.EnumSet(Primitive) = .{};
-        var has_unknown = false;
-        for (parts) |part| switch (part.flag) {
-            .any => return &any_part,
-            .unknown => has_unknown = true,
-            .primitive => primitives.insert(part.primitive),
-            else => {},
-        };
-        if (has_unknown) return self.single(.{ .flag = .unknown });
-        // `boolean` is `false | true`.
-        const has_boolean = primitives.contains(.boolean);
-        primitives.remove(.boolean);
-
-        var out: std.ArrayList(Part) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        var seen_primitive: std.EnumSet(Primitive) = .{};
-        var seen_other = false;
-        if (has_boolean) {
-            for ([_][]const u8{ "false", "true" }) |spelling| {
-                try self.addLiteral(&out, &seen, .{ .flag = .literal, .primitive = .boolean, .spelling = spelling });
-            }
-        }
-        for (parts) |part| switch (part.flag) {
-            .literal => if (!primitives.contains(part.primitive)) try self.addLiteral(&out, &seen, part),
-            .boolean_union => for ([_][]const u8{ "false", "true" }) |spelling| {
-                try self.addLiteral(&out, &seen, .{ .flag = .literal, .primitive = .boolean, .spelling = spelling });
-            },
-            .primitive => if (part.primitive != .boolean and !seen_primitive.contains(part.primitive)) {
-                seen_primitive.insert(part.primitive);
-                try out.append(self.arena, part);
-            },
-            .other, .unresolved => if (!seen_other) {
-                seen_other = true;
-                try out.append(self.arena, .{ .flag = .other });
-            },
-            .never, .any, .unknown => {},
-        };
-        if (out.items.len == 0) return &never_part;
-        return out.items;
-    }
-
-    fn addLiteral(self: *Evaluator, out: *std.ArrayList(Part), seen: *std.StringHashMapUnmanaged(void), part: Part) EvalError!void {
-        // Quote style does not distinguish string literals.
-        const spelling = part.spelling orelse "";
-        const value = if (part.primitive == .string and spelling.len >= 2) spelling[1 .. spelling.len - 1] else spelling;
-        const key = try std.fmt.allocPrint(self.arena, "{s}{}:{s}", .{ @tagName(part.primitive), part.spelling == null, value });
-        const entry = try seen.getOrPut(self.arena, key);
-        if (!entry.found_existing) try out.append(self.arena, part);
-    }
-
-    /// Intersection reduction, distributing over union members.
-    fn intersect(self: *Evaluator, members: []const u32, scope: *const Scope) EvalError![]const Part {
-        var combined: []const Part = &.{.{ .flag = .unknown }};
-        var has_any = false;
-        var has_never = false;
-        for (members) |raw| {
-            const parts = try self.typeOf(@enumFromInt(raw), scope);
-            if (parts.len == 1 and parts[0].flag == .any) has_any = true;
-            if (parts.len == 1 and parts[0].flag == .never) has_never = true;
-            if (has_any or has_never) continue;
-            if (combined.len * parts.len > max_combinations) return &other_part;
-            var next: std.ArrayList(Part) = .empty;
-            for (combined) |a| for (parts) |b| try next.append(self.arena, meet(a, b));
-            combined = try self.unite(next.items);
-        }
-        if (has_never) return &never_part;
-        if (has_any) return &any_part;
-        return combined;
-    }
-};
-
-fn aliasData(decl: NodeIndex, ctx: *const LintContext) ast.TypeAliasData {
-    return ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(decl).lhs));
+    if (leaf_tag != .ts_type_reference) return;
+    const tok = ctx.nodeMainToken(leaf);
+    if (ctx.nodeSpan(leaf).end != ctx.tokenEnd(tok)) return;
+    const primitive = std.meta.stringToEnum(Primitive, ctx.tokenText(tok)) orelse return;
+    parts.primitives.insert(primitive);
 }
 
-/// The intersection of two single types.
-fn meet(a: Part, b: Part) Part {
-    if (a.flag == .unknown) return b;
-    if (b.flag == .unknown) return a;
-    if (a.flag == .never or b.flag == .never) return never_part[0];
-    const a_known = a.flag == .primitive or a.flag == .literal;
-    const b_known = b.flag == .primitive or b.flag == .literal;
-    if (!a_known or !b_known) return other_part[0];
-    if (a.primitive != b.primitive) return never_part[0];
-    if (a.flag == .primitive) return b;
-    if (b.flag == .primitive) return a;
-    if (a.spelling == null or b.spelling == null) return other_part[0];
-    const x = a.spelling.?;
-    const y = b.spelling.?;
-    const same = if (a.primitive == .string and x.len >= 2 and y.len >= 2)
-        std.mem.eql(u8, x[1 .. x.len - 1], y[1 .. y.len - 1])
-    else
-        std.mem.eql(u8, x, y);
-    return if (same) a else never_part[0];
-}
-
-/// True for the constituents of `boolean`.
-fn isBoolean(parts: []const Part) bool {
-    if (parts.len == 1) return parts[0].flag == .primitive and parts[0].primitive == .boolean;
-    if (parts.len != 2) return false;
-    for (parts) |part| {
-        if (part.flag != .literal or part.primitive != .boolean) return false;
+fn reportLiteralOverrides(raw_members: []const u32, ctx: *const LintContext) void {
+    var parts: UnionParts = .{};
+    defer {
+        for (parts.literals.items) |entry| entry.part.deinit(ctx.allocator);
+        parts.literals.deinit(ctx.allocator);
     }
-    return true;
-}
-
-fn isImported(binding: NodeIndex, ctx: *const LintContext) bool {
-    var n = binding;
-    while (n != .none) : (n = ctx.parentOf(n)) {
-        if (ctx.nodeTag(n) == .import_decl) return true;
+    for (raw_members) |raw| {
+        const member = unparenthesized(@enumFromInt(raw), ctx);
+        collectUnionParts(member, member, &parts, ctx);
     }
-    return false;
-}
-
-fn hasLiteral(members: []const Member) bool {
-    for (members) |member| {
-        for (member.parts) |part| if (part.flag == .literal) return true;
-    }
-    return false;
-}
-
-/// An unresolved name is only reported next to a literal: the file alone
-/// cannot tell a missing name from a global type it does not declare.
-fn reportUnresolved(members: []const Member, ctx: *const LintContext) void {
-    if (!hasLiteral(members)) return;
-    for (members) |member| {
-        for (member.parts) |part| {
-            if (part.flag == .unresolved) reportNode(member.node, "errorTypeOverrides", ctx);
-        }
-    }
-}
-
-const Literal = struct { member: NodeIndex, part: Part };
-
-fn reportUnion(members: []const Member, arena: std.mem.Allocator, ctx: *const LintContext) void {
-    var literals: std.ArrayList(Literal) = .empty;
-    var primitives: std.EnumSet(Primitive) = .{};
-    for (members) |member| {
-        for (member.parts) |part| switch (part.flag) {
-            .any, .unknown => reportNode(member.node, "overrides", ctx),
-            .never => reportNode(member.node, "overridden", ctx),
-            .literal => literals.append(arena, .{ .member = member.node, .part = part }) catch return,
-            .primitive, .boolean_union => primitives.insert(part.primitive),
-            .other, .unresolved => {},
-        };
-    }
-    reportUnresolved(members, ctx);
-    reportLiteralOverrides(literals.items, primitives, arena, ctx);
-}
-
-fn reportLiteralOverrides(literals: []const Literal, primitives: std.EnumSet(Primitive), arena: std.mem.Allocator, ctx: *const LintContext) void {
     var order: [4]Primitive = undefined;
     var order_len: usize = 0;
     var seen: std.EnumSet(Primitive) = .{};
-    for (literals) |entry| {
+    for (parts.literals.items) |entry| {
         const primitive = entry.part.primitive;
-        if (!primitives.contains(primitive) or seen.contains(primitive)) continue;
+        if (!parts.primitives.contains(primitive) or seen.contains(primitive)) continue;
         seen.insert(primitive);
         order[order_len] = primitive;
         order_len += 1;
     }
 
     var values: std.ArrayList(?[]const u8) = .empty;
+    defer values.deinit(ctx.allocator);
     var start: usize = 0;
-    while (start < literals.len) {
-        const member = literals[start].member;
+    while (start < parts.literals.items.len) {
+        const member = parts.literals.items[start].member;
         var end = start + 1;
-        while (end < literals.len and literals[end].member == member) : (end += 1) {}
+        while (end < parts.literals.items.len and parts.literals.items[end].member == member) : (end += 1) {}
         for (order[0..order_len]) |primitive| {
             values.clearRetainingCapacity();
-            for (literals[start..end]) |entry| {
-                if (entry.part.primitive == primitive) values.append(arena, entry.part.spelling) catch return;
+            for (parts.literals.items[start..end]) |entry| {
+                if (entry.part.primitive == primitive) values.append(ctx.allocator, entry.part.spelling) catch return;
             }
             if (values.items.len == 0) continue;
-            const spellings = std.json.Stringify.valueAlloc(arena, values.items, .{}) catch return;
+            const spellings = std.json.Stringify.valueAlloc(ctx.allocator, values.items, .{}) catch return;
+            defer ctx.allocator.free(spellings);
             // Keep the report if its spellings cannot fit the wire's u16
             // data length. Use the already formatted `literal` field.
             const fits_wire = spellings.len <= std.math.maxInt(u16);
@@ -598,39 +434,171 @@ fn reportLiteralOverrides(literals: []const Literal, primitives: std.EnumSet(Pri
     }
 }
 
-fn reportIntersection(members: []const Member, ctx: *const LintContext) void {
-    var literals: std.EnumSet(Primitive) = .{};
-    var primitives: std.EnumSet(Primitive) = .{};
-    var has_union = false;
-    for (members) |member| {
-        if (member.parts.len >= 2) has_union = true;
-        for (member.parts) |part| switch (part.flag) {
-            .any, .never => reportNode(member.node, "overrides", ctx),
-            .unknown => reportNode(member.node, "overridden", ctx),
-            .literal => literals.insert(part.primitive),
-            .primitive => primitives.insert(part.primitive),
-            .boolean_union, .other, .unresolved => {},
-        };
+fn reportUnion(members: []const MemberInfo, ctx: *const LintContext) void {
+    // Pass 1: any/unknown override everything.
+    var any_seen = false;
+    var unknown_seen = false;
+    for (members) |m| {
+        if (m.kind == .any) any_seen = true;
+        if (m.kind == .unknown_t) unknown_seen = true;
     }
-    reportUnresolved(members, ctx);
-    // With a union member, only that member is reported, and only when a
-    // primitive in the intersection covers all of its constituents.
-    if (has_union) {
-        for (members) |member| {
-            if (member.parts.len < 2) continue;
-            for (member.parts) |part| {
-                if (part.flag != .literal or !primitives.contains(part.primitive)) break;
-            } else reportNode(member.node, "primitiveOverridden", ctx);
+    if (any_seen) {
+        for (members) |m| {
+            if (m.kind == .any) {
+                reportMember(m, "overrides", ctx);
+            }
         }
         return;
     }
-    for (members) |member| {
-        for (member.parts) |part| {
-            if (part.flag == .primitive and literals.contains(part.primitive)) {
-                reportNode(member.node, "primitiveOverridden", ctx);
+    if (unknown_seen) {
+        for (members) |m| {
+            if (m.kind == .unknown_t) {
+                reportMember(m, "overrides", ctx);
+            }
+        }
+        return;
+    }
+    // Pass 2: never is overridden by anything else (union with never).
+    for (members) |m| {
+        if (m.kind == .never) {
+            reportMember(m, "overridden", ctx);
+        }
+    }
+    const has_error = anyKind(members, .error_type);
+    // Pass 3: error type vs literal — fire on error_type with errorTypeOverrides.
+    if (has_error) {
+        const has_any_literal =
+            anyKind(members, .number_literal) or anyKind(members, .number_literal_alias_union) or
+            anyKind(members, .string_literal) or anyKind(members, .string_literal_alias_union) or
+            anyKind(members, .boolean_literal) or anyKind(members, .boolean_literal_alias_union) or
+            anyKind(members, .bigint_literal) or anyKind(members, .bigint_literal_alias_union);
+        if (has_any_literal) {
+            for (members) |m| {
+                if (m.kind == .error_type) {
+                    reportMember(m, "errorTypeOverrides", ctx);
+                }
             }
         }
     }
+}
+
+fn reportIntersection(members: []const MemberInfo, ctx: *const LintContext) void {
+    // any & T → result is any → fire on any (overrides).
+    // never & T → result is never → fire on never (overrides).
+    var any_seen = false;
+    var never_seen = false;
+    for (members) |m| {
+        if (m.kind == .any) any_seen = true;
+        if (m.kind == .never) never_seen = true;
+    }
+    if (any_seen) {
+        for (members) |m| {
+            if (m.kind == .any) {
+                reportMember(m, "overrides", ctx);
+            }
+        }
+        return;
+    }
+    if (never_seen) {
+        for (members) |m| {
+            if (m.kind == .never) {
+                reportMember(m, "overrides", ctx);
+            }
+        }
+        return;
+    }
+    // unknown & T → result is T → fire on unknown (overridden).
+    for (members) |m| {
+        if (m.kind == .unknown_t) {
+            reportMember(m, "overridden", ctx);
+        }
+    }
+    // primitive & literal_alias_union → fire on the alias.
+    // primitive & literal (direct OR single-literal-alias) → fire on the primitive.
+    const has_number_literal = anyKind(members, .number_literal) or anyKind(members, .number_literal_alias_union);
+    const has_string_literal = anyKind(members, .string_literal) or anyKind(members, .string_literal_alias_union);
+    const has_boolean_literal = anyKind(members, .boolean_literal) or anyKind(members, .boolean_literal_alias_union);
+    const has_bigint_literal = anyKind(members, .bigint_literal) or anyKind(members, .bigint_literal_alias_union);
+    const has_error = anyKind(members, .error_type);
+    // First pass: alias-unions report on themselves.
+    for (members) |m| {
+        const needs = switch (m.kind) {
+            .number_literal_alias_union => anyKind(members, .number_prim),
+            .string_literal_alias_union => anyKind(members, .string_prim),
+            .boolean_literal_alias_union => anyKind(members, .boolean_prim),
+            .bigint_literal_alias_union => anyKind(members, .bigint_prim),
+            else => false,
+        };
+        if (needs) reportMember(m, "primitiveOverridden", ctx);
+    }
+    // Second pass: direct primitives report when a non-alias-union
+    // literal companion exists.
+    for (members) |m| {
+        const needs: bool = switch (m.kind) {
+            .number_prim => anyKind(members, .number_literal),
+            .string_prim => anyKind(members, .string_literal),
+            .boolean_prim => anyKind(members, .boolean_literal),
+            .bigint_prim => anyKind(members, .bigint_literal),
+            else => false,
+        };
+        if (needs) reportMember(m, "primitiveOverridden", ctx);
+    }
+    if (has_error) {
+        const has_any_literal = has_number_literal or has_string_literal or
+            has_boolean_literal or has_bigint_literal;
+        if (has_any_literal) {
+            for (members) |m| {
+                if (m.kind == .error_type) {
+                    reportMember(m, "errorTypeOverrides", ctx);
+                }
+            }
+        }
+    }
+}
+
+fn anyKind(members: []const MemberInfo, k: Kind) bool {
+    for (members) |m| if (m.kind == k) return true;
+    return false;
+}
+
+/// Find the ts_type_alias_decl whose name matches and recursively
+/// classify its body type.  Returns null if no such alias found.
+fn aliasBodyClassification(name: []const u8, ref_node: NodeIndex, ctx: *const LintContext) ?Kind {
+    _ = ref_node;
+    const total: u32 = @intCast(ctx.ast.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ctx.nodeTag(ni) != .ts_type_alias_decl) continue;
+        const data = ctx.nodeData(ni);
+        if (data.lhs == .none) continue;
+        const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
+        const decl_name = ctx.tokenText(ad.name);
+        if (!std.mem.eql(u8, decl_name, name)) continue;
+        // Found.  Classify the body type node.
+        var body = ad.type_node;
+        if (body == .none) return .other;
+        while (ctx.nodeTag(body) == .ts_parenthesized_type) body = ctx.nodeData(body).lhs;
+        // If body is a UNION (regardless of intersection nesting),
+        // return the alias-union variant so TSe-style reporting can
+        // fire on the alias node rather than its primitive companion.
+        const bt = ctx.nodeTag(body);
+        if (bt == .ts_union_type) {
+            const inner = classifyNestedUnion(body, .ts_union_type, ctx);
+            return switch (inner) {
+                .number_literal => .number_literal_alias_union,
+                .string_literal => .string_literal_alias_union,
+                .boolean_literal => .boolean_literal_alias_union,
+                .bigint_literal => .bigint_literal_alias_union,
+                else => .other,
+            };
+        }
+        if (bt == .ts_intersection_type) {
+            return classifyNestedUnion(body, .ts_intersection_type, ctx);
+        }
+        return classifyMember(body, ctx);
+    }
+    return null;
 }
 
 fn isInReturnTypePosition(node: NodeIndex, ctx: *const LintContext) bool {
