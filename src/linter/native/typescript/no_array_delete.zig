@@ -21,6 +21,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -135,6 +136,8 @@ fn exprIsArrayLike(node: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_ts_type_is_array_like: Guard(bool) = .{};
+
 fn tsTypeIsArrayLike(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
     switch (ctx.nodeTag(ty)) {
@@ -180,13 +183,15 @@ fn tsTypeIsArrayLike(ty: NodeIndex, ctx: *const LintContext) bool {
                     const data = tree.nodeData(ni);
                     const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
                     if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-                    return tsTypeIsArrayLike(ad.type_node, ctx);
+                    if (in_ts_type_is_array_like.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_array_like.leave(ctx.allocator, ni, tsTypeIsArrayLike(ad.type_node, ctx));
                 }
                 if (ntag == .ts_type_parameter) {
                     if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(ni)), name)) continue;
                     const data = tree.nodeData(ni);
                     if (data.lhs == .none) continue;
-                    return tsTypeIsArrayLike(data.lhs, ctx);
+                    if (in_ts_type_is_array_like.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_array_like.leave(ctx.allocator, ni, tsTypeIsArrayLike(data.lhs, ctx));
                 }
             }
             return false;

@@ -1601,3 +1601,86 @@ test "no-unnecessary-type-parameters: class methods without type annotations" {
         },
     });
 }
+
+/// Runs one rule over a TypeScript source and checks how often it reports.
+fn expectReports(rule: []const u8, options: ?[]const u8, errors: usize, source: []const u8) !void {
+    // The type checker some rules build does not free everything it allocates.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var lex = try Lexer.tokenizeWithLanguage(gpa, source, .ts);
+    var tree = try Parser.parseWithLanguage(gpa, source, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(gpa, &tree, .{ .build_parents = true });
+    const diags = if (options) |json| blk: {
+        const config = try ez.config.parseConfigJson(gpa, try std.fmt.allocPrint(gpa,
+            \\{{"rules":{{"{s}":["error",{s}]}}}}
+        , .{ rule, json }));
+        break :blk try linter.lint(gpa, &tree, &sem, &config, .ts);
+    } else try linter.lintRulesByName(gpa, &tree, &sem, .ts, &.{rule});
+    testing.expectEqual(errors, countRule(diags, rule)) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ rule, source });
+        return err;
+    };
+}
+
+test "native rules: a type declaration that leads back to itself" {
+    const Case = struct { rule: []const u8, errors: usize = 0, code: []const u8 };
+    for ([_]Case{
+        .{ .rule = "no-redundant-type-constituents", .code = "type A = A | 'a';" },
+        .{ .rule = "await-thenable", .code = "async function f<T extends T>(x: T) { await x; }" },
+        .{ .rule = "await-thenable", .errors = 1, .code = "class C extends C {} async function f() { await new C(); }" },
+        .{ .rule = "await-thenable", .errors = 1, .code = "interface I extends J {} interface J extends I {} declare const v: I; async function f() { await v; }" },
+        .{ .rule = "no-floating-promises", .code = "type T = T | string; declare const v: T; v;" },
+        .{ .rule = "no-floating-promises", .code = "type T = T | string[]; declare const v: T; v;" },
+        .{ .rule = "no-floating-promises", .code = "type T = T | string; declare const v: T[]; v;" },
+        .{ .rule = "no-floating-promises", .code = "type T = T | string; declare const v: [T]; v;" },
+        .{ .rule = "no-floating-promises", .code = "function f<T extends T>(v: T) { v; }" },
+        .{ .rule = "only-throw-error", .errors = 1, .code = "class C extends C {} declare const e: C; throw e;" },
+        .{ .rule = "only-throw-error", .errors = 1, .code = "interface I extends I {} declare const e: I; throw e;" },
+        .{ .rule = "only-throw-error", .code = "function f<T extends T>(e: T) { throw e; }" },
+        .{ .rule = "only-throw-error", .code = "type T = T | Error; declare const e: T; throw e;" },
+        .{ .rule = "prefer-promise-reject-errors", .errors = 1, .code = "class C extends C {} declare const e: C; Promise.reject(e);" },
+        .{ .rule = "prefer-promise-reject-errors", .code = "type A<X> = { p: A<X>[\"p\"] }; declare const e: A<Error>[\"p\"]; Promise.reject(e);" },
+        .{ .rule = "no-misused-promises", .code = "type T = T; declare function g(cb: T): void; g(async () => {});" },
+        .{ .rule = "no-misused-promises", .errors = 1, .code = "type T = T | (() => void); declare function g(cb: T): void; g(async () => {});" },
+        .{ .rule = "no-misused-promises", .code = "type F<X> = F<X>; declare function g<X>(cb: F<X>): void; g<1>(async () => {});" },
+        .{ .rule = "no-misused-promises", .code = "type T = T; declare const p: T; if (p) {}" },
+        .{ .rule = "no-misused-promises", .code = "type T = typeof T; class K implements T { async m() {} }" },
+        .{ .rule = "no-misused-promises", .code = "type T = T; let cb: T; cb = async () => {};" },
+        .{ .rule = "no-misused-promises", .code = "type T = T | (() => Promise<void>); declare function g(cb: T): void; g(async () => {});" },
+        .{ .rule = "promise-function-async", .code = "type T = T; function f(): T { return null as any; }" },
+        .{ .rule = "promise-function-async", .code = "type T = T | Error; function f(): T { return Promise.resolve(); }" },
+        .{ .rule = "promise-function-async", .code = "interface I extends I {} function f(): I { return null as any; }" },
+        .{ .rule = "prefer-reduce-type-parameter", .code = "function f<T extends T>(x: T) { x.reduce((a, b) => a, [] as string[]); }" },
+        .{ .rule = "no-for-in-array", .code = "function f<T extends T>(v: T) { for (const k in v) {} }" },
+        .{ .rule = "no-for-in-array", .code = "type T = T | string; declare const v: T; for (const k in v) {}" },
+        .{ .rule = "no-array-delete", .code = "function f<T extends T>(v: T) { delete v[0]; }" },
+        .{ .rule = "no-array-delete", .code = "type T = T | string; declare const v: T; delete v[0];" },
+        .{ .rule = "no-unsafe-unary-minus", .code = "function f<T extends T>(x: T) { -x; }" },
+        .{ .rule = "no-unsafe-unary-minus", .code = "type T = T | 1; declare const n: T; -n;" },
+        .{ .rule = "no-unsafe-return", .errors = 1, .code = "type T = T; const v: T = () => (1 as any);" },
+        .{ .rule = "prefer-readonly-parameter-types", .code = "type A = A | 'x'; function f(a: A & { readonly b: 1 }) {}" },
+    }) |case| try expectReports(case.rule, null, case.errors, case.code);
+    for ([_]Case{
+        .{ .rule = "no-confusing-void-expression", .errors = 1, .code = "type T = T | string; const f = (): T => console.log();" },
+        .{ .rule = "no-confusing-void-expression", .errors = 1, .code = "type T = T | string; declare function g(cb: () => T): void; g(() => console.log());" },
+        .{ .rule = "no-confusing-void-expression", .errors = 1, .code = "type T = T | string; declare function g(cb: T): void; g(() => console.log());" },
+        .{ .rule = "no-confusing-void-expression", .code = "type T = T | { p: () => void }; const o: T = { p: () => console.log() };" },
+    }) |case| try expectReports(case.rule, "{\"ignoreVoidReturningFunctions\":true}", case.errors, case.code);
+}
+
+test "native rules: aliases that all refer to each other are each expanded once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const count = 14;
+    var source: std.ArrayList(u8) = .empty;
+    for (0..count) |i| {
+        try source.print(gpa, "type A{d} = A{d}", .{ i, (i + 1) % count });
+        for (2..count) |j| try source.print(gpa, " | A{d}", .{(i + j) % count});
+        try source.appendSlice(gpa, ";\n");
+    }
+    try source.appendSlice(gpa, "declare const v: A0; v; export function g(x: A0) {}");
+    try expectReports("no-floating-promises", null, 0, source.items);
+    try expectReports("prefer-readonly-parameter-types", null, 0, source.items);
+}

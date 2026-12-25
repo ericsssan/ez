@@ -16,6 +16,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const Span = parser.span.Span;
 
@@ -375,6 +376,8 @@ fn returnsPromise(node: NodeIndex, body: NodeIndex, ctx: *const LintContext) boo
     return bodyReturnsPromise(body, ctx);
 }
 
+threadlocal var in_type_node_is_promise_shaped: Guard(bool) = .{};
+
 /// True if `ty` is *itself* Promise-like (a single type reference,
 /// type alias resolving to Promise, etc.) — does not consider unions
 /// or intersections.
@@ -393,10 +396,13 @@ fn typeNodeIsPromiseShaped(ty: NodeIndex, allow_any: bool, ctx: *const LintConte
     if (interfaceExtendsPromise(name, ctx)) return true;
     if (typeAliasBody(name, ctx)) |alias| {
         // Strict for an alias: must resolve to an all-Promise type.
-        return annotationAllPromise(alias, true, allow_any, ctx);
+        if (in_type_node_is_promise_shaped.enter(ctx.allocator, alias, !allow_any)) |answer| return answer;
+        return in_type_node_is_promise_shaped.leave(ctx.allocator, alias, annotationAllPromise(alias, true, allow_any, ctx));
     }
     return false;
 }
+
+threadlocal var in_type_contains_promise: Guard(bool) = .{};
 
 fn typeContainsPromise(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
@@ -417,7 +423,10 @@ fn typeContainsPromise(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Thenable")) return true;
             if (allowedPromiseNamesContains(name, ctx)) return true;
             // Follow type alias.
-            if (typeAliasBody(name, ctx)) |body| return typeContainsPromise(body, ctx);
+            if (typeAliasBody(name, ctx)) |body| {
+                if (in_type_contains_promise.enter(ctx.allocator, body, false)) |answer| return answer;
+                return in_type_contains_promise.leave(ctx.allocator, body, typeContainsPromise(body, ctx));
+            }
             // Follow interface extends.
             if (interfaceExtendsPromise(name, ctx)) return true;
             return false;
@@ -485,6 +494,8 @@ fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
     return null;
 }
 
+threadlocal var in_interface_extends_promise: Guard(bool) = .{};
+
 /// True if there's an interface declared with this name that (directly
 /// or transitively) extends Promise / PromiseLike / Thenable.
 fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
@@ -498,18 +509,24 @@ fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
         const id = ctx.extraData(ast.InterfaceData, @intFromEnum(d.lhs));
         const nm = ctx.tokenText(id.name);
         if (!std.mem.eql(u8, nm, name)) continue;
-        // Iterate extends list.
-        if (id.extends_start >= id.extends_end or id.extends_end > ctx.ast.extra_data.len) return false;
-        for (ctx.ast.extra_data[id.extends_start..id.extends_end]) |raw| {
-            const ref: NodeIndex = @enumFromInt(raw);
-            if (ref == .none) continue;
-            const ref_name = ctx.tokenText(ctx.nodeMainToken(ref));
-            if (std.mem.eql(u8, ref_name, "Promise") or std.mem.eql(u8, ref_name, "PromiseLike") or
-                std.mem.eql(u8, ref_name, "Thenable")) return true;
-            if (allowedPromiseNamesContains(ref_name, ctx)) return true;
-            if (interfaceExtendsPromise(ref_name, ctx)) return true;
-        }
-        return false;
+        if (in_interface_extends_promise.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_interface_extends_promise.leave(ctx.allocator, ni, interfaceExtendsPromiseAt(ni, ctx));
+    }
+    return false;
+}
+
+fn interfaceExtendsPromiseAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const id = ctx.extraData(ast.InterfaceData, @intFromEnum(ctx.nodeData(ni).lhs));
+    // Iterate extends list.
+    if (id.extends_start >= id.extends_end or id.extends_end > ctx.ast.extra_data.len) return false;
+    for (ctx.ast.extra_data[id.extends_start..id.extends_end]) |raw| {
+        const ref: NodeIndex = @enumFromInt(raw);
+        if (ref == .none) continue;
+        const ref_name = ctx.tokenText(ctx.nodeMainToken(ref));
+        if (std.mem.eql(u8, ref_name, "Promise") or std.mem.eql(u8, ref_name, "PromiseLike") or
+            std.mem.eql(u8, ref_name, "Thenable")) return true;
+        if (allowedPromiseNamesContains(ref_name, ctx)) return true;
+        if (interfaceExtendsPromise(ref_name, ctx)) return true;
     }
     return false;
 }

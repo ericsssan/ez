@@ -20,6 +20,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -469,6 +470,8 @@ fn isErrorClassNameStatic(name: []const u8) bool {
     return false;
 }
 
+threadlocal var in_class_extends_error_like: Guard(bool) = .{};
+
 fn classExtendsErrorLike(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
@@ -480,26 +483,33 @@ fn classExtendsErrorLike(name: []const u8, ctx: *const LintContext) bool {
         const cd = tree.extraData(ast.ClassData, @intFromEnum(data.lhs));
         if (cd.name == .none) continue;
         if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(cd.name)), name)) continue;
-        if (cd.super_class != .none) {
-            var sc = cd.super_class;
-            while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
-            if (tree.nodeTag(sc) == .identifier) {
-                const sname = tree.tokenText(tree.nodeMainToken(sc));
-                if (isErrorClassNameStatic(sname)) return true;
-                if (classExtendsErrorLike(sname, ctx)) return true;
+        if (in_class_extends_error_like.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_class_extends_error_like.leave(ctx.allocator, ni, classExtendsErrorLikeAt(ni, ctx));
+    }
+    return false;
+}
+
+fn classExtendsErrorLikeAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const cd = tree.extraData(ast.ClassData, @intFromEnum(tree.nodeData(ni).lhs));
+    if (cd.super_class != .none) {
+        var sc = cd.super_class;
+        while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
+        if (tree.nodeTag(sc) == .identifier) {
+            const sname = tree.tokenText(tree.nodeMainToken(sc));
+            if (isErrorClassNameStatic(sname)) return true;
+            if (classExtendsErrorLike(sname, ctx)) return true;
+        }
+    }
+    // Implements: any in ERROR_NAMES counts.
+    if (cd.impls_end > cd.impls_start) {
+        const ext_len: u32 = @intCast(tree.extra_data.len);
+        if (cd.impls_end <= ext_len) {
+            for (tree.extra_data[cd.impls_start..cd.impls_end]) |tok| {
+                const iname = tree.tokenText(tok);
+                if (isErrorClassNameStatic(iname)) return true;
             }
         }
-        // Implements: any in ERROR_NAMES counts.
-        if (cd.impls_end > cd.impls_start) {
-            const ext_len: u32 = @intCast(tree.extra_data.len);
-            if (cd.impls_end <= ext_len) {
-                for (tree.extra_data[cd.impls_start..cd.impls_end]) |tok| {
-                    const iname = tree.tokenText(tok);
-                    if (isErrorClassNameStatic(iname)) return true;
-                }
-            }
-        }
-        return false;
     }
     return false;
 }
@@ -1072,10 +1082,17 @@ fn substituteAliasBody(alias_decl: NodeIndex, ref: NodeIndex, ctx: *const LintCo
     return .none;
 }
 
+threadlocal var in_indexed_access_is_error_like: Guard(bool) = .{};
+
 /// Walk an indexed_access chain rooted at a type-alias reference and
 /// substitute type-args into the alias body.  Matches the common
 /// 'Wrapper<Error>[\\'foo\\'][5]' pattern.
 fn indexedAccessIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
+    if (in_indexed_access_is_error_like.enter(ctx.allocator, ty, true)) |answer| return answer;
+    return in_indexed_access_is_error_like.leave(ctx.allocator, ty, indexedAccessIsErrorLikeExpand(ty, ctx));
+}
+
+fn indexedAccessIsErrorLikeExpand(ty: NodeIndex, ctx: *const LintContext) bool {
     // Collect indices from outermost to innermost.
     var indices_buf: [8]NodeIndex = undefined;
     var nidx: usize = 0;

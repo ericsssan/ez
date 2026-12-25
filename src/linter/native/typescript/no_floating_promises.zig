@@ -29,6 +29,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -192,6 +193,8 @@ fn calleeReturnsTupleOfPromises(ident: NodeIndex, ctx: *const LintContext) bool 
     }
 }
 
+threadlocal var in_ts_type_is_promise_tuple: Guard(bool) = .{};
+
 /// True when ty is a tuple type with at least one Promise element, OR a
 /// union containing such a tuple.
 fn tsTypeIsPromiseTuple(ty: NodeIndex, ctx: *const LintContext) bool {
@@ -236,7 +239,8 @@ fn tsTypeIsPromiseTuple(ty: NodeIndex, ctx: *const LintContext) bool {
                 const dd = tree.nodeData(ni);
                 const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
                 if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-                return tsTypeIsPromiseTuple(ad.type_node, ctx);
+                if (in_ts_type_is_promise_tuple.enter(ctx.allocator, ni, false)) |answer| return answer;
+                return in_ts_type_is_promise_tuple.leave(ctx.allocator, ni, tsTypeIsPromiseTuple(ad.type_node, ctx));
             }
             return false;
         },
@@ -289,6 +293,8 @@ fn memberExprDeclaredTypeIsPromiseArray(m: NodeIndex, ctx: *const LintContext) b
     // Walk one array level: the element type should itself be a promise-array.
     return tsTypeIsArrayOfPromiseArray(ty, ctx);
 }
+
+threadlocal var in_ts_type_is_promise_array: Guard(bool) = .{};
 
 /// True when ty is `Array<Promise<X>>` / `Promise<X>[]` / similar in
 /// any union/intersection member or alias body.
@@ -343,7 +349,8 @@ fn tsTypeIsPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
                     const dd = tree.nodeData(ni);
                     const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
                     if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-                    return tsTypeIsPromiseArray(ad.type_node, ctx);
+                    if (in_ts_type_is_promise_array.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_promise_array.leave(ctx.allocator, ni, tsTypeIsPromiseArray(ad.type_node, ctx));
                 }
                 if (tag == .ts_type_parameter) {
                     const tp_name = tree.tokenText(tree.nodeMainToken(ni));
@@ -351,7 +358,8 @@ fn tsTypeIsPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
                     // Per parser layout: lhs = constraint, rhs = default.
                     const dd = tree.nodeData(ni);
                     if (dd.lhs == .none) continue;
-                    return tsTypeIsPromiseArray(dd.lhs, ctx);
+                    if (in_ts_type_is_promise_array.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_promise_array.leave(ctx.allocator, ni, tsTypeIsPromiseArray(dd.lhs, ctx));
                 }
             }
             return false;
@@ -359,6 +367,8 @@ fn tsTypeIsPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
         else => return false,
     }
 }
+
+threadlocal var in_ts_type_is_array_of_promise_array: Guard(bool) = .{};
 
 fn tsTypeIsArrayOfPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
@@ -393,14 +403,16 @@ fn tsTypeIsArrayOfPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
                     const dd = tree.nodeData(ni);
                     const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
                     if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-                    return tsTypeIsArrayOfPromiseArray(ad.type_node, ctx);
+                    if (in_ts_type_is_array_of_promise_array.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_array_of_promise_array.leave(ctx.allocator, ni, tsTypeIsArrayOfPromiseArray(ad.type_node, ctx));
                 }
                 if (ntag == .ts_type_parameter) {
                     const tp_name = tree.tokenText(tree.nodeMainToken(ni));
                     if (!std.mem.eql(u8, tp_name, name)) continue;
                     const dd = tree.nodeData(ni);
                     if (dd.lhs == .none) continue;
-                    return tsTypeIsArrayOfPromiseArray(dd.lhs, ctx);
+                    if (in_ts_type_is_array_of_promise_array.enter(ctx.allocator, ni, false)) |answer| return answer;
+                    return in_ts_type_is_array_of_promise_array.leave(ctx.allocator, ni, tsTypeIsArrayOfPromiseArray(dd.lhs, ctx));
                 }
             }
             return false;
@@ -1051,6 +1063,8 @@ fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
     return false;
 }
 
+threadlocal var in_type_alias_body_is_promise: Guard(bool) = .{};
+
 /// Look for `type X = ...` and check if RHS is Promise-flavored.
 fn typeAliasBodyIsPromise(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
@@ -1063,7 +1077,8 @@ fn typeAliasBodyIsPromise(name: []const u8, ctx: *const LintContext) bool {
         const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
         const alias_name = tree.tokenText(ad.name);
         if (!std.mem.eql(u8, alias_name, name)) continue;
-        return tsTypeIsPromise(ad.type_node, ctx);
+        if (in_type_alias_body_is_promise.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_type_alias_body_is_promise.leave(ctx.allocator, ni, tsTypeIsPromise(ad.type_node, ctx));
     }
     return false;
 }
@@ -1128,6 +1143,8 @@ fn calleeIdentifierResolvesToPromiseConstructor(ident: NodeIndex, ctx: *const Li
     return interfaceExtendsPromiseConstructor(ifname, ctx);
 }
 
+threadlocal var in_interface_extends_promise_constructor: Guard(bool) = .{};
+
 /// True when `name` is an interface that transitively extends
 /// PromiseConstructor.  One hop only.
 fn interfaceExtendsPromiseConstructor(name: []const u8, ctx: *const LintContext) bool {
@@ -1140,16 +1157,23 @@ fn interfaceExtendsPromiseConstructor(name: []const u8, ctx: *const LintContext)
         const dd = tree.nodeData(ni);
         const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
         if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
-        if (id.extends_end <= id.extends_start) return false;
-        const ext_len: u32 = @intCast(tree.extra_data.len);
-        if (id.extends_end > ext_len) return false;
-        for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
-            const ext_name = tree.tokenText(tok);
-            if (std.mem.eql(u8, ext_name, "PromiseConstructor")) return true;
-            // One-hop transitively.
-            if (interfaceExtendsPromiseConstructor(ext_name, ctx)) return true;
-        }
-        return false;
+        if (in_interface_extends_promise_constructor.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_interface_extends_promise_constructor.leave(ctx.allocator, ni, interfaceExtendsPromiseConstructorAt(ni, ctx));
+    }
+    return false;
+}
+
+fn interfaceExtendsPromiseConstructorAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const id = tree.extraData(ast.InterfaceData, @intFromEnum(tree.nodeData(ni).lhs));
+    if (id.extends_end <= id.extends_start) return false;
+    const ext_len: u32 = @intCast(tree.extra_data.len);
+    if (id.extends_end > ext_len) return false;
+    for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
+        const ext_name = tree.tokenText(tok);
+        if (std.mem.eql(u8, ext_name, "PromiseConstructor")) return true;
+        // One-hop transitively.
+        if (interfaceExtendsPromiseConstructor(ext_name, ctx)) return true;
     }
     return false;
 }

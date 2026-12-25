@@ -12,6 +12,9 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const token_mod = @import("es_parser").token;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const walk_guard = @import("walk_guard.zig");
+const Guard = walk_guard.Guard;
+const KeyedGuard = walk_guard.KeyedGuard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 const TypeId = tymod.TypeId;
@@ -212,6 +215,9 @@ fn checkParam(param: NodeIndex, opts: Options, ctx: *const LintContext) void {
     ctx.reportSpanWithMessageId(.{ .start = ps.start, .end = ts.end }, "shouldBeReadonly");
 }
 
+const DeclAtDepth = struct { decl: NodeIndex, depth: u32 };
+threadlocal var in_declaration_is_deeply_readonly: KeyedGuard(DeclAtDepth, bool) = .{};
+
 /// Walk a TS type-annotation AST node, checking that every nested
 /// array/tuple/object is readonly.
 fn typeNodeIsDeeplyReadonly(node: NodeIndex, opts: Options, ctx: *const LintContext, depth: u32) bool {
@@ -320,13 +326,18 @@ fn typeNodeIsDeeplyReadonly(node: NodeIndex, opts: Options, ctx: *const LintCont
             const decl = ctx.typeDeclNode(name);
             if (decl != .none) {
                 const dtag = ctx.nodeTag(decl);
-                if (dtag == .ts_interface_decl) {
-                    return interfaceIsDeeplyReadonly(decl, opts, ctx, depth + 1);
-                }
-                if (dtag == .ts_type_alias_decl) {
-                    const body = ctx.typeAliasBodyNode(name);
-                    if (body == .none) return true;
-                    return typeNodeIsDeeplyReadonly(body, opts, ctx, depth + 1);
+                if (dtag == .ts_interface_decl or dtag == .ts_type_alias_decl) {
+                    // Declarations that refer to each other are otherwise
+                    // walked once per path up to the depth limit.
+                    const key: DeclAtDepth = .{ .decl = decl, .depth = depth };
+                    if (in_declaration_is_deeply_readonly.enter(ctx.allocator, key, true)) |answer| return answer;
+                    const answer = if (dtag == .ts_interface_decl)
+                        interfaceIsDeeplyReadonly(decl, opts, ctx, depth + 1)
+                    else blk: {
+                        const body = ctx.typeAliasBodyNode(name);
+                        break :blk body == .none or typeNodeIsDeeplyReadonly(body, opts, ctx, depth + 1);
+                    };
+                    return in_declaration_is_deeply_readonly.leave(ctx.allocator, key, answer);
                 }
             }
             return true;
@@ -406,6 +417,8 @@ fn memberValueTypeIsDeeplyReadonly(member: NodeIndex, opts: Options, ctx: *const
     return true;
 }
 
+threadlocal var in_type_node_is_primitive: Guard(bool) = .{};
+
 /// X used inside a Readonly<X> wrapper.  TSe enforces readonly at one
 /// level — for arrays/tuples, the elements still need to be deeply
 /// readonly; for type literals, each property's value-type must be
@@ -456,7 +469,10 @@ fn typeNodeIsPrimitive(node: NodeIndex, ctx: *const LintContext) bool {
     const decl = ctx.typeDeclNode(name);
     if (decl != .none and ctx.nodeTag(decl) == .ts_type_alias_decl) {
         const body = ctx.typeAliasBodyNode(name);
-        if (body != .none) return typeNodeIsPrimitive(body, ctx);
+        if (body != .none) {
+            if (in_type_node_is_primitive.enter(ctx.allocator, body, true)) |answer| return answer;
+            return in_type_node_is_primitive.leave(ctx.allocator, body, typeNodeIsPrimitive(body, ctx));
+        }
     }
     return false;
 }
