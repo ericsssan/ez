@@ -31,6 +31,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   with no return type or parameter annotation.
 - The type checker is updated. Pointers and slices to types it has built stay
   valid while a file is linted.
+- A conditional type distributed over a union resolves each branch without
+  `infer` bindings once instead of once per member.
 - Linting a file like the one in #127, with a recursive conditional type that
   expands through other generic types, now finishes.
 - Where the type checker leaves a conditional type alias unexpanded, its result
