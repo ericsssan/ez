@@ -11,6 +11,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 
@@ -47,6 +48,8 @@ fn receiverIsString(node: NodeIndex, ctx: *const LintContext) bool {
     return ctx.typeIdIsStringy(ctx.typeOfNode(node));
 }
 
+threadlocal var in_initializer_is_regex: Guard(bool) = .{};
+
 fn argIsNonGlobalRegex(arg: NodeIndex, ctx: *const LintContext) bool {
     var n = arg;
     while (ctx.nodeTag(n) == .grouping_expr) n = ctx.nodeData(n).lhs;
@@ -82,7 +85,8 @@ fn argIsNonGlobalRegex(arg: NodeIndex, ctx: *const LintContext) bool {
         if (dparent == .none or ctx.nodeTag(dparent) != .declarator) return false;
         const init = ctx.nodeData(dparent).rhs;
         if (init == .none) return false;
-        return argIsNonGlobalRegex(init, ctx);
+        if (in_initializer_is_regex.enter(ctx.allocator, init, false)) |answer| return answer;
+        return in_initializer_is_regex.leave(ctx.allocator, init, argIsNonGlobalRegex(init, ctx));
     }
     return false;
 }

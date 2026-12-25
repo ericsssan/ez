@@ -11,6 +11,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -90,6 +91,8 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     }
 }
 
+threadlocal var in_initializer_is_string: Guard(bool) = .{};
+
 /// Mirrors ESLint core's `isEvaluatedString` + the `getStaticValue`
 /// follow-on path used by `reportImpliedEvalCallExpression` — string
 /// literal, template literal, `+` BinaryExpression with one string
@@ -129,7 +132,8 @@ fn isEvaluatedString(n: NodeIndex, ctx: *const LintContext) bool {
         const decl_parent = ctx.parentOf(parent);
         if (decl_parent == .none) return false;
         if (ctx.nodeTag(decl_parent) != .const_decl) return false;
-        return isEvaluatedString(init, ctx);
+        if (in_initializer_is_string.enter(ctx.allocator, init, false)) |answer| return answer;
+        return in_initializer_is_string.leave(ctx.allocator, init, isEvaluatedString(init, ctx));
     }
     return false;
 }

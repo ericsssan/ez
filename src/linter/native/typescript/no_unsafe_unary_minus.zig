@@ -163,6 +163,8 @@ fn tsTypeIsNumberLike(ty: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_initializer_is_number_like: Guard(bool) = .{};
+
 fn declHasNumberLikeAnnotation(decl: NodeIndex, ctx: *const LintContext) bool {
     const dtag = ctx.nodeTag(decl);
     if (dtag == .identifier) {
@@ -173,7 +175,10 @@ fn declHasNumberLikeAnnotation(decl: NodeIndex, ctx: *const LintContext) bool {
         const dparent = ctx.parentOf(decl);
         if (dparent != .none and ctx.nodeTag(dparent) == .declarator) {
             const init = ctx.nodeData(dparent).rhs;
-            if (init != .none) return exprIsNumberLike(init, ctx);
+            if (init != .none) {
+                if (in_initializer_is_number_like.enter(ctx.allocator, init, false)) |answer| return answer;
+                return in_initializer_is_number_like.leave(ctx.allocator, init, exprIsNumberLike(init, ctx));
+            }
         }
         // Parameter binding: walk up to find a ts_type_annotation sibling.
         if (dparent != .none) {

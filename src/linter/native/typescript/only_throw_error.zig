@@ -232,6 +232,8 @@ fn exprIsErrorLike(node: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_initializer_is_error_like: Guard(bool) = .{};
+
 fn identifierTypeIsErrorLike(ident: NodeIndex, ctx: *const LintContext) bool {
     const sym = symbolForIdent(ident, ctx) orelse return false;
     const decl = ctx.semantic.symbols.getDeclNode(sym);
@@ -247,7 +249,10 @@ fn identifierTypeIsErrorLike(ident: NodeIndex, ctx: *const LintContext) bool {
     const dparent = ctx.parentOf(decl);
     if (dparent != .none and ctx.nodeTag(dparent) == .declarator) {
         const init = ctx.nodeData(dparent).rhs;
-        if (init != .none and exprIsErrorLike(init, ctx)) return true;
+        if (init != .none) {
+            if (in_initializer_is_error_like.enter(ctx.allocator, init, false)) |answer| return answer;
+            return in_initializer_is_error_like.leave(ctx.allocator, init, exprIsErrorLike(init, ctx));
+        }
     }
     return false;
 }

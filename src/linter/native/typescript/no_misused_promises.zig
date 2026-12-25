@@ -2725,6 +2725,8 @@ fn exprIsPromiseReturningFn(node: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_initializer_returns_promise: Guard(bool) = .{};
+
 fn identifierIsPromiseReturning(ident: NodeIndex, ctx: *const LintContext) bool {
     const sym = symbolForIdent(ident, ctx) orelse return false;
     const decl = ctx.semantic.symbols.getDeclNode(sym);
@@ -2750,7 +2752,8 @@ fn identifierIsPromiseReturning(ident: NodeIndex, ctx: *const LintContext) bool 
             .declarator => {
                 const init = ctx.nodeData(p).rhs;
                 if (init != .none) {
-                    if (initializerIsPromiseReturningFn(init, ctx)) return true;
+                    if (in_initializer_returns_promise.enter(ctx.allocator, init, false) orelse
+                        in_initializer_returns_promise.leave(ctx.allocator, init, initializerIsPromiseReturningFn(init, ctx))) return true;
                 }
             },
             else => {},
