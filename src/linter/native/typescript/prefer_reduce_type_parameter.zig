@@ -23,6 +23,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -189,6 +190,8 @@ fn tsTypeIsArrayLike(ty: NodeIndex, ctx: *const LintContext) bool {
     return tsTypeIsArrayLikeAt(ty, ty, ctx);
 }
 
+threadlocal var in_ts_type_is_array_like_at: Guard(bool) = .{};
+
 /// Same as tsTypeIsArrayLike but takes an `at` site used as the
 /// lookup anchor when chasing type-parameter constraints.
 fn tsTypeIsArrayLikeAt(ty: NodeIndex, at: NodeIndex, ctx: *const LintContext) bool {
@@ -216,7 +219,10 @@ fn tsTypeIsArrayLikeAt(ty: NodeIndex, at: NodeIndex, ctx: *const LintContext) bo
         // `at` anchor — constraint nodes themselves often lack a
         // parent in the parent index.
         if (lookupNearestTypeParameter(at, name, ctx)) |constraint| {
-            if (constraint != .none) return tsTypeIsArrayLikeAt(constraint, at, ctx);
+            if (constraint != .none) {
+                if (in_ts_type_is_array_like_at.enter(ctx.allocator, constraint, false)) |answer| return answer;
+                return in_ts_type_is_array_like_at.leave(ctx.allocator, constraint, tsTypeIsArrayLikeAt(constraint, at, ctx));
+            }
         }
     }
     return false;

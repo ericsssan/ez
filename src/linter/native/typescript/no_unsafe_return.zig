@@ -20,6 +20,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 
@@ -231,6 +232,8 @@ fn contextualReturnType(fn_node: NodeIndex, ctx: *const LintContext) ?tymod.Type
     }
 }
 
+threadlocal var in_function_type_return: Guard(?tymod.TypeId) = .{};
+
 /// Given a TS type annotation node (or a bare type node), if it
 /// resolves to a function type, return the function's return type as
 /// a TypeId; otherwise null.  Walks type-alias references one hop and
@@ -251,7 +254,8 @@ fn functionTypeReturn(ty_node: NodeIndex, ctx: *const LintContext) ?tymod.TypeId
     if (ctx.nodeTag(tn) == .ts_type_reference) {
         const name = ctx.tokenText(ctx.nodeMainToken(tn));
         if (resolveTypeAliasBody(name, ctx)) |aliased| {
-            return functionTypeReturn(aliased, ctx);
+            if (in_function_type_return.enter(ctx.allocator, aliased, tymod.ID_ANY)) |answer| return answer;
+            return in_function_type_return.leave(ctx.allocator, aliased, functionTypeReturn(aliased, ctx));
         }
         return null;
     }

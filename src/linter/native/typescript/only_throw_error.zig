@@ -25,6 +25,7 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const tymod = @import("ez_checker").types;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -123,6 +124,8 @@ fn errorClassNameIsBuiltin(callee: NodeIndex, name: []const u8, ctx: *const Lint
     return false;
 }
 
+threadlocal var in_class_extends_error: Guard(bool) = .{};
+
 fn classExtendsError(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
@@ -142,7 +145,8 @@ fn classExtendsError(name: []const u8, ctx: *const LintContext) bool {
         const sname = tree.tokenText(tree.nodeMainToken(sc));
         if (isErrorClassNameStatic(sname)) return true;
         // One transitive hop.
-        return classExtendsError(sname, ctx);
+        if (in_class_extends_error.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_class_extends_error.leave(ctx.allocator, ni, classExtendsError(sname, ctx));
     }
     return false;
 }
@@ -288,6 +292,8 @@ fn tsTypeIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_type_parameter_is_error_like: Guard(bool) = .{};
+
 fn typeParameterIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
@@ -298,10 +304,13 @@ fn typeParameterIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
         if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(ni)), name)) continue;
         const data = tree.nodeData(ni);
         if (data.lhs == .none) continue;
-        return tsTypeIsErrorLike(data.lhs, ctx);
+        if (in_type_parameter_is_error_like.enter(ctx.allocator, ni, true)) |answer| return answer;
+        return in_type_parameter_is_error_like.leave(ctx.allocator, ni, tsTypeIsErrorLike(data.lhs, ctx));
     }
     return false;
 }
+
+threadlocal var in_type_alias_is_error_like: Guard(bool) = .{};
 
 fn typeAliasIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
@@ -313,10 +322,13 @@ fn typeAliasIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
         const data = tree.nodeData(ni);
         const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
         if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-        return tsTypeIsErrorLike(ad.type_node, ctx);
+        if (in_type_alias_is_error_like.enter(ctx.allocator, ni, true)) |answer| return answer;
+        return in_type_alias_is_error_like.leave(ctx.allocator, ni, tsTypeIsErrorLike(ad.type_node, ctx));
     }
     return false;
 }
+
+threadlocal var in_interface_extends_error: Guard(bool) = .{};
 
 fn interfaceExtendsError(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
@@ -328,14 +340,21 @@ fn interfaceExtendsError(name: []const u8, ctx: *const LintContext) bool {
         const data = tree.nodeData(ni);
         const id = tree.extraData(ast.InterfaceData, @intFromEnum(data.lhs));
         if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
-        const ext_len: u32 = @intCast(tree.extra_data.len);
-        if (id.extends_end <= id.extends_start or id.extends_end > ext_len) return false;
-        for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
-            const ext_name = tree.tokenText(tok);
-            if (isErrorClassNameStatic(ext_name)) return true;
-            if (interfaceExtendsError(ext_name, ctx)) return true;
-        }
-        return false;
+        if (in_interface_extends_error.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_interface_extends_error.leave(ctx.allocator, ni, interfaceExtendsErrorAt(ni, ctx));
+    }
+    return false;
+}
+
+fn interfaceExtendsErrorAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const id = tree.extraData(ast.InterfaceData, @intFromEnum(tree.nodeData(ni).lhs));
+    const ext_len: u32 = @intCast(tree.extra_data.len);
+    if (id.extends_end <= id.extends_start or id.extends_end > ext_len) return false;
+    for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
+        const ext_name = tree.tokenText(tok);
+        if (isErrorClassNameStatic(ext_name)) return true;
+        if (interfaceExtendsError(ext_name, ctx)) return true;
     }
     return false;
 }

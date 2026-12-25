@@ -10,6 +10,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -561,6 +562,8 @@ fn anyKind(members: []const MemberInfo, k: Kind) bool {
     return false;
 }
 
+threadlocal var in_alias_body_classification: Guard(Kind) = .{};
+
 /// Find the ts_type_alias_decl whose name matches and recursively
 /// classify its body type.  Returns null if no such alias found.
 fn aliasBodyClassification(name: []const u8, ref_node: NodeIndex, ctx: *const LintContext) ?Kind {
@@ -575,30 +578,36 @@ fn aliasBodyClassification(name: []const u8, ref_node: NodeIndex, ctx: *const Li
         const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
         const decl_name = ctx.tokenText(ad.name);
         if (!std.mem.eql(u8, decl_name, name)) continue;
-        // Found.  Classify the body type node.
-        var body = ad.type_node;
-        if (body == .none) return .other;
-        while (ctx.nodeTag(body) == .ts_parenthesized_type) body = ctx.nodeData(body).lhs;
-        // If body is a UNION (regardless of intersection nesting),
-        // return the alias-union variant so TSe-style reporting can
-        // fire on the alias node rather than its primitive companion.
-        const bt = ctx.nodeTag(body);
-        if (bt == .ts_union_type) {
-            const inner = classifyNestedUnion(body, .ts_union_type, ctx);
-            return switch (inner) {
-                .number_literal => .number_literal_alias_union,
-                .string_literal => .string_literal_alias_union,
-                .boolean_literal => .boolean_literal_alias_union,
-                .bigint_literal => .bigint_literal_alias_union,
-                else => .other,
-            };
-        }
-        if (bt == .ts_intersection_type) {
-            return classifyNestedUnion(body, .ts_intersection_type, ctx);
-        }
-        return classifyMember(body, ctx);
+        if (in_alias_body_classification.enter(ctx.allocator, ni, .any)) |answer| return answer;
+        return in_alias_body_classification.leave(ctx.allocator, ni, aliasClassification(ni, ctx));
     }
     return null;
+}
+
+fn aliasClassification(ni: NodeIndex, ctx: *const LintContext) Kind {
+    const ad = ctx.extraData(ast.TypeAliasData, @intFromEnum(ctx.nodeData(ni).lhs));
+    // Classify the body type node.
+    var body = ad.type_node;
+    if (body == .none) return .other;
+    while (ctx.nodeTag(body) == .ts_parenthesized_type) body = ctx.nodeData(body).lhs;
+    // If body is a UNION (regardless of intersection nesting),
+    // return the alias-union variant so TSe-style reporting can
+    // fire on the alias node rather than its primitive companion.
+    const bt = ctx.nodeTag(body);
+    if (bt == .ts_union_type) {
+        const inner = classifyNestedUnion(body, .ts_union_type, ctx);
+        return switch (inner) {
+            .number_literal => .number_literal_alias_union,
+            .string_literal => .string_literal_alias_union,
+            .boolean_literal => .boolean_literal_alias_union,
+            .bigint_literal => .bigint_literal_alias_union,
+            else => .other,
+        };
+    }
+    if (bt == .ts_intersection_type) {
+        return classifyNestedUnion(body, .ts_intersection_type, ctx);
+    }
+    return classifyMember(body, ctx);
 }
 
 fn isInReturnTypePosition(node: NodeIndex, ctx: *const LintContext) bool {

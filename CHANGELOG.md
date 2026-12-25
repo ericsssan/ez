@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native TypeScript rules that follow type aliases, type parameter constraints
+  and `extends` clauses stop when a walk reaches a declaration it is already
+  expanding.
 - `@typescript-eslint/no-unsafe-assignment`, `preserve-caught-error`,
   `@typescript-eslint/await-thenable` and `sort-keys` handle object literals
   with a comma after a spread, such as `{ ...a, }`.

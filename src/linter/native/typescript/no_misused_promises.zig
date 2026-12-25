@@ -24,6 +24,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -982,6 +983,8 @@ fn annotationParamIsVoidFnSubst(
     return typeIsVoidReturningFnAnnAfterSubst(param_ann, names[0..n], nodes[0..n], ctx);
 }
 
+threadlocal var in_type_is_void_returning_fn_ann_after_subst: Guard(bool) = .{};
+
 /// Substitute T in the param annotation, then ask "is the resulting
 /// type a void-returning function?".
 fn typeIsVoidReturningFnAnnAfterSubst(
@@ -1003,7 +1006,8 @@ fn typeIsVoidReturningFnAnnAfterSubst(
         }
         // Type alias — peel and recurse.
         if (typeAliasBody(name, ctx)) |body| {
-            return typeIsVoidReturningFnAnnAfterSubst(body, names, nodes, ctx);
+            if (in_type_is_void_returning_fn_ann_after_subst.enter(ctx.allocator, body, false)) |answer| return answer;
+            return in_type_is_void_returning_fn_ann_after_subst.leave(ctx.allocator, body, typeIsVoidReturningFnAnnAfterSubst(body, names, nodes, ctx));
         }
     }
     return typeIsVoidReturningFn(ann, ctx);
@@ -1045,6 +1049,8 @@ fn typeIsVoidReturningFn(ann: NodeIndex, ctx: *const LintContext) bool {
     return typeIsVoidReturningFnInner(ty, ctx);
 }
 
+threadlocal var in_type_is_void_returning_fn_inner: Guard(bool) = .{};
+
 fn typeIsVoidReturningFnInner(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
     var inner = ty;
@@ -1076,7 +1082,10 @@ fn typeIsVoidReturningFnInner(ty: NodeIndex, ctx: *const LintContext) bool {
     if (tag == .ts_type_reference) {
         // Type alias?
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
-        if (typeAliasBody(name, ctx)) |body| return typeIsVoidReturningFnInner(body, ctx);
+        if (typeAliasBody(name, ctx)) |body| {
+            if (in_type_is_void_returning_fn_inner.enter(ctx.allocator, body, false)) |answer| return answer;
+            return in_type_is_void_returning_fn_inner.leave(ctx.allocator, body, typeIsVoidReturningFnInner(body, ctx));
+        }
     }
     if (tag == .ts_type_literal) {
         // `{ (): void }` call signature in type literal.
@@ -1148,6 +1157,8 @@ fn annotationContainsPromise(ann: NodeIndex, ctx: *const LintContext) bool {
     return typeContainsPromiseInner(ty, ctx);
 }
 
+threadlocal var in_type_contains_promise_inner: Guard(bool) = .{};
+
 fn typeContainsPromiseInner(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
     var inner = ty;
@@ -1165,7 +1176,10 @@ fn typeContainsPromiseInner(ty: NodeIndex, ctx: *const LintContext) bool {
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
         if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Thenable"))
             return true;
-        if (typeAliasBody(name, ctx)) |body| return typeContainsPromiseInner(body, ctx);
+        if (typeAliasBody(name, ctx)) |body| {
+            if (in_type_contains_promise_inner.enter(ctx.allocator, body, false)) |answer| return answer;
+            return in_type_contains_promise_inner.leave(ctx.allocator, body, typeContainsPromiseInner(body, ctx));
+        }
     }
     return false;
 }
@@ -2063,6 +2077,8 @@ fn heritageMethodIsVoidWithRef(
     return false;
 }
 
+threadlocal var in_heritage_method_is_void: Guard(bool) = .{};
+
 fn heritageMethodIsVoid(type_name: []const u8, member_name: []const u8, ctx: *const LintContext) bool {
     const total: u32 = @intCast(ctx.ast.nodes.len);
     var i: u32 = 0;
@@ -2085,7 +2101,8 @@ fn heritageMethodIsVoid(type_name: []const u8, member_name: []const u8, ctx: *co
     }
     // Type alias fallback: type Foo = { ... } & { ... }.
     if (typeAliasBody(type_name, ctx)) |body| {
-        return aliasMethodIsVoid(body, member_name, ctx, 0);
+        if (in_heritage_method_is_void.enter(ctx.allocator, body, false)) |answer| return answer;
+        return in_heritage_method_is_void.leave(ctx.allocator, body, aliasMethodIsVoid(body, member_name, ctx, 0));
     }
     return false;
 }
@@ -2538,6 +2555,8 @@ fn fieldMatchesVoidReturning(m: NodeIndex, name: []const u8, ctx: *const LintCon
     return false;
 }
 
+threadlocal var in_annotation_function_returns_void: Guard(bool) = .{};
+
 /// True when the annotation describes a function type whose return
 /// type is `void` (peels parens / union / type-alias references).
 fn annotationFunctionReturnsVoid(ann: NodeIndex, ctx: *const LintContext) bool {
@@ -2556,7 +2575,10 @@ fn annotationFunctionReturnsVoid(ann: NodeIndex, ctx: *const LintContext) bool {
     }
     if (ctx.nodeTag(ty) == .ts_type_reference) {
         const name = ctx.tokenText(ctx.nodeMainToken(ty));
-        if (typeAliasBody(name, ctx)) |body| return annotationFunctionReturnsVoid(body, ctx);
+        if (typeAliasBody(name, ctx)) |body| {
+            if (in_annotation_function_returns_void.enter(ctx.allocator, body, false)) |answer| return answer;
+            return in_annotation_function_returns_void.leave(ctx.allocator, body, annotationFunctionReturnsVoid(body, ctx));
+        }
         return false;
     }
     if (ctx.nodeTag(ty) != .ts_function_type) return false;
@@ -2603,6 +2625,8 @@ fn identifierTypeIsAlwaysPromise(ident: NodeIndex, ctx: *const LintContext) bool
     return tsTypeIsAlwaysPromise(ctx.nodeData(bd.rhs).lhs, ctx);
 }
 
+threadlocal var in_ts_type_is_always_promise: Guard(bool) = .{};
+
 /// True if every union arm is a Promise/PromiseLike/Thenable.
 fn tsTypeIsAlwaysPromise(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
@@ -2630,7 +2654,10 @@ fn tsTypeIsAlwaysPromise(ty: NodeIndex, ctx: *const LintContext) bool {
         const name = ctx.tokenText(ctx.nodeMainToken(inner));
         if (std.mem.eql(u8, name, "Promise") or std.mem.eql(u8, name, "PromiseLike") or std.mem.eql(u8, name, "Thenable"))
             return true;
-        if (typeAliasBody(name, ctx)) |body| return tsTypeIsAlwaysPromise(body, ctx);
+        if (typeAliasBody(name, ctx)) |body| {
+            if (in_ts_type_is_always_promise.enter(ctx.allocator, body, false)) |answer| return answer;
+            return in_ts_type_is_always_promise.leave(ctx.allocator, body, tsTypeIsAlwaysPromise(body, ctx));
+        }
     }
     return false;
 }

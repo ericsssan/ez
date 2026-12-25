@@ -20,6 +20,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 
@@ -546,6 +547,8 @@ fn annotationFunctionReturnsNonPromise(ty: NodeIndex, ctx: *const LintContext) b
     return tsTypeIsDefinitelyNonPromise(fd.body, ctx);
 }
 
+threadlocal var in_ts_type_is_definitely_non_promise: Guard(bool) = .{};
+
 fn tsTypeIsDefinitelyNonPromise(ty: NodeIndex, ctx: *const LintContext) bool {
     if (ty == .none) return false;
     var t = ty;
@@ -562,7 +565,10 @@ fn tsTypeIsDefinitelyNonPromise(ty: NodeIndex, ctx: *const LintContext) bool {
                 std.mem.eql(u8, name, "symbol")) return true;
             // Chase to a type parameter's constraint (one hop).
             if (lookupNearestTypeParameter(t, name, ctx)) |constraint| {
-                if (constraint != .none) return tsTypeIsDefinitelyNonPromise(constraint, ctx);
+                if (constraint != .none) {
+                    if (in_ts_type_is_definitely_non_promise.enter(ctx.allocator, constraint, false)) |answer| return answer;
+                    return in_ts_type_is_definitely_non_promise.leave(ctx.allocator, constraint, tsTypeIsDefinitelyNonPromise(constraint, ctx));
+                }
             }
             return false;
         },
@@ -622,6 +628,8 @@ fn identifierIsTypeParameter(node: NodeIndex, ctx: *const LintContext) bool {
     return false;
 }
 
+threadlocal var in_ts_type_is_definitely_non_promise_at: Guard(bool) = .{};
+
 /// Same as tsTypeIsDefinitelyNonPromise but uses `at` as the lookup
 /// site when chasing type-parameter constraints — needed because
 /// constraint node's `parentOf` is often not set, so we can't walk
@@ -640,7 +648,10 @@ fn tsTypeIsDefinitelyNonPromiseAt(ty: NodeIndex, at: NodeIndex, ctx: *const Lint
                 std.mem.eql(u8, name, "boolean") or std.mem.eql(u8, name, "bigint") or
                 std.mem.eql(u8, name, "symbol")) return true;
             if (lookupNearestTypeParameter(at, name, ctx)) |constraint| {
-                if (constraint != .none) return tsTypeIsDefinitelyNonPromiseAt(constraint, at, ctx);
+                if (constraint != .none) {
+                    if (in_ts_type_is_definitely_non_promise_at.enter(ctx.allocator, constraint, false)) |answer| return answer;
+                    return in_ts_type_is_definitely_non_promise_at.leave(ctx.allocator, constraint, tsTypeIsDefinitelyNonPromiseAt(constraint, at, ctx));
+                }
             }
             return false;
         },
@@ -858,6 +869,8 @@ fn newExprConstructsPromise(node: NodeIndex, ctx: *const LintContext) bool {
     return classHasThenMethod(name, ctx);
 }
 
+threadlocal var in_class_has_then_method: Guard(bool) = .{};
+
 /// True when class `name` declares a `.then` method directly, or
 /// transitively via its `extends` superclass.
 fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
@@ -872,19 +885,29 @@ fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
         if (cd.name == .none) continue;
         const cname = tree.tokenText(tree.nodeMainToken(cd.name));
         if (!std.mem.eql(u8, cname, name)) continue;
-        if (classBodyHasThen(cd.body, ctx)) return true;
-        if (cd.super_class != .none) {
-            var sc = cd.super_class;
-            while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
-            if (tree.nodeTag(sc) == .identifier) {
-                const sname = tree.tokenText(tree.nodeMainToken(sc));
-                if (classHasThenMethod(sname, ctx)) return true;
-            }
-        }
-        return false;
+        if (in_class_has_then_method.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_class_has_then_method.leave(ctx.allocator, ni, classHasThenMethodAt(ni, ctx));
     }
     return false;
 }
+
+fn classHasThenMethodAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const data = tree.nodeData(ni);
+    const cd = tree.extraData(ast.ClassData, @intFromEnum(data.lhs));
+    if (classBodyHasThen(cd.body, ctx)) return true;
+    if (cd.super_class != .none) {
+        var sc = cd.super_class;
+        while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
+        if (tree.nodeTag(sc) == .identifier) {
+            const sname = tree.tokenText(tree.nodeMainToken(sc));
+            if (classHasThenMethod(sname, ctx)) return true;
+        }
+    }
+    return false;
+}
+
+threadlocal var in_interface_has_then_method: Guard(bool) = .{};
 
 fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
@@ -896,32 +919,40 @@ fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
         const dd = tree.nodeData(ni);
         const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
         if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
-        const ext_len: u32 = @intCast(tree.extra_data.len);
-        if (id.body_start > id.body_end or id.body_end > ext_len) return false;
-        for (tree.extra_data[id.body_start..id.body_end]) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
-            const mtag = tree.nodeTag(m);
-            const md = tree.nodeData(m);
-            const key_node: NodeIndex = switch (mtag) {
-                .ts_method_signature => blk: {
-                    const sig = tree.extraData(ast.InterfaceSigData, @intFromEnum(md.lhs));
-                    break :blk sig.key;
-                },
-                .ts_property_signature => md.lhs,
-                else => continue,
-            };
-            if (key_node == .none) continue;
-            const key = tree.tokenText(tree.nodeMainToken(key_node));
-            if (std.mem.eql(u8, key, "then")) return true;
+        if (in_interface_has_then_method.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_interface_has_then_method.leave(ctx.allocator, ni, interfaceHasThenMethodAt(ni, ctx));
+    }
+    return false;
+}
+
+fn interfaceHasThenMethodAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const dd = tree.nodeData(ni);
+    const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
+    const ext_len: u32 = @intCast(tree.extra_data.len);
+    if (id.body_start > id.body_end or id.body_end > ext_len) return false;
+    for (tree.extra_data[id.body_start..id.body_end]) |raw| {
+        const m: NodeIndex = @enumFromInt(raw);
+        const mtag = tree.nodeTag(m);
+        const md = tree.nodeData(m);
+        const key_node: NodeIndex = switch (mtag) {
+            .ts_method_signature => blk: {
+                const sig = tree.extraData(ast.InterfaceSigData, @intFromEnum(md.lhs));
+                break :blk sig.key;
+            },
+            .ts_property_signature => md.lhs,
+            else => continue,
+        };
+        if (key_node == .none) continue;
+        const key = tree.tokenText(tree.nodeMainToken(key_node));
+        if (std.mem.eql(u8, key, "then")) return true;
+    }
+    // Walk heritage.
+    if (id.extends_end > id.extends_start) {
+        for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
+            const ext_name = tree.tokenText(tok);
+            if (interfaceHasThenMethod(ext_name, ctx)) return true;
         }
-        // Walk heritage.
-        if (id.extends_end > id.extends_start) {
-            for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
-                const ext_name = tree.tokenText(tok);
-                if (interfaceHasThenMethod(ext_name, ctx)) return true;
-            }
-        }
-        return false;
     }
     return false;
 }
@@ -1033,6 +1064,8 @@ fn tsTypeIsPromise(ty: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_resolve_alias_is_promise: Guard(bool) = .{};
+
 fn resolveAliasIsPromise(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
@@ -1043,10 +1076,13 @@ fn resolveAliasIsPromise(name: []const u8, ctx: *const LintContext) bool {
         const data = tree.nodeData(ni);
         const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
         if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-        return tsTypeIsPromise(ad.type_node, ctx);
+        if (in_resolve_alias_is_promise.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_resolve_alias_is_promise.leave(ctx.allocator, ni, tsTypeIsPromise(ad.type_node, ctx));
     }
     return false;
 }
+
+threadlocal var in_interface_extends_promise: Guard(bool) = .{};
 
 fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
     const tree = ctx.ast;
@@ -1058,17 +1094,25 @@ fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
         const dd = tree.nodeData(ni);
         const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
         if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
-        if (id.extends_end <= id.extends_start) return false;
-        const ext_len: u32 = @intCast(tree.extra_data.len);
-        if (id.extends_end > ext_len) return false;
-        for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
-            const ext_name = tree.tokenText(tok);
-            if (std.mem.eql(u8, ext_name, "Promise") or
-                std.mem.eql(u8, ext_name, "PromiseLike") or
-                std.mem.eql(u8, ext_name, "Thenable")) return true;
-            if (interfaceExtendsPromise(ext_name, ctx)) return true;
-        }
-        return false;
+        if (in_interface_extends_promise.enter(ctx.allocator, ni, false)) |answer| return answer;
+        return in_interface_extends_promise.leave(ctx.allocator, ni, interfaceExtendsPromiseAt(ni, ctx));
+    }
+    return false;
+}
+
+fn interfaceExtendsPromiseAt(ni: NodeIndex, ctx: *const LintContext) bool {
+    const tree = ctx.ast;
+    const dd = tree.nodeData(ni);
+    const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
+    if (id.extends_end <= id.extends_start) return false;
+    const ext_len: u32 = @intCast(tree.extra_data.len);
+    if (id.extends_end > ext_len) return false;
+    for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
+        const ext_name = tree.tokenText(tok);
+        if (std.mem.eql(u8, ext_name, "Promise") or
+            std.mem.eql(u8, ext_name, "PromiseLike") or
+            std.mem.eql(u8, ext_name, "Thenable")) return true;
+        if (interfaceExtendsPromise(ext_name, ctx)) return true;
     }
     return false;
 }

@@ -14,6 +14,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 
@@ -471,9 +472,16 @@ fn applyPathToAnnotation(
     return typeNodeContainsVoid(n, ctx);
 }
 
+threadlocal var in_type_node_contains_void: Guard(bool) = .{};
+
 /// True when a type-position AST node represents `void` or a union
 /// containing it.
 fn typeNodeContainsVoid(node: NodeIndex, ctx: *const LintContext) bool {
+    if (in_type_node_contains_void.enter(ctx.allocator, node, false)) |answer| return answer;
+    return in_type_node_contains_void.leave(ctx.allocator, node, typeNodeContainsVoidExpand(node, ctx));
+}
+
+fn typeNodeContainsVoidExpand(node: NodeIndex, ctx: *const LintContext) bool {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     var hop: u8 = 0;
@@ -500,9 +508,16 @@ fn typeNodeContainsVoid(node: NodeIndex, ctx: *const LintContext) bool {
     return false;
 }
 
+threadlocal var in_function_type_return_node: Guard(?NodeIndex) = .{};
+
 /// For a type-position node that names a function type (directly or
 /// through a type alias), return its return-type AST node.
 fn functionTypeReturnNode(node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
+    if (in_function_type_return_node.enter(ctx.allocator, node, null)) |answer| return answer;
+    return in_function_type_return_node.leave(ctx.allocator, node, functionTypeReturnNodeExpand(node, ctx));
+}
+
+fn functionTypeReturnNodeExpand(node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     var hop: u8 = 0;
@@ -581,10 +596,17 @@ fn typeofReturnNode(node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
     return first_ret;
 }
 
+threadlocal var in_type_literal_property_type_node: Guard(?NodeIndex) = .{};
+
 /// Walk a type-literal AST node looking for a property whose name
 /// matches `key`; return its annotated-type node when found.  Peels
 /// parens / unions / intersections so `{a: T} | {a: U}` matches.
 fn typeLiteralPropertyTypeNode(node: NodeIndex, key: []const u8, ctx: *const LintContext) ?NodeIndex {
+    if (in_type_literal_property_type_node.enter(ctx.allocator, node, null)) |answer| return answer;
+    return in_type_literal_property_type_node.leave(ctx.allocator, node, typeLiteralPropertyTypeNodeExpand(node, key, ctx));
+}
+
+fn typeLiteralPropertyTypeNodeExpand(node: NodeIndex, key: []const u8, ctx: *const LintContext) ?NodeIndex {
     var n = node;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     // Resolve `Foo` (type alias / interface reference) to its body
@@ -769,9 +791,16 @@ fn functionTypeParamNode(node: NodeIndex, idx: usize, ctx: *const LintContext) ?
     return paramAnnotationAt(fd.params, fd.params_end, idx, ctx);
 }
 
+threadlocal var in_annotation_function_returns_void: Guard(bool) = .{};
+
 /// Inspect a type-annotation node and report whether ANY call
 /// signature it describes returns a type that includes `void`.
 fn annotationFunctionReturnsVoid(ann: NodeIndex, ctx: *const LintContext) bool {
+    if (in_annotation_function_returns_void.enter(ctx.allocator, ann, false)) |answer| return answer;
+    return in_annotation_function_returns_void.leave(ctx.allocator, ann, annotationFunctionReturnsVoidExpand(ann, ctx));
+}
+
+fn annotationFunctionReturnsVoidExpand(ann: NodeIndex, ctx: *const LintContext) bool {
     var n = ann;
     while (ctx.nodeTag(n) == .ts_parenthesized_type) n = ctx.nodeData(n).lhs;
     // Peel a type-alias reference: `type Foo = () => void; ...: Foo`.
