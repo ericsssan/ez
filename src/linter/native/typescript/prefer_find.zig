@@ -15,6 +15,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -187,6 +188,8 @@ fn calleePropIsFilter(callee: NodeIndex, ctx: *const LintContext) bool {
     return false;
 }
 
+threadlocal var in_initializer_is_zero: Guard(bool) = .{};
+
 fn isZeroIsh(node: NodeIndex, ctx: *const LintContext) bool {
     var n = node;
     while (ctx.nodeTag(n) == .grouping_expr) n = ctx.nodeData(n).lhs;
@@ -222,7 +225,8 @@ fn isZeroIsh(node: NodeIndex, ctx: *const LintContext) bool {
         if (dparent == .none or ctx.nodeTag(dparent) != .declarator) return false;
         const init = ctx.nodeData(dparent).rhs;
         if (init == .none) return false;
-        return isZeroIsh(init, ctx);
+        if (in_initializer_is_zero.enter(ctx.allocator, init, false)) |answer| return answer;
+        return in_initializer_is_zero.leave(ctx.allocator, init, isZeroIsh(init, ctx));
     }
     return false;
 }

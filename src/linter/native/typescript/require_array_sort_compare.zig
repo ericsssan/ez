@@ -14,6 +14,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -101,6 +102,8 @@ fn callExprArgCount(node: NodeIndex, ctx: *const LintContext) usize {
     return end - start;
 }
 
+threadlocal var in_initializer_is_string_array: Guard(bool) = .{};
+
 fn exprIsStringArray(node: NodeIndex, ctx: *const LintContext) bool {
     const tag = ctx.nodeTag(node);
     if (tag == .array_literal) {
@@ -140,7 +143,10 @@ fn exprIsStringArray(node: NodeIndex, ctx: *const LintContext) bool {
         const dparent = ctx.parentOf(decl);
         if (dparent != .none and ctx.nodeTag(dparent) == .declarator) {
             const init = ctx.nodeData(dparent).rhs;
-            if (init != .none) return exprIsStringArray(init, ctx);
+            if (init != .none) {
+                if (in_initializer_is_string_array.enter(ctx.allocator, init, false)) |answer| return answer;
+                return in_initializer_is_string_array.leave(ctx.allocator, init, exprIsStringArray(init, ctx));
+            }
         }
     }
     return false;

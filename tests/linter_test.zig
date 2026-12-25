@@ -1684,3 +1684,66 @@ test "native rules: aliases that all refer to each other are each expanded once"
     try expectReports("no-floating-promises", null, 0, source.items);
     try expectReports("prefer-readonly-parameter-types", null, 0, source.items);
 }
+
+test "native rules: an initializer that leads back to itself" {
+    const Case = struct { rule: []const u8, errors: usize = 0, code: []const u8 };
+    for ([_]Case{
+        .{ .rule = "no-misused-promises", .code = "const a = () => { return b(); }; const b = () => { return a(); }; export async function g() { if (a()) {} }" },
+        .{ .rule = "no-misused-promises", .errors = 1, .code = "const a = () => { return a(); }; declare const b: () => Promise<void>; if (a()) {} if (b()) {}" },
+        .{ .rule = "prefer-promise-reject-errors", .errors = 1, .code = "const a: any = a; Promise.reject(a);" },
+        .{ .rule = "prefer-promise-reject-errors", .errors = 1, .code = "const a = a || a; Promise.reject(a);" },
+        .{ .rule = "prefer-promise-reject-errors", .errors = 1, .code = "class C { x = this.y; y = this.x; m() { Promise.reject(this.x); } }" },
+        .{ .rule = "only-throw-error", .errors = 1, .code = "const a: string[] = a; throw a;" },
+        .{ .rule = "no-floating-promises", .code = "const a = b; const b = a; a;" },
+        .{ .rule = "no-floating-promises", .code = "const a = a.then(a); a;" },
+        .{ .rule = "no-floating-promises", .code = "const a = { p: a.p }; a.p;" },
+        .{ .rule = "no-floating-promises", .code = "const a = { p: b.p }; const b = { p: a.p }; a.p;" },
+        .{ .rule = "await-thenable", .errors = 1, .code = "const a: string[] = a; async function f() { await a; }" },
+        .{ .rule = "no-unsafe-argument", .code = "const a = a; a(1);" },
+        .{ .rule = "prefer-regexp-exec", .code = "const a = a; 'x'.match(a);" },
+        .{ .rule = "prefer-find", .code = "declare const xs: string[]; const a = -a; xs.filter(Boolean).at(a);" },
+        .{ .rule = "no-unnecessary-condition", .code = "const b = b; declare const o: { x?: { y: string } } | undefined; if (o[b]) {} o?.[b];" },
+    }) |case| try expectReports(case.rule, null, case.errors, case.code);
+}
+
+test "no-implied-eval: a JavaScript initializer that leads back to itself" {
+    const diags = try lintSource("/* global setTimeout */\nconst a = a + 'x'; setTimeout(a);");
+    defer linter.freeDiagnostics(testing.allocator, diags);
+    try testing.expectEqual(1, countRule(diags, "no-implied-eval"));
+}
+
+test "no-floating-promises: a property of a value with a named type" {
+    for ([_][]const u8{
+        "class D {} class C { foo() { const d: D = new C(); d.x; } } interface C { new (): D; }",
+        "interface C { x: number } declare class C { y: number } declare var c: C; c.x; c.y;",
+    }) |code| try expectReports("no-floating-promises", null, 0, code);
+}
+
+fn rep(comptime n: usize, comptime digit: *const [1]u8) *const [n]u8 {
+    const digits: [n]u8 = @splat(digit[0]);
+    return &digits;
+}
+
+test "no-loss-of-precision: binary, octal and hexadecimal literals" {
+    const exact = [_][]const u8{
+        "0b" ++ rep(53, "1") ++ ";",
+        "0b1" ++ rep(200, "0") ++ ";",
+        "0b" ++ rep(300, "0") ++ "11;",
+        "0o1" ++ rep(341, "0") ++ ";",
+        "0x1" ++ rep(255, "0") ++ ";",
+        "017777_77777;",
+        "0B0;",
+    };
+    const lossy = [_][]const u8{
+        "0b" ++ rep(54, "1") ++ ";",
+        "0B" ++ rep(83, "1") ++ ";",
+        "0b1" ++ rep(1024, "0") ++ ";",
+        "0o" ++ rep(40, "7") ++ ";",
+        "0O1" ++ rep(342, "0") ++ ";",
+        "0x" ++ rep(32, "f") ++ ";",
+        "0" ++ rep(30, "7") ++ ";",
+        "0b1" ++ rep(300, "0") ++ "1;",
+    };
+    for (exact) |code| try expectReports("no-loss-of-precision", null, 0, code);
+    for (lossy) |code| try expectReports("no-loss-of-precision", null, 1, code);
+}

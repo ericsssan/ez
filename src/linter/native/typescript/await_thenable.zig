@@ -837,6 +837,8 @@ fn identifierCallReturnsPromise(ident: NodeIndex, ctx: *const LintContext) bool 
     return false;
 }
 
+threadlocal var in_initializer_is_thenable: Guard(bool) = .{};
+
 fn identifierTypeIsPromise(ident: NodeIndex, ctx: *const LintContext) bool {
     if (ctx.typeNodeIsPromise(ident)) return true;
     const sym = symbolForIdent(ident, ctx) orelse return false;
@@ -852,7 +854,10 @@ fn identifierTypeIsPromise(ident: NodeIndex, ctx: *const LintContext) bool {
     const dparent = ctx.parentOf(decl);
     if (dparent != .none and ctx.nodeTag(dparent) == .declarator) {
         const init = ctx.nodeData(dparent).rhs;
-        if (init != .none and exprIsThenable(init, ctx)) return true;
+        if (init != .none) {
+            if (in_initializer_is_thenable.enter(ctx.allocator, init, false)) |answer| return answer;
+            return in_initializer_is_thenable.leave(ctx.allocator, init, exprIsThenable(init, ctx));
+        }
     }
     return false;
 }

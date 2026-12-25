@@ -27,6 +27,7 @@ const symbol_mod = parser.symbol;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
 pub const meta = RuleMeta{
@@ -413,6 +414,8 @@ fn paramsFromRange(start: u32, end: u32, ctx: *const LintContext) ?ParamDecl {
     return .{ .params = ctx.ast.extra_data[start..end] };
 }
 
+threadlocal var in_initializer_params: Guard(?ParamDecl) = .{};
+
 /// Walk the declaration node of the symbol → the enclosing fn_decl /
 /// fn_expr / arrow_fn (if the binding was initialized by one).
 fn paramsForDecl(decl: NodeIndex, ctx: *const LintContext) ?ParamDecl {
@@ -437,7 +440,9 @@ fn paramsForDecl(decl: NodeIndex, ctx: *const LintContext) ?ParamDecl {
             // const f = function(...) {} / const f = (...) => ... — the
             // init slot carries the fn/arrow expression.
             const data = ctx.nodeData(parent);
-            return resolveCalleeParams(unwrapGrouping(data.rhs, ctx), ctx);
+            const init = unwrapGrouping(data.rhs, ctx);
+            if (in_initializer_params.enter(ctx.allocator, init, null)) |answer| return answer;
+            return in_initializer_params.leave(ctx.allocator, init, resolveCalleeParams(init, ctx));
         },
         else => return null,
     }

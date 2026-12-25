@@ -7,6 +7,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
+const Guard = @import("walk_guard.zig").Guard;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
 const TypeId = tymod.TypeId;
@@ -585,6 +586,8 @@ fn checkOptionalChainReceiver(recv: NodeIndex, op_node: NodeIndex, ctx: *const L
     }
 }
 
+threadlocal var in_const_string_key: Guard(?[]const u8) = .{};
+
 /// For a mid-chain receiver, return the type the next `?.` operator
 /// actually tests — i.e. the property's *declared* type (NOT the
 /// chain-result type, which has `undefined` added by upstream `?.`).
@@ -600,7 +603,8 @@ fn constStringKey(key: NodeIndex, ctx: *const LintContext) ?[]const u8 {
     }
     if (tag == .identifier) {
         if (ctx.constInitializerOf(n)) |init_node| {
-            return constStringKey(init_node, ctx);
+            if (in_const_string_key.enter(ctx.allocator, init_node, null)) |answer| return answer;
+            return in_const_string_key.leave(ctx.allocator, init_node, constStringKey(init_node, ctx));
         }
     }
     return null;

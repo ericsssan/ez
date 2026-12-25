@@ -15351,6 +15351,7 @@ fn collectGlobalsEntries(
 }
 
 fn numberLiteralLosesPrecision(raw: []const u8) bool {
+    if (nlpRadixDigits(raw)) |literal| return nlpNotBaseTen(literal.digits, literal.bits);
     var buf: [256]u8 = undefined;
     var len: usize = 0;
     for (raw) |c| {
@@ -15359,49 +15360,42 @@ fn numberLiteralLosesPrecision(raw: []const u8) bool {
     const text = buf[0..len];
     if (text.len == 0) return false;
 
-    const is_base10 = blk: {
-        if (text.len >= 2 and text[0] == '0') {
-            const c1 = std.ascii.toLower(text[1]);
-            if (c1 == 'x' or c1 == 'b' or c1 == 'o') break :blk false;
-            // Legacy octal: 0 followed only by octal digits
-            var legacy = true;
-            for (text[1..]) |c| {
-                if (c < '0' or c > '7') { legacy = false; break; }
-            }
-            if (legacy) break :blk false;
-        }
-        break :blk true;
-    };
-
-    if (!is_base10) return nlpNotBaseTen(text);
     return nlpBaseTen(text);
 }
 
-fn nlpNotBaseTen(text: []const u8) bool {
-    var base: u128 = 8;
-    var digits_start: usize = 1; // legacy octal: digits start right after leading 0
-    if (text.len >= 2) {
-        const c1 = std.ascii.toLower(text[1]);
-        if (c1 == 'b') { base = 2; digits_start = 2; } else if (c1 == 'x') { base = 16; digits_start = 2; } else if (c1 == 'o') { base = 8; digits_start = 2; }
+/// The digits of a binary, octal, hexadecimal or legacy octal literal and the
+/// number of bits each one stands for, or null for a base ten literal.
+fn nlpRadixDigits(raw: []const u8) ?struct { digits: []const u8, bits: u3 } {
+    if (raw.len < 2 or raw[0] != '0') return null;
+    switch (std.ascii.toLower(raw[1])) {
+        'b' => return .{ .digits = raw[2..], .bits = 1 },
+        'o' => return .{ .digits = raw[2..], .bits = 3 },
+        'x' => return .{ .digits = raw[2..], .bits = 4 },
+        else => {},
     }
-
-    var value: u128 = 0;
-    for (text[digits_start..]) |c| {
-        const d: u128 = switch (c) {
-            '0'...'9' => c - '0',
-            'a'...'f' => c - 'a' + 10,
-            'A'...'F' => c - 'A' + 10,
-            else => continue,
-        };
-        const next = value *% base +% d;
-        if (next < value) return true;
-        value = next;
+    for (raw[1..]) |c| {
+        if (c < '0' or c > '7') return null;
     }
+    return .{ .digits = raw[1..], .bits = 3 };
+}
 
-    const f64_val: f64 = @floatFromInt(value);
-    if (std.math.isInf(f64_val)) return true;
-    const back: u128 = @intFromFloat(f64_val);
-    return back != value;
+/// True when the value is not exactly a Number: more than 53 bits lie between
+/// its highest and lowest set bit, or it is 2^1024 or larger.
+fn nlpNotBaseTen(digits: []const u8, bits: u3) bool {
+    var length: usize = 0; // bits from the highest set bit down
+    var trailing_zeros: usize = 0;
+    for (digits) |c| {
+        const digit = std.fmt.charToDigit(c, 16) catch continue; // `_`
+        var shift: u3 = bits;
+        while (shift > 0) {
+            shift -= 1;
+            const bit = (digit >> shift) & 1;
+            if (length == 0 and bit == 0) continue;
+            length += 1;
+            trailing_zeros = if (bit == 0) trailing_zeros + 1 else 0;
+        }
+    }
+    return length > 1024 or length - trailing_zeros > 53;
 }
 
 // Mirrors ESLint's normalizeInteger: strips leading zeros, strips trailing zeros,

@@ -248,6 +248,8 @@ fn tsTypeIsPromiseTuple(ty: NodeIndex, ctx: *const LintContext) bool {
     }
 }
 
+threadlocal var in_promise_array_initializer: Guard(bool) = .{};
+
 fn identifierDeclaredTypeIsPromiseArray(ident: NodeIndex, ctx: *const LintContext) bool {
     const sym = symbolForIdent(ident, ctx) orelse return false;
     const decl = ctx.semantic.symbols.getDeclNode(sym);
@@ -268,7 +270,8 @@ fn identifierDeclaredTypeIsPromiseArray(ident: NodeIndex, ctx: *const LintContex
     if (dparent == .none or ctx.nodeTag(dparent) != .declarator) return false;
     const init = unwrap(ctx.nodeData(dparent).rhs, ctx);
     if (init == .none) return false;
-    return exprProducesPromiseArray(init, ctx);
+    if (in_promise_array_initializer.enter(ctx.allocator, init, false)) |answer| return answer;
+    return in_promise_array_initializer.leave(ctx.allocator, init, exprProducesPromiseArray(init, ctx));
 }
 
 fn typeParameterConstraintIsPromiseArray(tp: NodeIndex, ctx: *const LintContext) bool {
@@ -1330,6 +1333,8 @@ fn callArgs(call: NodeIndex, ctx: *const LintContext) []const u32 {
     return ctx.ast.extra_data[range.start..range.end];
 }
 
+threadlocal var in_promise_initializer: Guard(bool) = .{};
+
 /// Walk the declaration annotation for an identifier reference and
 /// check if its declared type contains Promise (handles union /
 /// intersection / parenthesized / type-alias).  Used as a fallback when
@@ -1353,7 +1358,8 @@ fn identifierDeclaredTypeIsPromise(ident: NodeIndex, ctx: *const LintContext) bo
     if (dparent == .none or ctx.nodeTag(dparent) != .declarator) return false;
     const init = unwrap(ctx.nodeData(dparent).rhs, ctx);
     if (init == .none) return false;
-    return returnsPromise(init, ctx);
+    if (in_promise_initializer.enter(ctx.allocator, init, false)) |answer| return answer;
+    return in_promise_initializer.leave(ctx.allocator, init, returnsPromise(init, ctx));
 }
 
 /// For `obj.foo`, look up obj's declared type, find property `foo`, and
@@ -1394,8 +1400,8 @@ fn memberExprDeclaredTypeIsPromise(m: NodeIndex, ctx: *const LintContext) bool {
 
 /// Walk a type-annotation node looking for a property `name` and check
 /// if its type is Promise-flavored.  Handles ts_type_literal /
-/// ts_type_reference (resolving to interface or alias body) / unions /
-/// intersections / parenthesized.
+/// unions / intersections / parenthesized.  Named interfaces and aliases are
+/// not looked into here.
 fn propertyTypeIsPromise(ty: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
     if (ty == .none) return false;
     switch (ctx.nodeTag(ty)) {
@@ -1413,11 +1419,6 @@ fn propertyTypeIsPromise(ty: NodeIndex, name: []const u8, ctx: *const LintContex
             return false;
         },
         .ts_type_literal => return typeLiteralPropertyIsPromise(ty, name, ctx),
-        .ts_type_reference => {
-            const tname = ctx.tokenText(ctx.nodeMainToken(ty));
-            // Walk all type/interface decls for matching name.
-            return namedTypeBodyPropertyIsPromise(tname, name, ctx);
-        },
         else => return false,
     }
 }
@@ -1447,35 +1448,7 @@ fn typeLiteralPropertyIsPromise(lit: NodeIndex, name: []const u8, ctx: *const Li
     return false;
 }
 
-fn namedTypeBodyPropertyIsPromise(type_name: []const u8, prop_name: []const u8, ctx: *const LintContext) bool {
-    const tree = ctx.ast;
-    const total: u32 = @intCast(tree.nodes.len);
-    var i: u32 = 0;
-    while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
-        const tag = tree.nodeTag(ni);
-        switch (tag) {
-            .ts_type_alias_decl => {
-                const d = tree.nodeData(ni);
-                if (d.lhs == .none) continue;
-                const n = tree.tokenText(tree.nodeMainToken(d.lhs));
-                if (!std.mem.eql(u8, n, type_name)) continue;
-                return propertyTypeIsPromise(d.rhs, prop_name, ctx);
-            },
-            .ts_interface_decl => {
-                const d = tree.nodeData(ni);
-                if (d.lhs == .none) continue;
-                const n = tree.tokenText(tree.nodeMainToken(d.lhs));
-                if (!std.mem.eql(u8, n, type_name)) continue;
-                // Interface body is a ts_type_literal-like list in rhs.
-                if (d.rhs == .none) return false;
-                return typeLiteralPropertyIsPromise(d.rhs, prop_name, ctx);
-            },
-            else => {},
-        }
-    }
-    return false;
-}
+threadlocal var in_property_value_is_promise: Guard(bool) = .{};
 
 fn objectLiteralPropertyIsPromise(init: NodeIndex, name: []const u8, ctx: *const LintContext) bool {
     const e = unwrap(init, ctx);
@@ -1493,7 +1466,8 @@ fn objectLiteralPropertyIsPromise(init: NodeIndex, name: []const u8, ctx: *const
         if (key == .none) continue;
         const key_name = ctx.tokenText(ctx.nodeMainToken(key));
         if (!std.mem.eql(u8, key_name, name)) continue;
-        return returnsPromise(pd.rhs, ctx);
+        if (in_property_value_is_promise.enter(ctx.allocator, pd.rhs, false)) |answer| return answer;
+        return in_property_value_is_promise.leave(ctx.allocator, pd.rhs, returnsPromise(pd.rhs, ctx));
     }
     return false;
 }
