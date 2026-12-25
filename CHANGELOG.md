@@ -21,9 +21,7 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   expanding.
 - Native rules that follow a name to its initializer, such as
   `no-floating-promises` and `prefer-promise-reject-errors`, stop when a walk
-  returns to an initializer it is already reading, as in `const a = a;`.
-- `no-floating-promises` no longer misreads the syntax tree when it looks up a
-  property of a value whose type is a named interface or alias.
+  returns to an initializer it is already reading.
 - `no-loss-of-precision` checks binary, octal and hexadecimal literals of any
   length the way ESLint does.
 - `@typescript-eslint/no-unsafe-assignment`, `preserve-caught-error`,
