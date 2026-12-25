@@ -28,6 +28,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -226,6 +227,7 @@ fn tsTypeIsPromiseTuple(ty: NodeIndex, ctx: *const LintContext) bool {
         },
         .ts_type_reference => {
             const name = ctx.tokenText(ctx.nodeMainToken(ty));
+            if (alias_cycle.dependsOnItself(name, ctx)) return false;
             // Resolve type aliases one hop.
             const tree = ctx.ast;
             const total: u32 = @intCast(tree.nodes.len);
@@ -332,6 +334,7 @@ fn tsTypeIsPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
                 return typeRefFirstArgIsPromise(ty, ctx);
             }
+            if (alias_cycle.dependsOnItself(name, ctx)) return false;
             // Resolve type aliases / type parameters (one hop).
             const tree = ctx.ast;
             const total: u32 = @intCast(tree.nodes.len);
@@ -382,6 +385,7 @@ fn tsTypeIsArrayOfPromiseArray(ty: NodeIndex, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
                 return typeRefFirstArgIsPromiseArray(ty, ctx);
             }
+            if (alias_cycle.dependsOnItself(name, ctx)) return false;
             // Resolve type aliases / type parameters one hop.
             const tree = ctx.ast;
             const total: u32 = @intCast(tree.nodes.len);
@@ -1053,6 +1057,7 @@ fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
 
 /// Look for `type X = ...` and check if RHS is Promise-flavored.
 fn typeAliasBodyIsPromise(name: []const u8, ctx: *const LintContext) bool {
+    if (alias_cycle.dependsOnItself(name, ctx)) return false;
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -1131,6 +1136,12 @@ fn calleeIdentifierResolvesToPromiseConstructor(ident: NodeIndex, ctx: *const Li
 /// True when `name` is an interface that transitively extends
 /// PromiseConstructor.  One hop only.
 fn interfaceExtendsPromiseConstructor(name: []const u8, ctx: *const LintContext) bool {
+    return interfaceExtendsPromiseConstructorFrom(name, null, ctx);
+}
+
+fn interfaceExtendsPromiseConstructorFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -1147,7 +1158,7 @@ fn interfaceExtendsPromiseConstructor(name: []const u8, ctx: *const LintContext)
             const ext_name = tree.tokenText(tok);
             if (std.mem.eql(u8, ext_name, "PromiseConstructor")) return true;
             // One-hop transitively.
-            if (interfaceExtendsPromiseConstructor(ext_name, ctx)) return true;
+            if (interfaceExtendsPromiseConstructorFrom(ext_name, &here, ctx)) return true;
         }
         return false;
     }
@@ -1436,6 +1447,7 @@ fn namedTypeBodyPropertyIsPromise(type_name: []const u8, prop_name: []const u8, 
                 if (d.lhs == .none) continue;
                 const n = tree.tokenText(tree.nodeMainToken(d.lhs));
                 if (!std.mem.eql(u8, n, type_name)) continue;
+                if (alias_cycle.dependsOnItself(type_name, ctx)) return false;
                 return propertyTypeIsPromise(d.rhs, prop_name, ctx);
             },
             .ts_interface_decl => {

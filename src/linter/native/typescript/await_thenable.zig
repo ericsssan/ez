@@ -19,6 +19,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -861,6 +862,12 @@ fn newExprConstructsPromise(node: NodeIndex, ctx: *const LintContext) bool {
 /// True when class `name` declares a `.then` method directly, or
 /// transitively via its `extends` superclass.
 fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
+    return classHasThenMethodFrom(name, null, ctx);
+}
+
+fn classHasThenMethodFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -878,7 +885,7 @@ fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
             while (tree.nodeTag(sc) == .ts_instantiation_expr) sc = tree.nodeData(sc).lhs;
             if (tree.nodeTag(sc) == .identifier) {
                 const sname = tree.tokenText(tree.nodeMainToken(sc));
-                if (classHasThenMethod(sname, ctx)) return true;
+                if (classHasThenMethodFrom(sname, &here, ctx)) return true;
             }
         }
         return false;
@@ -887,6 +894,12 @@ fn classHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
 }
 
 fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
+    return interfaceHasThenMethodFrom(name, null, ctx);
+}
+
+fn interfaceHasThenMethodFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -918,7 +931,7 @@ fn interfaceHasThenMethod(name: []const u8, ctx: *const LintContext) bool {
         if (id.extends_end > id.extends_start) {
             for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
                 const ext_name = tree.tokenText(tok);
-                if (interfaceHasThenMethod(ext_name, ctx)) return true;
+                if (interfaceHasThenMethodFrom(ext_name, &here, ctx)) return true;
             }
         }
         return false;
@@ -1049,6 +1062,12 @@ fn resolveAliasIsPromise(name: []const u8, ctx: *const LintContext) bool {
 }
 
 fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
+    return interfaceExtendsPromiseFrom(name, null, ctx);
+}
+
+fn interfaceExtendsPromiseFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -1066,7 +1085,7 @@ fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, ext_name, "Promise") or
                 std.mem.eql(u8, ext_name, "PromiseLike") or
                 std.mem.eql(u8, ext_name, "Thenable")) return true;
-            if (interfaceExtendsPromise(ext_name, ctx)) return true;
+            if (interfaceExtendsPromiseFrom(ext_name, &here, ctx)) return true;
         }
         return false;
     }

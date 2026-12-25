@@ -24,6 +24,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const tymod = @import("ez_checker").types;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -124,6 +125,12 @@ fn errorClassNameIsBuiltin(callee: NodeIndex, name: []const u8, ctx: *const Lint
 }
 
 fn classExtendsError(name: []const u8, ctx: *const LintContext) bool {
+    return classExtendsErrorFrom(name, null, ctx);
+}
+
+fn classExtendsErrorFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -142,7 +149,7 @@ fn classExtendsError(name: []const u8, ctx: *const LintContext) bool {
         const sname = tree.tokenText(tree.nodeMainToken(sc));
         if (isErrorClassNameStatic(sname)) return true;
         // One transitive hop.
-        return classExtendsError(sname, ctx);
+        return classExtendsErrorFrom(sname, &here, ctx);
     }
     return false;
 }
@@ -281,7 +288,7 @@ fn tsTypeIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
             if (classImplementsError(name, ctx)) return true;
             // Walk type parameter constraints + interface heritage + alias body.
             return typeParameterIsErrorLike(name, ctx) or
-                interfaceExtendsError(name, ctx) or
+                interfaceExtendsError(name, null, ctx) or
                 typeAliasIsErrorLike(name, ctx);
         },
         else => return false,
@@ -289,6 +296,7 @@ fn tsTypeIsErrorLike(ty: NodeIndex, ctx: *const LintContext) bool {
 }
 
 fn typeParameterIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
+    if (alias_cycle.dependsOnItself(name, ctx)) return false;
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -313,12 +321,16 @@ fn typeAliasIsErrorLike(name: []const u8, ctx: *const LintContext) bool {
         const data = tree.nodeData(ni);
         const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
         if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+        // A self-dependent alias is `any`, which may be thrown.
+        if (alias_cycle.dependsOnItself(name, ctx)) return true;
         return tsTypeIsErrorLike(ad.type_node, ctx);
     }
     return false;
 }
 
-fn interfaceExtendsError(name: []const u8, ctx: *const LintContext) bool {
+fn interfaceExtendsError(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -333,7 +345,7 @@ fn interfaceExtendsError(name: []const u8, ctx: *const LintContext) bool {
         for (tree.extra_data[id.extends_start..id.extends_end]) |tok| {
             const ext_name = tree.tokenText(tok);
             if (isErrorClassNameStatic(ext_name)) return true;
-            if (interfaceExtendsError(ext_name, ctx)) return true;
+            if (interfaceExtendsError(ext_name, &here, ctx)) return true;
         }
         return false;
     }
@@ -358,7 +370,7 @@ fn classImplementsError(name: []const u8, ctx: *const LintContext) bool {
         for (tree.extra_data[cd.impls_start..cd.impls_end]) |tok| {
             const imp_name = tree.tokenText(tok);
             if (isErrorClassNameStatic(imp_name)) return true;
-            if (interfaceExtendsError(imp_name, ctx)) return true;
+            if (interfaceExtendsError(imp_name, null, ctx)) return true;
         }
         return false;
     }

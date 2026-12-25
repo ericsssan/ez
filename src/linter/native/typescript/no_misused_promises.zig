@@ -23,6 +23,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -1181,6 +1182,7 @@ fn directRange(node: NodeIndex, ctx: *const LintContext) ?[]const u32 {
 }
 
 fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    if (alias_cycle.dependsOnItself(name, ctx)) return null;
     const total: u32 = @intCast(ctx.ast.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {

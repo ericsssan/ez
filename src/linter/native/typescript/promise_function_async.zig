@@ -15,6 +15,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const Span = parser.span.Span;
@@ -469,6 +470,7 @@ fn allowedPromiseNamesContains(name: []const u8, ctx: *const LintContext) bool {
 }
 
 fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    if (alias_cycle.dependsOnItself(name, ctx)) return null;
     const total: u32 = @intCast(ctx.ast.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
@@ -488,6 +490,12 @@ fn typeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
 /// True if there's an interface declared with this name that (directly
 /// or transitively) extends Promise / PromiseLike / Thenable.
 fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
+    return heritageIncludesPromise(name, null, ctx);
+}
+
+fn heritageIncludesPromise(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const total: u32 = @intCast(ctx.ast.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
@@ -507,7 +515,7 @@ fn interfaceExtendsPromise(name: []const u8, ctx: *const LintContext) bool {
             if (std.mem.eql(u8, ref_name, "Promise") or std.mem.eql(u8, ref_name, "PromiseLike") or
                 std.mem.eql(u8, ref_name, "Thenable")) return true;
             if (allowedPromiseNamesContains(ref_name, ctx)) return true;
-            if (interfaceExtendsPromise(ref_name, ctx)) return true;
+            if (heritageIncludesPromise(ref_name, &here, ctx)) return true;
         }
         return false;
     }

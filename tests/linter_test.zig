@@ -1601,3 +1601,109 @@ test "no-unnecessary-type-parameters: class methods without type annotations" {
         },
     });
 }
+
+/// Runs one rule, so that leaks in the type checker other rules build are not
+/// charged to the case.
+fn expectRedundant(errors: usize, source: []const u8) !void {
+    var lex = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lex.deinit(testing.allocator);
+    var tree = try Parser.parseWithLanguage(testing.allocator, source, lex.tokens.slice(), .ts, false);
+    defer tree.deinit(testing.allocator);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .build_parents = true });
+    defer sem.deinit(testing.allocator);
+    const rule = "no-redundant-type-constituents";
+    const diags = try linter.lintRulesByName(testing.allocator, &tree, &sem, .ts, &.{rule});
+    defer linter.freeDiagnostics(testing.allocator, diags);
+    testing.expectEqual(errors, countRule(diags, rule)) catch |err| {
+        std.debug.print("source: {s}\n", .{source});
+        return err;
+    };
+}
+
+test "no-redundant-type-constituents: aliases that depend on themselves are any" {
+    for ([_][]const u8{
+        // Recursion through an array, tuple or object is not a cycle.
+        "type T = T[] | 'a';",
+        "type T = [T] | { next: T };",
+        "type W<X> = X[]; type T = W<T> | 'a';",
+        // A qualified name is not the alias that spells the same as its root.
+        "type E = E.A | E.B; namespace E { export type A = undefined; export type B = string; }",
+    }) |source| try expectRedundant(0, source);
+    for ([_]struct { code: []const u8, errors: usize = 1 }{
+        .{ .code = "type A = A | 'a';" },
+        .{ .code = "type A = B; type B = A; type C = B | string;" },
+        .{ .code = "type A = B | 1; type B = A | 2; type C = A & number;", .errors = 3 },
+        .{ .code = "type A = never & A; type B = A | 'b';", .errors = 3 },
+        .{ .code = "type A<T> = A<T[]> | T; type B = A<1> | 'b';", .errors = 2 },
+        // The type parameter beside `any` is not the alias it belongs to.
+        .{ .code = "type A<T> = any | T;" },
+        .{ .code = "type I<T> = T; type A = I<A>; type B = A | 'b';" },
+        .{ .code = "type A = keyof A; type B = A | 'b';" },
+        .{ .code = "type A = A['x']; type B = A | 'b';" },
+    }) |case| try expectRedundant(case.errors, case.code);
+}
+
+test "no-redundant-type-constituents: aliases resolve to their reduced type" {
+    for ([_][]const u8{
+        "type B = boolean; type T = B & true;",
+        "type M = 1 | 'a'; type T = M & number;",
+        "function f<T>(x: T | 'a') {}",
+        "interface I {} type T = I | 'i';",
+        "type I<X> = X; type T = I<I<'a'>> | number;",
+    }) |source| try expectRedundant(0, source);
+    for ([_]struct { code: []const u8, errors: usize = 1 }{
+        .{ .code = "type S = 'a' | 'b'; type C = S; type T = C | string;" },
+        .{ .code = "type S = string | 'a'; type T = S | 'b';", .errors = 2 },
+        .{ .code = "type B = boolean; type T = B | true;" },
+        .{ .code = "type I<X> = X; type T = I<I<'a'>> | string;" },
+        .{ .code = "type S = 'a'; function f() { type S = number; let x: S | 1; } type T = S | string;", .errors = 2 },
+    }) |case| try expectRedundant(case.errors, case.code);
+}
+
+test "rules that follow type names stop at a self-dependent one" {
+    const source =
+        \\type A = B; type B = A | string;
+        \\type N = N[number];
+        \\type P = P | Promise<void>;
+        \\interface I extends J {}
+        \\interface J extends I {}
+        \\class C extends D {}
+        \\class D extends C {}
+        \\declare const c: C;
+        \\async function w() { await c; await i; }
+        \\c; throw c; Promise.reject(c);
+        \\declare const a: A, n: N, i: I, p: P;
+        \\declare function f(): A;
+        \\declare function g(cb: A): void;
+        \\a; a.x; f(); g(async () => {}); p;
+        \\for (const k in a) {} delete a[0]; -n; -a;
+        \\function h(): A { return a; }
+        \\const v: A = () => (1 as any);
+        \\function t<T extends U, U extends T>(x: T, y: T[]) { -x; for (const k in y) {} throw x; }
+        \\Promise.reject(i); throw i;
+    ;
+    var lex = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
+    defer lex.deinit(testing.allocator);
+    var tree = try Parser.parseWithLanguage(testing.allocator, source, lex.tokens.slice(), .ts, true);
+    defer tree.deinit(testing.allocator);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .is_module = true, .build_parents = true });
+    defer sem.deinit(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try linter.lint(arena.allocator(), &tree, &sem, null, .ts);
+}
+
+test "only-throw-error and no-unsafe-unary-minus treat a self-dependent alias as any" {
+    try RuleTester.run(.{
+        .rule = "only-throw-error",
+        .lang = .ts,
+        .valid = &.{"type A = Error | A; declare const e: A; throw e;"},
+        .invalid = &.{.{ .code = "function f<T extends T>(e: T) { throw e; }" }},
+    });
+    try RuleTester.run(.{
+        .rule = "no-unsafe-unary-minus",
+        .lang = .ts,
+        .valid = &.{"type N = N[number]; declare const n: N; -n;"},
+        .invalid = &.{.{ .code = "function f<T extends T>(x: T) { -x; }" }},
+    });
+}

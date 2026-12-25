@@ -16,6 +16,12 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- `@typescript-eslint/no-redundant-type-constituents` resolves type aliases by
+  scope to the type TypeScript would see: a circular alias is `any`, and unions,
+  intersections and generic aliases are reduced. Qualified names are not
+  followed.
+- Native TypeScript rules that follow aliases, type parameter constraints or
+  `extends` clauses finish on ones that refer back to themselves.
 - `@typescript-eslint/no-unsafe-assignment`, `preserve-caught-error`,
   `@typescript-eslint/await-thenable` and `sort-keys` handle object literals
   with a comma after a spread, such as `{ ...a, }`.

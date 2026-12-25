@@ -20,6 +20,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -207,6 +208,7 @@ fn tsTypeIsArrayLike(ty: NodeIndex, ctx: *const LintContext) bool {
                     const data = tree.nodeData(ni);
                     const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
                     if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
+                    if (alias_cycle.dependsOnItself(name, ctx)) return false;
                     return tsTypeIsArrayLike(ad.type_node, ctx);
                 }
                 if (tag == .ts_type_parameter) {
@@ -215,6 +217,7 @@ fn tsTypeIsArrayLike(ty: NodeIndex, ctx: *const LintContext) bool {
                     const data = tree.nodeData(ni);
                     // Per parser layout: lhs = constraint, rhs = default.
                     if (data.lhs == .none) continue;
+                    if (alias_cycle.dependsOnItself(name, ctx)) return false;
                     return tsTypeIsArrayLike(data.lhs, ctx);
                 }
             }

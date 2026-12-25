@@ -11,6 +11,7 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const token_mod = @import("es_parser").token;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -453,6 +454,8 @@ fn typeNodeIsPrimitive(node: NodeIndex, ctx: *const LintContext) bool {
         std.mem.eql(u8, name, "void") or
         std.mem.eql(u8, name, "never")) return true;
     // Follow type aliases that resolve to primitive-only types.
+    // A self-dependent alias is `any`: nothing to make readonly.
+    if (alias_cycle.dependsOnItself(name, ctx)) return true;
     const decl = ctx.typeDeclNode(name);
     if (decl != .none and ctx.nodeTag(decl) == .ts_type_alias_decl) {
         const body = ctx.typeAliasBodyNode(name);

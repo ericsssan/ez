@@ -19,6 +19,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 
@@ -470,6 +471,12 @@ fn isErrorClassNameStatic(name: []const u8) bool {
 }
 
 fn classExtendsErrorLike(name: []const u8, ctx: *const LintContext) bool {
+    return classExtendsErrorLikeFrom(name, null, ctx);
+}
+
+fn classExtendsErrorLikeFrom(name: []const u8, path: ?*const alias_cycle.Path, ctx: *const LintContext) bool {
+    if (alias_cycle.Path.has(path, name)) return false;
+    const here: alias_cycle.Path = .{ .name = name, .outer = path };
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
@@ -486,7 +493,7 @@ fn classExtendsErrorLike(name: []const u8, ctx: *const LintContext) bool {
             if (tree.nodeTag(sc) == .identifier) {
                 const sname = tree.tokenText(tree.nodeMainToken(sc));
                 if (isErrorClassNameStatic(sname)) return true;
-                if (classExtendsErrorLike(sname, ctx)) return true;
+                if (classExtendsErrorLikeFrom(sname, &here, ctx)) return true;
             }
         }
         // Implements: any in ERROR_NAMES counts.

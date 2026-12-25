@@ -19,6 +19,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const alias_cycle = @import("alias_cycle.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -277,6 +278,7 @@ fn functionTypeReturn(ty_node: NodeIndex, ctx: *const LintContext) ?tymod.TypeId
 }
 
 fn resolveTypeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
+    if (alias_cycle.dependsOnItself(name, ctx)) return null;
     const tree = ctx.ast;
     const total: u32 = @intCast(tree.nodes.len);
     var i: u32 = 0;
