@@ -1703,6 +1703,9 @@ test "native rules: an initializer that leads back to itself" {
         .{ .rule = "prefer-regexp-exec", .code = "const a = a; 'x'.match(a);" },
         .{ .rule = "prefer-find", .code = "declare const xs: string[]; const a = -a; xs.filter(Boolean).at(a);" },
         .{ .rule = "no-unnecessary-condition", .code = "const b = b; declare const o: { x?: { y: string } } | undefined; if (o[b]) {} o?.[b];" },
+        .{ .rule = "no-unnecessary-condition", .errors = 1, .code = "const k: string = k; declare const o: Record<string, { y?: { z: 1 } }>; o[k]?.y?.z;" },
+        .{ .rule = "no-unsafe-unary-minus", .errors = 1, .code = "const a = -(a as string); -a;" },
+        .{ .rule = "require-array-sort-compare", .errors = 1, .code = "const a = a; if (Array.isArray(a)) a.sort();" },
     }) |case| try expectReports(case.rule, null, case.errors, case.code);
 }
 
@@ -1731,7 +1734,7 @@ test "no-loss-of-precision: binary, octal and hexadecimal literals" {
         "0b" ++ rep(300, "0") ++ "11;",
         "0o1" ++ rep(341, "0") ++ ";",
         "0x1" ++ rep(255, "0") ++ ";",
-        "017777_77777;",
+        "0177777777777777777;",
         "0B0;",
     };
     const lossy = [_][]const u8{
