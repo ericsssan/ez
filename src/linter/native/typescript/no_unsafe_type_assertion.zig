@@ -9,6 +9,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const MessageDataEntry = @import("../../lint_context.zig").MessageDataEntry;
@@ -236,8 +237,8 @@ fn exprIsSameTypeParameter(expr_node: NodeIndex, asserted_ty_node: NodeIndex, ct
         if (std.mem.eql(u8, cur_name, asserted_name)) return true;
         // Find the ts_type_parameter for cur_name; if it has a constraint
         // that's a ts_type_reference, follow it.
-        const tp = findTypeParameterByName(cur_name, ann, ctx) orelse return false;
-        const tp_data = ctx.nodeData(tp);
+        const parameter = types.typeParameter(ann, cur_name, ctx) orelse return false;
+        const tp_data = ctx.nodeData(parameter.decl);
         if (tp_data.lhs == .none) return false;
         var c = tp_data.lhs;
         while (ctx.nodeTag(c) == .ts_parenthesized_type) c = ctx.nodeData(c).lhs;
@@ -245,25 +246,6 @@ fn exprIsSameTypeParameter(expr_node: NodeIndex, asserted_ty_node: NodeIndex, ct
         cur_name = ctx.tokenText(ctx.nodeMainToken(c));
     }
     return false;
-}
-
-/// Walk the AST for a `ts_type_parameter` named `name` whose scope encloses
-/// `ref_node`.  Returns the parameter NodeIndex or null.
-fn findTypeParameterByName(name: []const u8, ref_node: NodeIndex, ctx: *const LintContext) ?NodeIndex {
-    const tree = ctx.ast;
-    const total: u32 = @intCast(tree.nodes.len);
-    const ref_main_tok = ctx.nodeMainToken(ref_node);
-    const ref_pos = tree.tokenStart(ref_main_tok);
-    var i: u32 = 0;
-    while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
-        if (ctx.nodeTag(ni) != .ts_type_parameter) continue;
-        if (!std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(ni)), name)) continue;
-        const tp_pos = tree.tokenStart(ctx.nodeMainToken(ni));
-        if (tp_pos >= ref_pos) continue;
-        return ni;
-    }
-    return null;
 }
 
 fn symbolForIdent(ident: NodeIndex, ctx: *const LintContext) ?parser.symbol.SymbolId {

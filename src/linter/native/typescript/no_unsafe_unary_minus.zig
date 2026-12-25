@@ -14,7 +14,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const alias_cycle = @import("alias_cycle.zig");
+const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -133,29 +133,10 @@ fn tsTypeIsNumberLike(ty: NodeIndex, ctx: *const LintContext) bool {
                 if (c0 >= '0' and c0 <= '9') return true;
                 if (c0 == '-' and name.len > 1 and name[1] >= '0' and name[1] <= '9') return true;
             }
-            // Number-like type aliases / type parameters.
-            const tree = ctx.ast;
-            const total: u32 = @intCast(tree.nodes.len);
-            var i: u32 = 0;
-            while (i < total) : (i += 1) {
-                const ni: NodeIndex = @enumFromInt(i);
-                const ntag = tree.nodeTag(ni);
-                if (ntag == .ts_type_alias_decl) {
-                    const data = tree.nodeData(ni);
-                    const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
-                    if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-                    if (alias_cycle.dependsOnItself(name, ctx)) return true;
-                    return tsTypeIsNumberLike(ad.type_node, ctx);
-                }
-                if (ntag == .ts_type_parameter) {
-                    if (!std.mem.eql(u8, tree.tokenText(tree.nodeMainToken(ni)), name)) continue;
-                    const data = tree.nodeData(ni);
-                    if (data.lhs == .none) continue;
-                    if (alias_cycle.dependsOnItself(name, ctx)) return false;
-                    return tsTypeIsNumberLike(data.lhs, ctx);
-                }
-            }
-            return false;
+            // Follow type aliases and type parameter constraints.
+            const found = types.target(ty, ctx) orelse return false;
+            if (found.circular) return ctx.nodeTag(found.decl) == .ts_type_alias_decl;
+            return types.ask(bool, .minus_number_like, found.decl, false, found.type_node, tsTypeIsNumberLike, ctx);
         },
         else => return false,
     }

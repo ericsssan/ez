@@ -316,7 +316,11 @@ pub fn lintWithPath(
     var mc_storage: ?ModuleCache = if (file_path.len > 0) ModuleCache.init(allocator) else null;
     defer if (mc_storage) |*mc| mc.deinit();
 
+    var type_names = @import("type_names.zig").TypeNames.init(allocator);
+    defer type_names.deinit();
+
     var ctx = LintContext{
+        .type_names = &type_names,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,
@@ -422,7 +426,11 @@ pub fn lintSymbolRuleOnly(
     var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
     errdefer diagnostics.deinit(allocator);
 
+    var type_names = @import("type_names.zig").TypeNames.init(allocator);
+    defer type_names.deinit();
+
     var ctx = LintContext{
+        .type_names = &type_names,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,
@@ -516,7 +524,11 @@ pub fn lintRulesByName(
     defer slices.deinit();
     defer if (checker_storage) |*c| c.deinit();
 
+    var type_names = @import("type_names.zig").TypeNames.init(allocator);
+    defer type_names.deinit();
+
     var ctx = LintContext{
+        .type_names = &type_names,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,

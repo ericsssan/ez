@@ -19,7 +19,7 @@ const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
-const alias_cycle = @import("alias_cycle.zig");
+const types = @import("../../type_names.zig");
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const tymod = @import("ez_checker").types;
@@ -250,9 +250,8 @@ fn functionTypeReturn(ty_node: NodeIndex, ctx: *const LintContext) ?tymod.TypeId
     }
     // Type-alias one-hop.
     if (ctx.nodeTag(tn) == .ts_type_reference) {
-        const name = ctx.tokenText(ctx.nodeMainToken(tn));
-        if (resolveTypeAliasBody(name, ctx)) |aliased| {
-            return functionTypeReturn(aliased, ctx);
+        if (types.alias(tn, ctx)) |found| {
+            return types.ask(?tymod.TypeId, .return_function, found.decl, null, found.type_node, functionTypeReturn, ctx);
         }
         return null;
     }
@@ -273,22 +272,6 @@ fn functionTypeReturn(ty_node: NodeIndex, ctx: *const LintContext) ?tymod.TypeId
                 return r;
             }
         }
-    }
-    return null;
-}
-
-fn resolveTypeAliasBody(name: []const u8, ctx: *const LintContext) ?NodeIndex {
-    if (alias_cycle.dependsOnItself(name, ctx)) return null;
-    const tree = ctx.ast;
-    const total: u32 = @intCast(tree.nodes.len);
-    var i: u32 = 0;
-    while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
-        if (tree.nodeTag(ni) != .ts_type_alias_decl) continue;
-        const data = tree.nodeData(ni);
-        const ad = tree.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
-        if (!std.mem.eql(u8, tree.tokenText(ad.name), name)) continue;
-        return ad.type_node;
     }
     return null;
 }
@@ -441,7 +424,7 @@ fn tsTypeIsPromiseAny(ty: NodeIndex, ctx: *const LintContext) bool {
                 return tsTypeIsPromiseAny(arg, ctx);
             }
             // Interface whose `extends` chain (one hop) reaches Promise<any>.
-            return interfaceExtendsPromiseAny(name, ctx);
+            return interfaceExtendsPromiseAny(ty, ctx);
         },
         else => return false,
     }
@@ -472,46 +455,17 @@ fn identifierTypeIsPromiseAny(ident: NodeIndex, ctx: *const LintContext) bool {
     return tsTypeIsPromiseAny(ty, ctx);
 }
 
-fn interfaceExtendsPromiseAny(name: []const u8, ctx: *const LintContext) bool {
-    const tree = ctx.ast;
-    const total: u32 = @intCast(tree.nodes.len);
-    var i: u32 = 0;
-    while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
-        if (tree.nodeTag(ni) != .ts_interface_decl) continue;
-        const dd = tree.nodeData(ni);
-        const id = tree.extraData(ast.InterfaceData, @intFromEnum(dd.lhs));
-        if (!std.mem.eql(u8, tree.tokenText(id.name), name)) continue;
-        if (id.extends_end <= id.extends_start) return false;
-        const ext_len: u32 = @intCast(tree.extra_data.len);
-        if (id.extends_end > ext_len) return false;
-        // InterfaceData stores extends entries as token indices for the
-        // bare names — we need the type-reference nodes.  Walk all
-        // children: find ts_type_reference nodes whose main_token name
-        // matches `Promise` and whose first arg is any.  As a backstop,
-        // walk every ts_type_reference in the file whose parent is
-        // *this* interface decl's heritage span.
-        var j: u32 = 0;
-        while (j < total) : (j += 1) {
-            const nj: NodeIndex = @enumFromInt(j);
-            if (tree.nodeTag(nj) != .ts_type_reference) continue;
-            // Is this reference inside the interface declaration's heritage?
-            const p = ctx.parentOf(nj);
-            if (p == .none) continue;
-            // Walk up: extends references typically live as children of
-            // the ts_interface_decl directly.
-            if (p != ni) continue;
-            const ref_name = tree.tokenText(tree.nodeMainToken(nj));
-            if (!std.mem.eql(u8, ref_name, "Promise")) continue;
-            const data = tree.nodeData(nj);
-            if (data.rhs == .none) continue;
-            const range = tree.extraData(ast.SubRange, @intFromEnum(data.rhs));
-            if (range.end <= range.start) continue;
-            const arg_idx = tree.extra_data[range.start];
-            const arg: NodeIndex = @enumFromInt(arg_idx);
-            if (ctx.resolveTypeAnnotationNode(arg) == tymod.ID_ANY) return true;
-        }
-        return false;
+fn interfaceExtendsPromiseAny(ref: NodeIndex, ctx: *const LintContext) bool {
+    const decl = types.interfaceIn(types.referenced(ref, ctx), ctx) orelse return false;
+    for (types.heritage(decl, ctx)) |raw| {
+        const parent: NodeIndex = @enumFromInt(raw);
+        if (!std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(parent)), "Promise")) continue;
+        const data = ctx.nodeData(parent);
+        if (data.rhs == .none) continue;
+        const range = ctx.extraData(ast.SubRange, @intFromEnum(data.rhs));
+        if (range.end <= range.start) continue;
+        const arg: NodeIndex = @enumFromInt(ctx.ast.extra_data[range.start]);
+        if (ctx.resolveTypeAnnotationNode(arg) == tymod.ID_ANY) return true;
     }
     return false;
 }

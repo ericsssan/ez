@@ -263,13 +263,15 @@ test("literal override opt-in and opaque alias controls", async () => {
   const source = [
     "type Flags = true | false; type Bool = Flags | boolean;",
     "type Alias = 2; type Shadow<Alias> = Alias | number;",
-    "type Identity<T> = T; let generic: Identity<2> | number;",
     "import type { Remote } from './remote'; let imported: Remote | number;",
     "type UnknownUse = Missing | number;",
     "type UnknownTemplate = `x${Missing}` | string;",
     "type PlainStringTemplate = `${string}` | string;",
   ].join("\n");
   expect(await lintSource(source, literalOverrideConfig)).toEqual([]);
+  // A generic alias is expanded with its arguments, as typescript-eslint does.
+  expect((await lintSource("type Identity<T> = T; let generic: Identity<2> | number;", literalOverrideConfig))
+    .map(d => d.messageId)).toEqual(["literalOverridden"]);
   expect(await lintSource("type T = 2 | number;", {
     ...literalOverrideConfig, rules: { [literalOverrideRule]: "off" },
   })).toEqual([]);

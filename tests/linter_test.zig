@@ -1602,18 +1602,22 @@ test "no-unnecessary-type-parameters: class methods without type annotations" {
     });
 }
 
-/// Runs one rule, so that leaks in the type checker other rules build are not
-/// charged to the case.
 fn expectRedundant(errors: usize, source: []const u8) !void {
+    try expectReports("no-redundant-type-constituents", errors, source);
+}
+
+/// Runs one rule and counts its reports.
+fn expectReports(rule: []const u8, errors: usize, source: []const u8) !void {
     var lex = try Lexer.tokenizeWithLanguage(testing.allocator, source, .ts);
     defer lex.deinit(testing.allocator);
     var tree = try Parser.parseWithLanguage(testing.allocator, source, lex.tokens.slice(), .ts, false);
     defer tree.deinit(testing.allocator);
     var sem = try SemanticAnalyzer.analyzeWithOptions(testing.allocator, &tree, .{ .build_parents = true });
     defer sem.deinit(testing.allocator);
-    const rule = "no-redundant-type-constituents";
-    const diags = try linter.lintRulesByName(testing.allocator, &tree, &sem, .ts, &.{rule});
-    defer linter.freeDiagnostics(testing.allocator, diags);
+    // The type checker some rules build does not free everything it allocates.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const diags = try linter.lintRulesByName(arena.allocator(), &tree, &sem, .ts, &.{rule});
     testing.expectEqual(errors, countRule(diags, rule)) catch |err| {
         std.debug.print("source: {s}\n", .{source});
         return err;
@@ -1706,4 +1710,49 @@ test "only-throw-error and no-unsafe-unary-minus treat a self-dependent alias as
         .valid = &.{"type N = N[number]; declare const n: N; -n;"},
         .invalid = &.{.{ .code = "function f<T extends T>(x: T) { -x; }" }},
     });
+}
+
+test "type names are followed by declaration" {
+    const Case = struct { rule: []const u8, errors: usize = 1, code: []const u8 };
+    for ([_]Case{
+        // A circular alias is any.
+        .{ .rule = "await-thenable", .errors = 0, .code = "type A = A | Promise<void>; declare const a: A; async function f() { await a; }" },
+        .{ .rule = "await-thenable", .code = "class C extends D {} class D extends C {} declare const c: C; async function f() { await c; }" },
+        .{ .rule = "prefer-promise-reject-errors", .code = "interface I extends I {} declare const i: I; Promise.reject(i);" },
+        .{ .rule = "no-confusing-void-expression", .code = "type A = A | void; const f = (): A => console.log();" },
+        // A name means the nearest declaration.
+        .{ .rule = "no-floating-promises", .errors = 0, .code = "namespace N { export type S = Promise<void>; } type S = string; declare const s: S; s;" },
+        .{ .rule = "no-floating-promises", .errors = 0, .code = "function g<S extends Promise<void>>(x: S) {} function h<S>(y: S) { y; }" },
+        // Reusing an alias or a generic alias's parameter name is not a cycle.
+        .{ .rule = "no-floating-promises", .code = "type P0 = Promise<void>; type P1 = P0 | P0; type P2 = P1 | P1; declare const p: P2; p;" },
+        .{ .rule = "only-throw-error", .code = "type Maybe<T> = T | null; function h<T extends Maybe<Error>>(t: T) { throw t; }" },
+        .{ .rule = "prefer-promise-reject-errors", .code = "type Maybe<T> = T | null; function h<T extends Maybe<Error>>(t: T) { Promise.reject(t); }" },
+    }) |case| try expectReports(case.rule, case.errors, case.code);
+    for ([_][]const u8{
+        "type F<T = string> = T; type X = F | 'a';",
+        "type H<T = number, U = T> = U; type W = H | 2;",
+        "namespace N { export type A = string; } namespace N { type B = A | 'x'; }",
+    }) |source| try expectRedundant(1, source);
+}
+
+test "type names: long union and interfaces that all extend each other" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(gpa, "type U = Promise<void>");
+    for (0..600) |i| try long.print(gpa, " | 'a{d}'", .{i});
+    try long.appendSlice(gpa, "; declare const u: U; u;");
+    try expectReports("no-floating-promises", 1, long.items);
+
+    const count = 40;
+    var graph: std.ArrayList(u8) = .empty;
+    for (0..count) |i| {
+        try graph.print(gpa, "interface I{d} extends I{d}", .{ i, (i + 1) % count });
+        for (2..count) |j| try graph.print(gpa, ", I{d}", .{(i + j) % count});
+        try graph.appendSlice(gpa, " {}\n");
+    }
+    try graph.appendSlice(gpa, "declare const v: I0; async function f() { await v; }");
+    try expectReports("await-thenable", 1, graph.items);
 }

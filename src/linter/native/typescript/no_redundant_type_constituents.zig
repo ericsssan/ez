@@ -11,6 +11,7 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
+const type_names = @import("../../type_names.zig");
 
 pub const meta = RuleMeta{
     .name = "no-redundant-type-constituents",
@@ -333,24 +334,29 @@ const Evaluator = struct {
         for (scope.params, 0..) |raw, i| {
             const param: NodeIndex = @enumFromInt(raw);
             if (!std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(param)), name)) continue;
-            if (i >= scope.args.len) return &other_part;
-            return self.typeOf(@enumFromInt(scope.args[i]), scope.caller.?);
+            if (i < scope.args.len) return self.typeOf(@enumFromInt(scope.args[i]), scope.caller.?);
+            // A default sees only the parameters before its own.
+            var earlier = scope.*;
+            earlier.params = scope.params[0..i];
+            return self.typeOf(ctx.nodeData(param).rhs, &earlier);
         }
 
         // A qualified name is a `member_expr`; its root says whether the file
         // declares anything by that name.
         var root = data.lhs;
         while (root != .none and ctx.nodeTag(root) == .member_expr) root = ctx.nodeData(root).lhs;
-        if (ctx.declOf(root)) |binding| {
-            const decl = ctx.parentOf(binding);
-            // A type parameter is bound under its alias too, so compare names.
-            if (root == data.lhs and decl != .none and ctx.nodeTag(decl) == .ts_type_alias_decl and
-                std.mem.eql(u8, ctx.tokenText(aliasData(decl, ctx).name), name))
-            {
-                return self.alias(decl, data.rhs, scope);
+        const binding = ctx.declOf(root);
+        const imported = if (binding) |b| isImported(b, ctx) else false;
+        // Finds what `declOf` cannot: a type exported by another block of a
+        // merged namespace.
+        if (!imported and root == data.lhs) {
+            const decls = type_names.find(node, name, ctx);
+            for (decls) |decl| {
+                if (ctx.nodeTag(decl) == .ts_type_alias_decl) return self.alias(decl, data.rhs, scope);
             }
-            if (!isImported(binding, ctx)) return &other_part;
+            if (decls.len != 0) return &other_part;
         }
+        if (binding != null and !imported) return &other_part;
         if (std.mem.eql(u8, name, "Date") or std.mem.eql(u8, name, "Promise") or
             std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) return &other_part;
         return self.single(.{ .flag = .unresolved });
