@@ -14,6 +14,7 @@
 //! traverse). The parser-side primitive — `setChildParents` / `buildParentsOnly`
 //! — stays in es-parser's parent_builder; this module composes on top of it.
 const std = @import("std");
+const work_count = @import("../work_count.zig");
 const es_parser = @import("es_parser");
 const Ast = es_parser.ast.Ast;
 const SubRange = es_parser.ast.SubRange;
@@ -174,6 +175,8 @@ pub fn buildTraversalAux(
     const tok_starts = tree.tokens.items(.start);
     const tok_lens = tree.tokens.items(.len);
     const source = tree.source;
+    var member_seen = try std.DynamicBitSetUnmanaged.initEmpty(alloc, n);
+    defer member_seen.deinit(alloc);
     for (0..n) |i| {
         switch (tags[i]) {
             .identifier, .property_ident => {
@@ -232,26 +235,7 @@ pub fn buildTraversalAux(
                     type_overrides[i] = @intFromEnum(TypeOverride.ts_import_equals_declaration);
                 }
             },
-            .member_expr => {
-                var cur_p = parents[i];
-                while (cur_p != NONE) {
-                    const cur_tag = tags[cur_p];
-                    if (cur_tag == .ts_type_reference) {
-                        // `typeof X.Y` encodes as ts_type_reference{member_expr} where
-                        // ts_type_reference.parent = ts_typeof_type or ts_type_query.
-                        // These expressions are NOT type names; don't remap to TSQualifiedName.
-                        const gran_p = parents[cur_p];
-                        const gran_is_typeof = gran_p != NONE and
-                            (tags[gran_p] == .ts_typeof_type or tags[gran_p] == .ts_type_query);
-                        if (!gran_is_typeof) {
-                            type_overrides[i] = @intFromEnum(TypeOverride.ts_qualified_name);
-                        }
-                        break;
-                    }
-                    if (cur_tag != .member_expr) break;
-                    cur_p = parents[cur_p];
-                }
-            },
+            .member_expr => markQualifiedName(@intCast(i), tags, parents, type_overrides, &member_seen),
             .block_stmt => {
                 const p = parents[i];
                 if (p != NONE) {
@@ -792,6 +776,8 @@ pub fn buildTraversal(tree: *const Ast, alloc: std.mem.Allocator) !TraversalResu
         const tok_starts = tree.tokens.items(.start);
         const tok_lens = tree.tokens.items(.len);
         const source = tree.source;
+        var member_seen = try std.DynamicBitSetUnmanaged.initEmpty(alloc, n);
+        defer member_seen.deinit(alloc);
         for (0..n) |i| {
             switch (tags[i]) {
                 .identifier, .property_ident => {
@@ -844,28 +830,7 @@ pub fn buildTraversal(tree: *const Ast, alloc: std.mem.Allocator) !TraversalResu
                         type_overrides[i] = @intFromEnum(TypeOverride.ts_import_equals_declaration);
                     }
                 },
-                .member_expr => {
-                    // A member_expr chain inside ts_type_reference is a TSQualifiedName
-                    // (e.g. `NS.Foo` in `let x: NS.Foo`). Walk up through member_expr
-                    // ancestors to check if the chain is rooted in a ts_type_reference.
-                    var cur_p = parents[i];
-                    while (cur_p != NONE) {
-                        const cur_tag = tags[cur_p];
-                        if (cur_tag == .ts_type_reference) {
-                            // `typeof X.Y` encodes as ts_type_reference{member_expr} where
-                            // ts_type_reference.parent = ts_typeof_type or ts_type_query.
-                            const gran_p = parents[cur_p];
-                            const gran_is_typeof2 = gran_p != NONE and
-                                (tags[gran_p] == .ts_typeof_type or tags[gran_p] == .ts_type_query);
-                            if (!gran_is_typeof2) {
-                                type_overrides[i] = @intFromEnum(TypeOverride.ts_qualified_name);
-                            }
-                            break;
-                        }
-                        if (cur_tag != .member_expr) break;
-                        cur_p = parents[cur_p];
-                    }
-                },
+                .member_expr => markQualifiedName(@intCast(i), tags, parents, type_overrides, &member_seen),
                 .block_stmt => {
                     const p = parents[i];
                     if (p != NONE) {
@@ -1073,6 +1038,39 @@ pub fn buildTraversal(tree: *const Ast, alloc: std.mem.Allocator) !TraversalResu
     }
 
     return .{ .parents = parents, .pre_order = pre_order, .post_order = post_order, .dfs_events = dfs_events, .min_tok = min_tok, .resolved_parents = resolved_parents, .type_overrides = type_overrides, .parent_kinds = parent_kinds };
+}
+
+/// A member_expr chain inside ts_type_reference is a TSQualifiedName (e.g.
+/// `NS.Foo` in `let x: NS.Foo`), except in `typeof X.Y`, which parses the same
+/// way under ts_typeof_type or ts_type_query. `seen` holds the member_exprs
+/// already decided, so that each chain is walked once, not once for each link.
+fn markQualifiedName(
+    node: u32,
+    tags: []const es_parser.ast.Node.Tag,
+    parents: []const u32,
+    type_overrides: []u8,
+    seen: *std.DynamicBitSetUnmanaged,
+) void {
+    if (seen.isSet(node)) return;
+    var top = parents[node];
+    while (top != NONE and tags[top] == .member_expr and !seen.isSet(top)) : (top = parents[top]) {
+        work_count.step();
+    }
+    var qualified = false;
+    if (top != NONE) {
+        if (tags[top] == .member_expr) {
+            qualified = type_overrides[top] == @intFromEnum(TypeOverride.ts_qualified_name);
+        } else if (tags[top] == .ts_type_reference) {
+            const above = parents[top];
+            qualified = above == NONE or (tags[above] != .ts_typeof_type and tags[above] != .ts_type_query);
+        }
+    }
+    var cur: u32 = node;
+    while (cur != top) : (cur = parents[cur]) {
+        work_count.step();
+        seen.set(cur);
+        if (qualified) type_overrides[cur] = @intFromEnum(TypeOverride.ts_qualified_name);
+    }
 }
 
 /// Match a TSTypeReference's main-token text against TS keyword type names

@@ -14,6 +14,7 @@
 // too with messageId `unsafeComputedMemberAccess`.)
 
 const std = @import("std");
+const work_count = @import("../../../work_count.zig");
 const ast = @import("es_parser").ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
@@ -117,22 +118,48 @@ fn isComputedMemberExpr(tag: Node.Tag) bool {
 const State = enum { unsafe, chained, safe };
 
 fn computeState(node: NodeIndex, allow_opt_chain: bool, ctx: *const LintContext) State {
-    const tag = ctx.nodeTag(node);
-    if (allow_opt_chain and isOptionalMemberExpr(tag)) return .chained;
-    const data = ctx.nodeData(node);
-    const obj = data.lhs;
-    // `this` is checked through its inferred type — when the class
-    // shape resolves to a real object_t we want member access on it
-    // to follow the usual any/error propagation.  Only suppress when
-    // we can't resolve it (which inferThis returns as unknown).
-    if (isMemberExpr(ctx.nodeTag(obj))) {
-        const inner = computeState(obj, allow_opt_chain, ctx);
-        if (inner == .unsafe) return .unsafe;
+    // An access is unsafe when any link below it is. Walk down to the first
+    // link with a kept answer, then work back up, so each link is typed once.
+    var links: std.ArrayList(NodeIndex) = .empty;
+    defer links.deinit(ctx.allocator);
+    var state: State = .safe;
+    var cannot_tell = false;
+    var cur = node;
+    while (true) {
+        work_count.step();
+        if (ctx.memoGet(.member_state, cur)) |kept| {
+            state = @enumFromInt(kept >> 1);
+            cannot_tell = kept & 1 != 0;
+            ctx.repeatCannotTell(cannot_tell);
+            break;
+        }
+        if (allow_opt_chain and isOptionalMemberExpr(ctx.nodeTag(cur))) {
+            state = .chained;
+            break;
+        }
+        links.append(ctx.allocator, cur) catch return .safe;
+        const obj = ctx.nodeData(cur).lhs;
+        if (!isMemberExpr(ctx.nodeTag(obj))) break;
+        cur = obj;
     }
-    // Both `any` and TS error type fire — TSe treats both as "type
-    // is not safely resolvable" and reports the relevant variant.
-    if (ctx.typeNodeIsAny(obj) or ctx.typeNodeIsError(obj)) return .unsafe;
-    return .safe;
+    while (links.pop()) |link| {
+        work_count.step();
+        const before = ctx.beginCannotTell();
+        if (state != .unsafe) {
+            // `this` is checked through its inferred type — when the class
+            // shape resolves to a real object_t we want member access on it
+            // to follow the usual any/error propagation.  Only suppress when
+            // we can't resolve it (which inferThis returns as unknown).
+            //
+            // Both `any` and TS error type fire — TSe treats both as "type
+            // is not safely resolvable" and reports the relevant variant.
+            const obj = ctx.nodeData(link).lhs;
+            state = if (ctx.typeNodeIsAny(obj) or ctx.typeNodeIsError(obj)) .unsafe else .safe;
+        }
+        cannot_tell = ctx.endCannotTell(before) or cannot_tell;
+        ctx.memoPut(.member_state, link, (@as(u8, @intFromEnum(state)) << 1) | @intFromBool(cannot_tell));
+    }
+    return state;
 }
 
 fn isOptionalMemberExpr(tag: Node.Tag) bool {
@@ -181,7 +208,9 @@ fn propertySpan(node: NodeIndex, ctx: *const LintContext) @import("es_parser").s
 /// must not fire.
 fn inTypePosition(node: NodeIndex, ctx: *const LintContext) bool {
     var p = ctx.parentOf(node);
-    while (p != .none) : (p = ctx.parentOf(p)) {
+    const result = while (p != .none) : (p = ctx.parentOf(p)) {
+        work_count.step();
+        if (ctx.memoGet(.type_position, p)) |kept| break kept != 0;
         switch (ctx.nodeTag(p)) {
             .ts_type_reference, .ts_type_annotation, .ts_type_query,
             .ts_typeof_type, .ts_indexed_access_type,
@@ -191,7 +220,7 @@ fn inTypePosition(node: NodeIndex, ctx: *const LintContext) bool {
             .ts_function_type, .ts_constructor_type,
             .ts_keyof_type, .ts_template_literal_type,
             .ts_type_predicate, .ts_infer_type,
-            .ts_type_parameter, .ts_import_type => return true,
+            .ts_type_parameter, .ts_import_type => break true,
             // Stop walking at clear value-position boundaries.
             .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
             .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
@@ -200,9 +229,14 @@ fn inTypePosition(node: NodeIndex, ctx: *const LintContext) bool {
             .method_def, .computed_method_def, .constructor_def,
             .block_stmt, .expression_stmt, .return_stmt,
             .if_stmt, .if_else_stmt, .while_stmt, .for_stmt,
-            .root => return false,
+            .root => break false,
             else => {},
         }
+    } else false;
+    // Everything passed on the way has the same answer.
+    var passed = ctx.parentOf(node);
+    while (passed != p) : (passed = ctx.parentOf(passed)) {
+        ctx.memoPut(.type_position, passed, @intFromBool(result));
     }
-    return false;
+    return result;
 }

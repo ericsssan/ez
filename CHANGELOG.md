@@ -16,6 +16,11 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Time spent on long member chains such as `a.a.a…` in the native code grows
+  with their length instead of with its square, both when preparing files for
+  plugin rules and in `@typescript-eslint/no-unsafe-member-access` and
+  `@typescript-eslint/no-unnecessary-condition`. Diagnostics are unchanged
+  (#111).
 - With `EZ_STRATEGY=pool2`, files over 500 KiB are linted and their parse errors
   reported, as with the other strategies (#88).
 - Native TypeScript rules that follow type aliases, type parameter constraints

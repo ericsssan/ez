@@ -2,6 +2,7 @@
 // Rule: @typescript-eslint/no-unnecessary-condition
 
 const std = @import("std");
+const work_count = @import("../../../work_count.zig");
 const parser = @import("es_parser");
 const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
@@ -672,7 +673,21 @@ fn idxSigSentinelForName(name: []const u8) []const u8 {
     return "[]";
 }
 
+/// Kept per node, because every `?.` asks about the chain below it.
 fn chainCheckType(n: NodeIndex, ctx: *const LintContext) tymod.TypeId {
+    work_count.step();
+    if (ctx.memoGet(.chain_check_type, n)) |kept| {
+        ctx.repeatCannotTell(kept >> 32 != 0);
+        return @enumFromInt(@as(u32, @truncate(kept)));
+    }
+    const before = ctx.beginCannotTell();
+    const ty = computeChainCheckType(n, ctx);
+    const cannot_tell = ctx.endCannotTell(before);
+    ctx.memoPut(.chain_check_type, n, (@as(u64, @intFromBool(cannot_tell)) << 32) | @intFromEnum(ty));
+    return ty;
+}
+
+fn computeChainCheckType(n: NodeIndex, ctx: *const LintContext) tymod.TypeId {
     const tag = ctx.nodeTag(n);
     if (tag == .optional_member_expr or tag == .member_expr) {
         const d = ctx.nodeData(n);

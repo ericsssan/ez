@@ -23,6 +23,7 @@ pub const event_resolver = @import("es_parser").event_resolver;
 // ── Checker module ────────────────────────────────────────
 pub const checker = @import("ez_checker");
 pub const module_cache = @import("module_cache.zig");
+pub const work_count = @import("work_count.zig");
 pub const project_graph = @import("project_graph.zig");
 
 // ── Linter module ─────────────────────────────────────────
