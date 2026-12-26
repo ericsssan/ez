@@ -18,6 +18,9 @@
 //!
 //! es-parser no longer exposes streaming hooks (es-parser #20), so the stages
 //! of one file run one after another; different big files still overlap.
+//!
+//! The staged pipeline runs no lint rules, so only benchmarks that skip
+//! linting use it. When linting, every file takes `lintOneFile`.
 
 const std = @import("std");
 const stat_size = @import("stat_size.zig");
@@ -433,22 +436,6 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
     }
 
     const sem_alloc = state.arena_sem.allocator();
-    if (!ctx.runner.bench_skip_lint and state.ast_view.errors.len != 0) {
-        const line_starts = parser_root.span.computeLineStarts(sem_alloc, state.source) catch &.{};
-        const formatted = ctx.runner.formatDiagnostics(
-            sem_alloc, state.file_path, line_starts, state.source, &state.ast_view, &.{},
-        );
-        ctx.runner.appendResult(.{
-            .file_path = state.file_path,
-            .output = formatted.output,
-            .error_count = formatted.error_count,
-            .warning_count = formatted.warning_count,
-            .had_error = formatted.error_count != 0,
-            .output_is_json = ctx.runner.json_output,
-        });
-        return;
-    }
-
     const opts = event_resolver.Options{
         .skip_resolve    = false,
         .skip_ref_ranges = true,
@@ -475,7 +462,8 @@ pub fn lintFilesPooledV2(self: *ParallelRunner, io: Io, files: []const []const u
     defer big.deinit(self.allocator);
     defer small.deinit(self.allocator);
     for (files) |path| {
-        if (statSizeFast(path) > BIG_FILE_THRESHOLD) try big.append(self.allocator, path)
+        const staged = self.bench_skip_lint and statSizeFast(path) > BIG_FILE_THRESHOLD;
+        if (staged) try big.append(self.allocator, path)
         else try small.append(self.allocator, path);
     }
 

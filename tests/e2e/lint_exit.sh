@@ -137,6 +137,31 @@ if [ "$(uname -s)" = Darwin ]; then
     EZ_STRATEGY="$strategy" check_clean "$TMP/large.module.ts" "$TMP/modules/count.module.ts"
   done
 fi
+# Files over 500 KiB report the same under every strategy. A directory keeps the
+# run off the single-file path, which ignores EZ_STRATEGY.
+filler=$(printf '/*%0100d*/' 0)
+for name in violation broken; do
+  mkdir "$TMP/large-$name"
+  {
+    for _ in $(seq 6000); do echo "$filler"; done
+    if [ "$name" = violation ]; then echo 'debugger;'; else echo 'let = = ;'; fi
+  } > "$TMP/large-$name/big.js"
+  [ "$(wc -c < "$TMP/large-$name/big.js")" -gt 600000 ]
+  expected=0
+  [ "$name" = violation ] || expected=1
+  for format in '' --format=json; do
+    for strategy in '' pool pool2; do
+      EZ_STRATEGY="$strategy" check "$expected" --rule=no-debugger $format "$TMP/large-$name"
+      if [ -z "$strategy" ]; then
+        cp "$TMP/output" "$TMP/default-output"
+        grep -q 'big\.js.*6001' "$TMP/output"
+      elif ! diff "$TMP/default-output" "$TMP/output"; then
+        echo "EZ_STRATEGY=$strategy differs from the default on large-$name ${format}"
+        exit 1
+      fi
+    done
+  done
+done
 run_e2e "$BIN" --dump-ast --format=json --experimental-decorators "$TMP/decorators/class.ts" > "$TMP/output"
 test "$(tr -d '[:space:]' < "$TMP/output")" = "[]"
 actual=0
