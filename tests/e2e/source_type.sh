@@ -79,7 +79,6 @@ output=$(run_e2e "$BIN" --dump-ast --format=json "--config=$TMP/script.json" "$T
 [[ "$output" != *"require module mode"* ]]
 
 # Files over 500 KB take their own path through both parallel strategies.
-# pool2 is left out: it reports nothing for such files, whatever their type.
 filler=$(printf '// %0100d\n' 0)
 for name in script sloppy; do
   {
@@ -89,7 +88,7 @@ for name in script sloppy; do
   } > "$TMP/big-$name.ts"
   [ "$(wc -c < "$TMP/big-$name.ts")" -gt 600000 ]
 done
-for strategy in '' pool; do
+for strategy in '' pool pool2; do
   for args in "--config=$TMP/script.json $TMP/big-script.ts" "$TMP/big-sloppy.ts"; do
     # shellcheck disable=SC2086
     output=$(EZ_STRATEGY="$strategy" lint $args "$TMP/script.ts")

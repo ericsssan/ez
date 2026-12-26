@@ -16,6 +16,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- With `EZ_STRATEGY=pool2`, files over 500 KiB are linted and their parse errors
+  reported, as with the other strategies (#88).
 - Native TypeScript rules that follow type aliases, type parameter constraints
   and `extends` clauses stop when a walk reaches a declaration it is already
   expanding.
