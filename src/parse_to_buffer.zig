@@ -24,7 +24,7 @@ const type_refs = @import("type_refs.zig");
 const js_buffer = @import("js_buffer.zig");
 const token_mod = @import("es_parser").token;
 const linter_mod = @import("linter/linter.zig");
-const Location = @import("es_parser").span.Location;
+const ColumnIndex = @import("column_index.zig").ColumnIndex;
 
 const Language = token_mod.Language;
 const Parser = parser_mod.Parser;
@@ -133,8 +133,9 @@ pub fn parseToBuffer(
             try linter_mod.lintRulesByName(sem_alloc, &tree, &sem, language, filter)
         else
             try linter_mod.lint(sem_alloc, &tree, &sem, null, language);
+        var positions = ColumnIndex.init(sem_alloc, source, line_starts);
         for (diag_list) |d| {
-            const loc = Location.fromLineStarts(line_starts, source, d.span.start);
+            const loc = positions.locate(d.span.start);
             const rule_name = if (d.rule_index < linter_mod.rule_names.len)
                 linter_mod.rule_names[d.rule_index]
             else

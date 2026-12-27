@@ -10,7 +10,7 @@ const parser_mod = @import("es_parser");
 const semantic_mod = parser.semantic;
 const type_refs = @import("../type_refs.zig");
 const Severity = parser.diagnostic.Severity;
-const Location = parser.span.Location;
+const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const Language = parser.token.Language;
 const ast_mod = parser.ast.Ast;
 const TokenList = ast_mod.TokenList;
@@ -1224,8 +1224,6 @@ pub const ParallelRunner = struct {
         }
 
         // Format all diagnostics into a single output string.
-        // Sort by source offset so we can resolve line/col in a single forward
-        // pass through the source instead of O(offset) per diagnostic.
         var error_count: u32 = 0;
         var warning_count: u32 = 0;
 
@@ -1245,8 +1243,9 @@ pub const ParallelRunner = struct {
             if (dr < total_diags) { diag_refs[dr] = .{ .offset = diag.span.start, .kind = .lint, .idx = @intCast(i) }; dr += 1; }
         }
         // Binary-search line_starts for each diagnostic's line/column — no sort needed.
+        var positions = ColumnIndex.init(arena, source, line_starts);
         for (diag_refs[0..dr]) |ref| {
-            const loc = Location.fromLineStarts(line_starts, source, ref.offset);
+            const loc = positions.locate(ref.offset);
             const column = loc.column;
 
             switch (ref.kind) {
@@ -1325,7 +1324,7 @@ pub const ParallelRunner = struct {
     }
 
     /// Format parse-errors + lint-diagnostics into a single output string,
-    /// with line/column resolved via one forward pass over `source`.
+    /// with columns counted in UTF-16 code units.
     /// Returns smp_allocator-owned slice (caller frees) + diagnostic counts.
     /// Used by `lintSource` and the stage-based pool's `sem_and_rules` handler.
     pub fn formatDiagnostics(
@@ -1357,8 +1356,9 @@ pub const ParallelRunner = struct {
         }
         var output_buf: std.ArrayList(u8) = .empty;
 
+        var positions = ColumnIndex.init(arena, source, line_starts);
         for (diag_refs[0..dr]) |ref| {
-            const loc = Location.fromLineStarts(line_starts, source, ref.offset);
+            const loc = positions.locate(ref.offset);
             switch (ref.kind) {
                 .parse_error => {
                     const err = &tree.errors[ref.idx];

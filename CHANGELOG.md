@@ -16,6 +16,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The native CLI counts columns in UTF-16 code units, as ESLint does, instead of
+  bytes, and no longer counts a byte order mark on the first line. This covers
+  text and JSON diagnostics, parse errors and unused export reports. The
+  `offset` field of the AST dump's JSON parse errors is still a byte offset
+  (#118).
+- Column lookup no longer walks a long line again for every diagnostic, in the
+  native CLI or the Node API, and the native `no-shadow` rule no longer rescans
+  the file for every report (#118).
 - Time spent on long member chains such as `a.a.a…` in the native code grows
   with their length instead of with its square, both when preparing files for
   plugin rules and in `@typescript-eslint/no-unsafe-member-access` and

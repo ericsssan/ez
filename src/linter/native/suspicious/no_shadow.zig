@@ -1,4 +1,5 @@
 const std = @import("std");
+const ColumnIndex = @import("../../../column_index.zig").ColumnIndex;
 const ast = @import("es_parser").ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
@@ -472,23 +473,12 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             ctx.reportWithMessageIdAndData(inner_decl, "noShadowGlobal", &.{.{ .key = "name", .val = inner_name }});
         } else {
             const start = ctx.nodeSpan(outer_decl).start;
-            const prefix = ctx.ast.source[0..start];
-            var line: usize = 1;
-            var column: usize = 1;
-            var i: usize = 0;
-            while (i < prefix.len) : (i += 1) {
-                const c = prefix[i];
-                if (c == 13 or c == 10) {
-                    line += 1;
-                    column = 1;
-                    if (c == 13 and i + 1 < prefix.len and prefix[i + 1] == 10) i += 1;
-                } else if (c & 0xc0 != 0x80) {
-                    column += if (c >= 0xf0) @as(usize, 2) else 1;
-                }
-            }
-            const line_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{line}) catch return;
+            var local = ColumnIndex.init(ctx.allocator, ctx.ast.source, &.{});
+            defer local.deinit();
+            const position = (ctx.positions orelse &local).locate(start);
+            const line_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{position.line + 1}) catch return;
             defer ctx.allocator.free(line_text);
-            const column_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{column}) catch return;
+            const column_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{position.column + 1}) catch return;
             defer ctx.allocator.free(column_text);
             ctx.reportWithMessageIdAndData(inner_decl, "noShadow", &.{
                 .{ .key = "name", .val = inner_name },

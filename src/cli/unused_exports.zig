@@ -1,5 +1,6 @@
 //! Closed-project rule for locally declared exports in explicitly internal ES modules.
 const std = @import("std");
+const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const parser = @import("es_parser");
 const graph = @import("../project_graph.zig");
 const cache = @import("unused_exports_cache.zig");
@@ -96,7 +97,7 @@ fn check(gpa: Allocator, inputs: []const graph.InputFile, stdout: *Io.Writer) !u
     var status: u8 = 0;
     for (snapshot.files, modules) |file, module| {
         if (file.input.entry or module.all_used) continue;
-        var lines = parser.span.LineIndex.init(gpa, file.input.source);
+        var lines = ColumnIndex.init(gpa, file.input.source, &.{});
         defer lines.deinit();
         for (module.exports.items) |item| {
             if (module.used.contains(item.name)) continue;

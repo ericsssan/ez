@@ -335,6 +335,7 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
   // Precompute line-starts ONCE per file so per-diag line/col is a binary
   // search (O(log L)) instead of a per-diag full scan (O(offset)).
   const lineStarts = srcBytes ? _buildLineStarts(srcBytes) : null;
+  const utf16Length = srcBytes ? _utf16Counter(srcBytes) : null;
   const td = new TextDecoder();
   let pos = 4;
   for (let i = 0; i < count; i++) {
@@ -351,10 +352,10 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
     const ruleName  = ruleNames[ruleIndex] || `native-rule-${ruleIndex}`;
     const diag = { offset, endOffset, severity, ruleName };
     if (lineStarts) {
-      const lc = _offsetToLineCol(lineStarts, offset, srcBytes);
+      const lc = _offsetToLineCol(lineStarts, offset, utf16Length);
       diag.line = lc.line;
       diag.col = lc.col;
-      const ec = _offsetToLineCol(lineStarts, endOffset, srcBytes);
+      const ec = _offsetToLineCol(lineStarts, endOffset, utf16Length);
       diag.endLine = ec.line;
       diag.endCol = ec.col;
     }
@@ -419,22 +420,10 @@ function _parseDiags(bytesWritten, srcBytes, hasStrippedBOM = false) {
     diags.push(diag);
   }
   if (srcBytes && editFixes.length > 0) {
-    // Convert every edit endpoint in one forward scan. The BOM occupies
-    // one UTF-16 code unit in the original text.
-    const offsets = new Map();
-    for (const { range: [start, end] } of editFixes) {
-      offsets.set(start, 0);
-      offsets.set(end, 0);
-    }
-    let previous = 0;
-    let units = hasRawBOM || hasStrippedBOM ? 1 : 0;
-    for (const offset of [...offsets.keys()].sort((a, b) => a - b)) {
-      units += _utf16Length(srcBytes, previous, offset);
-      offsets.set(offset, units);
-      previous = offset;
-    }
+    // The BOM occupies one UTF-16 code unit in the original text.
+    const bom = hasRawBOM || hasStrippedBOM ? 1 : 0;
     for (const fix of editFixes) {
-      fix.range = fix.range.map(offset => offsets.get(offset));
+      fix.range = fix.range.map(offset => bom + utf16Length(0, offset));
     }
   }
   return diags;
@@ -482,12 +471,12 @@ function _buildLineStarts(bytes) {
 }
 
 /** Binary-search the line-start at or before `offset`; return 1-based
- *  line + 0-based col.  When `bytes` is provided, col is counted in
+ *  line + 0-based col.  When `utf16Length` is provided, col is counted in
  *  UTF-16 code units (matches ESTree / ESLint's `loc.column` convention)
  *  instead of UTF-8 bytes.  Non-ASCII BMP codepoints stay 1 col;
  *  supplementary-plane codepoints (4-byte UTF-8) count as 2 cols (the
  *  surrogate pair). */
-function _offsetToLineCol(lineStarts, offset, bytes) {
+function _offsetToLineCol(lineStarts, offset, utf16Length) {
   let lo = 0, hi = lineStarts.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >>> 1;
@@ -495,8 +484,41 @@ function _offsetToLineCol(lineStarts, offset, bytes) {
     else hi = mid - 1;
   }
   const lineStart = lineStarts[lo];
-  if (!bytes) return { line: lo + 1, col: offset - lineStart };
-  return { line: lo + 1, col: _utf16Length(bytes, lineStart, offset) };
+  if (!utf16Length) return { line: lo + 1, col: offset - lineStart };
+  return { line: lo + 1, col: utf16Length(lineStart, offset) };
+}
+
+/** Returns `(start, end) => UTF-16 length` over `bytes`, where `start` is a
+ *  character boundary. Long ranges are counted from checkpoints, built once,
+ *  so that many positions on one long line do not each walk the line. */
+function _utf16Counter(bytes) {
+  const STRIDE = 256;
+  let markBytes, markUnits;
+  function unitsBefore(offset) {
+    let k = Math.floor(offset / STRIDE);
+    if (markBytes[k] > offset) k--;
+    return markUnits[k] + _utf16Length(bytes, markBytes[k], offset);
+  }
+  return (start, end) => {
+    if (end > bytes.length) end = bytes.length;
+    if (end - start <= STRIDE) return _utf16Length(bytes, start, end);
+    if (!markBytes) {
+      const count = Math.floor(bytes.length / STRIDE) + 1;
+      markBytes = new Uint32Array(count);
+      markUnits = new Uint32Array(count);
+      for (let k = 1, byte = 0, units = 0; k < count; k++) {
+        // The first character boundary at or after the checkpoint.
+        let boundary = k * STRIDE;
+        while (boundary < bytes.length && (bytes[boundary] & 0xC0) === 0x80
+               && boundary - k * STRIDE < 3) boundary++;
+        units += _utf16Length(bytes, byte, boundary);
+        byte = boundary;
+        markBytes[k] = byte;
+        markUnits[k] = units;
+      }
+    }
+    return unitsBefore(end) - unitsBefore(start);
+  };
 }
 
 function _utf16Length(bytes, start, offset) {
@@ -504,22 +526,15 @@ function _utf16Length(bytes, start, offset) {
   let i = start;
   const end = offset > bytes.length ? bytes.length : offset;
   while (i < end) {
-    const b = bytes[i];
-    if (b < 0x80) {
-      units++; i++;
-    } else if ((b & 0xE0) === 0xC0) {
-      units++; i += 2;
-    } else if ((b & 0xF0) === 0xE0) {
-      units++; i += 3;
-    } else if ((b & 0xF8) === 0xF0) {
-      // 4-byte UTF-8 → surrogate pair (2 UTF-16 units). A span endpoint may
-      // land between the two surrogates — no-misleading-character-class reports
-      // ZWJ sequences at surrogate granularity. Count one unit for the partial.
-      if (i + 4 > end) { units += (end - i >= 2) ? 1 : 0; i = end; }
-      else { units += 2; i += 4; }
-    } else {
-      units++; i++;
-    }
+    const b = bytes[i++];
+    if (b < 0xC0 || b >= 0xF8) { units++; continue; }
+    const want = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1;
+    let got = 0;
+    while (got < want && i < end && (bytes[i] & 0xC0) === 0x80) { i++; got++; }
+    // 4-byte UTF-8 is a surrogate pair. A span endpoint may land between the
+    // two surrogates (no-misleading-character-class reports ZWJ sequences at
+    // surrogate granularity), which counts one unit of the pair.
+    units += want < 3 ? 1 : got === 3 ? 2 : got > 0 ? 1 : 0;
   }
   return units;
 }
@@ -544,7 +559,7 @@ function _readParseError(buf) {
     ? _decoder.decode(new Uint8Array(buf, msgOff, msgLen).slice())
     : "Syntax error";
   const srcBytes = new Uint8Array(buf, dv.getUint32(H_SOURCE_OFFSET, true), dv.getUint32(H_SOURCE_LEN, true));
-  const { line, col } = _offsetToLineCol(_buildLineStarts(srcBytes), offset, srcBytes);
+  const { line, col } = _offsetToLineCol(_buildLineStarts(srcBytes), offset, _utf16Counter(srcBytes));
   return { message, line, column: col + 1, offset, count };
 }
 
