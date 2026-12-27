@@ -73,7 +73,7 @@ fn checkJsxAttribute(node: NodeIndex, ctx: *const LintContext) void {
     if (value == .none) return;
     // Quick filter: only proceed when the value is any-typed.
     if (!ctx.typeNodeContainsAny(value)) return;
-    if (rhsIsExplicitNonAnyCast(value, ctx)) return;
+    if (rhsIsExplicitNonAnyCast(value, ctx) or ctx.isEmptyMapConstructor(value)) return;
     // Walk to the enclosing JSX opening element to find the tag.
     var p = ctx.parentOf(node);
     while (p != .none) : (p = ctx.parentOf(p)) {
@@ -309,7 +309,7 @@ fn checkAssign(node: NodeIndex, ctx: *const LintContext) void {
     const lhs_ty = ctx.typeOfNode(data.lhs);
     if (ctx.typeIdIsAny(lhs_ty)) return;
     if (!ctx.typeNodeContainsAny(data.rhs)) return;
-    if (rhsIsExplicitNonAnyCast(data.rhs, ctx)) return;
+    if (rhsIsExplicitNonAnyCast(data.rhs, ctx) or ctx.isEmptyMapConstructor(data.rhs)) return;
     ctx.reportWithMessageId(node, "anyAssignment");
 }
 
@@ -496,7 +496,7 @@ fn reportIfUnsafe(
         if (reportObjectLiteralProperties(rhs_u, lhs_ty, ctx)) return;
     }
     if (!ctx.typeNodeContainsAny(rhs)) return;
-    if (rhsIsExplicitNonAnyCast(rhs, ctx)) return;
+    if (rhsIsExplicitNonAnyCast(rhs, ctx) or ctx.isEmptyMapConstructor(rhs)) return;
     ctx.reportWithMessageId(decl_node, "anyAssignment");
 }
 
@@ -538,7 +538,7 @@ fn reportObjectLiteralProperties(lit: NodeIndex, lhs_ty: tymod.TypeId, ctx: *con
         if (ctx.typeIdIsAny(slot_ty)) continue; // declared `any` slot
         if (ctx.typeIdContainsUnknown(slot_ty)) continue;
         if (!ctx.typeNodeContainsAny(value)) continue;
-        if (rhsIsExplicitNonAnyCast(value, ctx)) continue;
+        if (rhsIsExplicitNonAnyCast(value, ctx) or ctx.isEmptyMapConstructor(value)) continue;
         ctx.reportWithMessageId(value, "anyAssignment");
         fired = true;
     }
