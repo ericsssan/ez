@@ -172,6 +172,26 @@ pub const BUILTIN_READONLY_GLOBALS = BUILTIN_ES5_GLOBALS ++ BUILTIN_ES2015_GLOBA
 /// `process` and so on are not part of this set.
 pub const COMMONJS_GLOBALS = [_][]const u8{ "exports", "global", "module", "require" };
 
+/// True when `name` is turned off. An inline `/* global name:off */` directive
+/// overrides `languageOptions.globals`, and the last directive for a name wins.
+pub fn globalTurnedOff(
+    language_options: ?*const std.json.Value,
+    inline_globals: []const InlineGlobalEntry,
+    name: []const u8,
+) bool {
+    var idx = inline_globals.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (std.mem.eql(u8, inline_globals[idx].name, name)) return inline_globals[idx].is_off;
+    }
+    const lo = language_options orelse return false;
+    if (lo.* != .object) return false;
+    const globals = lo.object.get("globals") orelse return false;
+    if (globals != .object) return false;
+    const value = globals.object.get(name) orelse return false;
+    return value == .string and std.mem.eql(u8, value.string, "off");
+}
+
 // ── Lint Context ───────────────────────────────────────────
 
 pub const LintContext = struct {
@@ -8830,7 +8850,8 @@ pub const LintContext = struct {
             const id_node = refs.getNode(ref_id);
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
-            if (self.isCommonJsGlobal(name) and !self.globalIsOff(name)) continue;
+            if (!self.globalIsOff(name) and
+                (self.isCommonJsGlobal(name) or self.globalIsExplicitlyEnabled(name))) continue;
             // Skip `typeof X` shapes when default option is in effect.
             // Walk up through grouping_expr wrappers so `typeof (a)` still
             // hits the typeof_expr.
@@ -9155,25 +9176,10 @@ pub const LintContext = struct {
         };
     }
 
-    /// Returns true when `languageOptions.globals[name] === "off"` or when an inline
-    /// directive `/* global name:off */` appears in the source.
-    /// Note: `false` means writable global (still enabled), not "off".
+    /// Returns true when `name` is turned off by `languageOptions.globals` or an
+    /// inline directive. `false` means a read-only global, not "off".
     pub fn globalIsOff(self: *const LintContext, name: []const u8) bool {
-        if (self.language_options) |lo| {
-            if (lo.* == .object) {
-                if (lo.object.get("globals")) |g| {
-                    if (g == .object) {
-                        if (g.object.get(name)) |v| {
-                            if (v == .string and std.mem.eql(u8, v.string, "off")) return true;
-                        }
-                    }
-                }
-            }
-        }
-        for (self.inline_globals) |entry| {
-            if (entry.is_off and std.mem.eql(u8, entry.name, name)) return true;
-        }
-        return false;
+        return globalTurnedOff(self.language_options, self.inline_globals, name);
     }
 
     /// Returns true when a global is explicitly added to scope: present in
@@ -9202,13 +9208,22 @@ pub const LintContext = struct {
 
     /// Returns true when `name` is treated as a read-only global at this site.
     /// Sources, in priority order:
-    ///   1. `languageOptions.globals[name]` is `false` / `"readonly"` / `"readable"` → readonly
+    ///   1. Inline `/*global name:false|readonly*/` → readonly; `:true|writable` → writable
+    ///   2. `languageOptions.globals[name]` is `false` / `"readonly"` / `"readable"` → readonly
     ///      (`true` / `"writable"` / `"writeable"` → writable)
-    ///   2. Inline `/*global name:false|readonly*/` → readonly; `:true|writable` → writable
     ///   3. Built-in always-readonly globals (Object, Array, Math, …)
     /// Used by no-global-assign to flag writes to read-only globals.
     pub fn globalIsReadOnly(self: *const LintContext, name: []const u8) bool {
-        // 1. languageOptions.globals[name]
+        // 1. Inline directives.  Take the latest entry that matches.
+        var idx: usize = self.inline_globals.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = self.inline_globals[idx];
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            if (entry.is_off) return false;
+            return !entry.is_writable;
+        }
+        // 2. languageOptions.globals[name]
         if (self.language_options) |lo| {
             if (lo.* == .object) {
                 if (lo.object.get("globals")) |g| {
@@ -9230,21 +9245,22 @@ pub const LintContext = struct {
                 }
             }
         }
-        // 2. Inline directives.  Take the latest entry that matches.
-        var idx: usize = self.inline_globals.len;
-        while (idx > 0) {
-            idx -= 1;
-            const entry = self.inline_globals[idx];
-            if (!std.mem.eql(u8, entry.name, name)) continue;
-            if (entry.is_off) return false;
-            return !entry.is_writable;
-        }
         // 3. Built-in always-readonly list.
         for (BUILTIN_READONLY_GLOBALS) |g| {
             if (std.mem.eql(u8, g, name)) return true;
         }
         // 4. CommonJS globals.
         return self.isCommonJsGlobal(name) and !std.mem.eql(u8, name, "exports");
+    }
+
+    /// True when a reference reaches the global scope rather than a local
+    /// binding. Module and CommonJS top-level declarations are local, as their
+    /// scope is below the global one; a script's are globals.
+    pub fn refIsToGlobal(self: *const LintContext, ref_id: reference_mod.ReferenceId) bool {
+        const sym_id = self.semantic.references.getSymbol(ref_id);
+        if (sym_id == .none) return true;
+        if (self.semantic.symbols.isImplicitGlobal(sym_id)) return true;
+        return self.semantic.symbols.getScope(sym_id).toInt() == 0;
     }
 
     /// True when `name` is a global because the file was parsed as CommonJS.

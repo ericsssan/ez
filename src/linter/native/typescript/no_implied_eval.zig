@@ -42,7 +42,7 @@ fn isKnownGlobalName(name: []const u8, ctx: *const LintContext) bool {
     // `globalThis` is a built-in starting ES2020.
     if (std.mem.eql(u8, name, "globalThis") and ctx.getEcmaVersion() >= 2020) return true;
     // `global` is a global in files parsed as CommonJS.
-    if (std.mem.eql(u8, name, "global") and ctx.isCommonJsGlobal(name)) return true;
+    if (std.mem.eql(u8, name, "global") and ctx.isCommonJsGlobal(name) and !ctx.globalIsOff(name)) return true;
     return ctx.globalIsExplicitlyEnabled(name);
 }
 

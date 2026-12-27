@@ -1188,7 +1188,7 @@ pub export fn ez_parse_and_lint(
     out_ptr: [*]u8,
     out_len: u32,
 ) u32 {
-    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, parseOptionsFromLang(lang_val), false, &.{}, out_ptr, out_len, null) catch 0;
+    return parseAndLintImpl(buf_ptr, buf_len, source_start, source_len, parseOptionsFromLang(lang_val), false, false, &.{}, out_ptr, out_len, null) catch 0;
 }
 
 fn parseAndLintImpl(
@@ -1198,6 +1198,7 @@ fn parseAndLintImpl(
     source_len: u32,
     parse_options: parser_mod.Parser.ParseOptions,
     lint_on_parse_error: bool,
+    commonjs: bool,
     globals: []const u8,
     out_ptr: [*]u8,
     out_len: u32,
@@ -1265,9 +1266,8 @@ fn parseAndLintImpl(
     // report noise on the recovered AST. JS reports the parse error instead.
     var raw_diagnostics: []const linter_root.LintDiagnostic = &.{};
     if (parse_errors.count == 0 or lint_on_parse_error) {
-        // The CommonJS source type is the only one that asks for globalReturn.
         raw_diagnostics = linter_mod.lintFile(lint_arena, &tree, sem_ptr, config, language, .{
-            .commonjs = parse_options.global_return,
+            .commonjs = commonjs,
         }) catch &.{};
     }
     const diagnostics = filterDiagsByDisables(lint_arena, raw_diagnostics, source) catch raw_diagnostics;
@@ -1596,7 +1596,7 @@ fn buildGlobalsBytes(
     // Pre-declare: (a) ES builtin readonly globals (Object, Array, ...),
     // (b) CommonJS globals (require/module/exports) when the file is parsed
     // as CommonJS, (c) inline `/* global X */` directives, (d) config-supplied
-    // `languageOptions.globals` keys.  Symbol-phase rules tolerate
+    // `languageOptions.globals` keys, leaving out names turned off.  Symbol-phase rules tolerate
     // resolution to implicit_global symbols (codegen handles via
     // isImplicitGlobal check) so pre-declaring doesn't make existing
     // rules silently stop firing.
@@ -1622,84 +1622,25 @@ fn buildGlobalsBytes(
     const include_es2020 = ecmaVersionInt == 0 or
         (is_year_form and ecmaVersionInt >= 2020) or
         (!is_year_form and ecmaVersionInt >= 11);
-    var total: usize = 0;
-    for (linter_root.lint_context.BUILTIN_ES5_GLOBALS) |g| total += g.len + 1;
-    if (include_es2015) {
-        for (linter_root.lint_context.BUILTIN_ES2015_GLOBALS) |g| total += g.len + 1;
-    }
-    if (include_es2020) {
-        for (linter_root.lint_context.BUILTIN_ES2020_GLOBALS) |g| total += g.len + 1;
-    }
-    if (is_commonjs) {
-        for (linter_root.lint_context.COMMONJS_GLOBALS) |g| total += g.len + 1;
-    }
-    for (inline_globals) |ig| {
-        if (!ig.is_off) total += ig.name.len + 1;
-    }
-    if (config) |cfg| if (cfg.language_options) |lo| if (lo.* == .object) {
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES5_GLOBALS);
+    if (include_es2015) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2015_GLOBALS);
+    if (include_es2020) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2020_GLOBALS);
+    if (is_commonjs) try names.appendSlice(arena, &linter_root.lint_context.COMMONJS_GLOBALS);
+    for (inline_globals) |ig| try names.append(arena, ig.name);
+    const language_options = if (config) |cfg| cfg.language_options else null;
+    if (language_options) |lo| if (lo.* == .object) {
         if (lo.object.get("globals")) |gv| if (gv == .object) {
-            var it = gv.object.iterator();
-            while (it.next()) |kv| {
-                const v = kv.value_ptr.*;
-                if (v == .string and std.mem.eql(u8, v.string, "off")) continue;
-                total += kv.key_ptr.*.len + 1;
-            }
+            try names.appendSlice(arena, gv.object.keys());
         };
     };
-    const buf = try arena.alloc(u8, total);
-    var pos: usize = 0;
-    for (linter_root.lint_context.BUILTIN_ES5_GLOBALS) |g| {
-        @memcpy(buf[pos..pos + g.len], g);
-        pos += g.len;
-        buf[pos] = 0;
-        pos += 1;
+    var buf: std.ArrayList(u8) = .empty;
+    for (names.items) |name| {
+        if (linter_root.lint_context.globalTurnedOff(language_options, inline_globals, name)) continue;
+        try buf.appendSlice(arena, name);
+        try buf.append(arena, 0);
     }
-    if (include_es2015) {
-        for (linter_root.lint_context.BUILTIN_ES2015_GLOBALS) |g| {
-            @memcpy(buf[pos..pos + g.len], g);
-            pos += g.len;
-            buf[pos] = 0;
-            pos += 1;
-        }
-    }
-    if (include_es2020) {
-        for (linter_root.lint_context.BUILTIN_ES2020_GLOBALS) |g| {
-            @memcpy(buf[pos..pos + g.len], g);
-            pos += g.len;
-            buf[pos] = 0;
-            pos += 1;
-        }
-    }
-    if (is_commonjs) {
-        for (linter_root.lint_context.COMMONJS_GLOBALS) |g| {
-            @memcpy(buf[pos..pos + g.len], g);
-            pos += g.len;
-            buf[pos] = 0;
-            pos += 1;
-        }
-    }
-    for (inline_globals) |ig| {
-        if (ig.is_off) continue;
-        @memcpy(buf[pos..pos + ig.name.len], ig.name);
-        pos += ig.name.len;
-        buf[pos] = 0;
-        pos += 1;
-    }
-    if (config) |cfg| if (cfg.language_options) |lo| if (lo.* == .object) {
-        if (lo.object.get("globals")) |gv| if (gv == .object) {
-            var it = gv.object.iterator();
-            while (it.next()) |kv| {
-                const v = kv.value_ptr.*;
-                if (v == .string and std.mem.eql(u8, v.string, "off")) continue;
-                const k = kv.key_ptr.*;
-                @memcpy(buf[pos..pos + k.len], k);
-                pos += k.len;
-                buf[pos] = 0;
-                pos += 1;
-            }
-        };
-    };
-    return buf;
+    return buf.items;
 }
 
 fn lintImpl(
@@ -1746,7 +1687,7 @@ fn lintImpl(
     // Without this every ref to Object / declared-global is unresolved and
     // rules like no-undef fire false positives.
     const inline_globals = @import("../linter/lint_context.zig").scanInlineGlobals(arena, source) catch &[_]@import("../linter/lint_context.zig").InlineGlobalEntry{};
-    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config, parse_options.global_return) catch &[_]u8{};
+    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config, commonJsFlag(lang_val)) catch &[_]u8{};
 
     var sem_result = if (linter_mod.needsSemantic(config))
         try semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{
@@ -1758,7 +1699,7 @@ fn lintImpl(
     try type_refs.rebind(arena, &tree, &sem_result);
     const raw_diagnostics = try linter_mod.lintFile(arena, &tree, &sem_result, config, language, .{
         .path = file_path,
-        .commonjs = parse_options.global_return,
+        .commonjs = commonJsFlag(lang_val),
     });
     const diagnostics = filterDiagsByDisables(arena, raw_diagnostics, source) catch raw_diagnostics;
 
@@ -2168,7 +2109,8 @@ fn readFileIntoBuf(buf_ptr: [*]u8, buf_len: u32, path_z: [:0]const u8) !ReadFile
 // The `lang` argument of parse/parseFile/parseAndLint/parseAndLintFile packs
 // the source type with the Language enum: bit 7 = module, bit 6 = globalReturn
 // (CommonJS-style top level), bits 0–5 = Language; bit 8 = lintOnParseError
-// (parseAndLint / parseAndLintFile only).
+// (parseAndLint / parseAndLintFile only); bit 10 = CommonJS source type, which
+// declares the CommonJS globals (lint and parseAndLint only).
 comptime {
     // langOf keeps 6 bits for the Language enum.
     const info = @typeInfo(Language).@"enum";
@@ -2176,7 +2118,7 @@ comptime {
     for (info.field_values) |v| std.debug.assert(v < 64);
 }
 // Bits 0–5 encode Language, bit 6 globalReturn, bit 7 module, and
-// bit 9 legacy TypeScript decorators. Bit 8 is used by the lint runner.
+// bit 9 legacy TypeScript decorators. Bits 8 and 10 are used by the lint runner.
 fn parseOptionsFromLang(lang_val: u32) parser_mod.Parser.ParseOptions {
     return .{
         .language = @enumFromInt(langOf(lang_val)),
@@ -2192,6 +2134,10 @@ fn langOf(lang_val: u32) u8 {
 }
 fn experimentalDecoratorsFlag(lang_val: u32) bool {
     return (lang_val & 0x200) != 0;
+}
+/// Bit 10: a script with globalReturn has bit 6 but not this one.
+fn commonJsFlag(lang_val: u32) bool {
+    return (lang_val & 0x400) != 0;
 }
 /// Bit 8 (parseAndLint / parseAndLintFile): run rules even when the file has
 /// parse errors — for files the user's config parses with a custom parser.
@@ -2273,7 +2219,8 @@ fn napiParseAndLintFile(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value 
 
     const run = ParseAndLintRun{
         .parse_options = parseOptionsFromLang(lang_val),
-        .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = &.{},
+        .lint_on_parse_error = lintOnParseErrorFlag(lang_val),
+        .commonjs = commonJsFlag(lang_val), .globals = &.{},
         .out_ptr = out_ptr, .out_len = @intCast(out_len), .config = config_ptr,
     };
     return returnU32(env, runOnFile(buf_ptr, buf_len, path_z, run));
@@ -2322,7 +2269,8 @@ fn napiParseAndLint(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
 
     const run = ParseAndLintRun{
         .parse_options = parseOptionsFromLang(lang_val),
-        .lint_on_parse_error = lintOnParseErrorFlag(lang_val), .globals = globals,
+        .lint_on_parse_error = lintOnParseErrorFlag(lang_val),
+        .commonjs = commonJsFlag(lang_val), .globals = globals,
         .out_ptr = out_ptr, .out_len = @intCast(out_buf_len), .config = config_ptr,
     };
     if (source_start > buf_len or source_len > buf_len - source_start) {
@@ -2430,6 +2378,7 @@ const ParseRun = struct {
 const ParseAndLintRun = struct {
     parse_options: parser_mod.Parser.ParseOptions,
     lint_on_parse_error: bool,
+    commonjs: bool,
     globals: []const u8,
     out_ptr: [*]u8,
     out_len: u32,
@@ -2437,7 +2386,7 @@ const ParseAndLintRun = struct {
     fn call(self: ParseAndLintRun, p: [*]u8, len: u32, start: u32, slen: u32) !u32 {
         tl_failure_written = false;
         return parseAndLintImpl(p, len, start, slen, self.parse_options,
-            self.lint_on_parse_error, self.globals, self.out_ptr, self.out_len, self.config);
+            self.lint_on_parse_error, self.commonjs, self.globals, self.out_ptr, self.out_len, self.config);
     }
 };
 

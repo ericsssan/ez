@@ -37,5 +37,11 @@ cp "$TMP/a.cjs" "$TMP/b.cjs"
 printf '%s\n' 'require = 1; module = 1; exports = 1; global = 1;' > "$TMP/write.cjs"
 printf '%s\n' '{"rules":{"no-global-assign":"error"}}' > "$TMP/assign.json"
 [ "$(columns assign "$TMP/write.cjs")" = '1 14 39 ' ]
+# Writes to local bindings of the same names are not global writes.
+printf '%s\n' 'let module = 2; module = 3; function f(require) { require = 1; } var global; global = 1;' > "$TMP/local.cjs"
+if run_e2e "$BIN" --lint "--config=$TMP/assign.json" --format=json "$TMP/local.cjs" |
+  grep -q '"rule":"no-global-assign"'; then
+  exit 1
+fi
 
 printf '  ok: CommonJS globals follow the source type\n'

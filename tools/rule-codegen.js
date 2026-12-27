@@ -1648,10 +1648,9 @@ function emitUnresolvedGlobalRefHandler(handler, ctx) {
 //
 // Notes vs ESLint scope analysis:
 //   * ESLint groups references per `Variable` and walks `globalScope.variables`.
-//     We walk all references and key on the identifier's *token text* — same
-//     observable result for built-in / configured globals because their names
-//     are uniquely owned at global scope, but it lets us avoid materializing
-//     a global-scope variable list.
+//     We walk all references, drop those bound below the global scope, and key
+//     on the identifier's *token text*, which avoids materializing a
+//     global-scope variable list.
 //   * `reference.init === false` filters out variable-declaration initializers.
 //     Initializers in our model resolve to the local declaration, never to a
 //     readonly global, so the filter is implicit (we only see refs whose name
@@ -1676,6 +1675,8 @@ function emitReadonlyGlobalWriteRefHandler(handler, _ctx) {
   lines.push(`        if (kind == .write_init) continue;`);
   lines.push(`        const id_node = refs.getNode(ref_id);`);
   lines.push(`        if (id_node == .none) continue;`);
+  lines.push(`        // A write to a local binding of the same name is not a global write.`);
+  lines.push(`        if (!ctx.refIsToGlobal(ref_id)) continue;`);
   lines.push(`        // Identifier nodes carry the name as their main-token text.`);
   lines.push(`        const name = ctx.tokenText(ctx.nodeMainToken(id_node));`);
   lines.push(`        if (!ctx.globalIsReadOnly(name)) continue;`);
