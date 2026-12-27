@@ -29,7 +29,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   a `/* global name */` comment, including `null` as a value in the config. A
   comment overrides the config, also to turn a global back on. `lint` and
   `lintSource` pass `languageOptions.globals` to native rules.
-- `/* global */` comments are read as ESLint reads them, from block comments
+- `/* global name:off */` or `"off"` in the config turns a global off in
+  `lintSource` and `lintSourceNative`.
+- Native rules read `/* global */` comments as ESLint does, from block comments
   only: not from strings, template literals, line comments, JSX text or the
   text after ` -- `, and with white space allowed around the colon.
 - As in ESLint, `no-new-object` reports `new Object()` when `Object` is turned
