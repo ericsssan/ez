@@ -1605,36 +1605,15 @@ fn buildGlobalsBytes(
     // resolution to implicit_global symbols (codegen handles via
     // isImplicitGlobal check) so pre-declaring doesn't make existing
     // rules silently stop firing.
-    // Only include ES2015+ / ES2020+ globals based on ecmaVersion in languageOptions.
-    // When ecmaVersion is explicitly < 2015, ES2015+ globals (Map, Set, Symbol, etc.)
-    // are not in the environment.  When ecmaVersion is 2015–2019, globalThis is not
-    // available (it was introduced in ES2020).  Default (unspecified) = include all.
-    const ecmaVersionInt = blk: {
-        if (config) |cfg| if (cfg.language_options) |lo| if (lo.* == .object) {
-            if (lo.object.get("ecmaVersion")) |ev| {
-                if (ev == .integer) break :blk ev.integer;
-            }
-        };
-        break :blk @as(i64, 0); // 0 = unspecified → include all
-    };
-    // ecmaVersion is expressed as either a year (2015–2030+) or a short number (3–16).
-    // Year 2015 = short 6, year 2020 = short 11.
-    // When 0 (unspecified), include everything.
-    const is_year_form = ecmaVersionInt >= 2015;
-    const include_es2015 = ecmaVersionInt == 0 or
-        (is_year_form and ecmaVersionInt >= 2015) or
-        (!is_year_form and ecmaVersionInt >= 6);
-    const include_es2020 = ecmaVersionInt == 0 or
-        (is_year_form and ecmaVersionInt >= 2020) or
-        (!is_year_form and ecmaVersionInt >= 11);
+    const language_options = if (config) |cfg| cfg.language_options else null;
+    const version = linter_root.lint_context.ecmaVersionOf(language_options);
     var names: std.ArrayList([]const u8) = .empty;
-    try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES5_GLOBALS);
-    if (include_es2015) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2015_GLOBALS);
-    if (include_es2020) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2020_GLOBALS);
+    for (linter_root.lint_context.BUILTIN_GLOBALS) |group| {
+        if (group.since <= version) try names.appendSlice(arena, group.names);
+    }
     if (is_commonjs) try names.appendSlice(arena, &linter_root.lint_context.COMMONJS_GLOBALS);
     var inline_names = inline_globals.keyIterator();
     while (inline_names.next()) |name| try names.append(arena, name.*);
-    const language_options = if (config) |cfg| cfg.language_options else null;
     if (language_options) |lo| if (lo.* == .object) {
         if (lo.object.get("globals")) |gv| if (gv == .object) {
             try names.appendSlice(arena, gv.object.keys());

@@ -267,7 +267,7 @@ async function loadLanguageSettings(configPath, baseDir) {
 }
 
 /**
- * The parser settings and globals of one config entry, or null when the entry sets
+ * The parser settings, globals and ecmaVersion of one config entry, or null when the entry sets
  * none of it. `files` / `ignores` are kept as given (strings, nested arrays,
  * functions). Reads
  * languageOptions.sourceType and the parser from config entries, plus JSX,
@@ -287,10 +287,11 @@ function _languageEntry(cfg, baseDir) {
     experimentalDecorators: decoratorsOf(po) ?? decoratorsOf(legacyPO),
     parser: _parserName(lo.parser ?? cfg.parser),
     globals: lo.globals && typeof lo.globals === "object" ? lo.globals : undefined,
+    ecmaVersion: typeof lo.ecmaVersion === "number" || lo.ecmaVersion === "latest" ? lo.ecmaVersion : undefined,
   };
   if (entry.sourceType === undefined && entry.jsx === undefined &&
       entry.globalReturn === undefined && entry.experimentalDecorators === undefined && entry.parser === undefined &&
-      entry.globals === undefined) return null;
+      entry.globals === undefined && entry.ecmaVersion === undefined) return null;
   entry.files = Array.isArray(cfg.files) ? cfg.files : undefined;
   entry.ignores = Array.isArray(cfg.ignores) ? cfg.ignores : undefined;
   entry.baseDir = baseDir;
@@ -376,7 +377,7 @@ function extractLanguageSettings(configArray, baseDir) {
  * otherwise ESLint's defaults: commonjs for .cjs, module for the rest.
  */
 function _parseSettingsFor(filename, resolved) {
-  let sourceType, jsx, globalReturn, experimentalDecorators, parser, globals;
+  let sourceType, jsx, globalReturn, experimentalDecorators, parser, globals, ecmaVersion;
   const settings = resolved.languageSettings;
   if (settings && settings.entries.length > 0) {
     const abs = path.resolve(resolved.cwd || process.cwd(), filename);
@@ -388,7 +389,8 @@ function _parseSettingsFor(filename, resolved) {
       if (e.globalReturn !== undefined) globalReturn = e.globalReturn;
       if (e.experimentalDecorators !== undefined) experimentalDecorators = e.experimentalDecorators;
       if (e.parser !== undefined) parser = e.parser;
-      // One entry's object is kept as is, so _withGlobals can reuse its encoding.
+      if (e.ecmaVersion !== undefined) ecmaVersion = e.ecmaVersion;
+      // One entry's object is kept as is, so _withLanguageOptions can reuse its encoding.
       if (e.globals !== undefined) globals = globals ? { ...globals, ...e.globals } : e.globals;
     }
   }
@@ -398,20 +400,26 @@ function _parseSettingsFor(filename, resolved) {
     parserOptions: { experimentalDecorators, ecmaFeatures: { globalReturn } },
     parser,
     globals,
+    ecmaVersion,
   };
 }
 
-const _globalsConfigs = new WeakMap(); // native config → globals → native config
+// native config → ecmaVersion → globals → native config
+const _languageConfigs = new WeakMap();
+const _NO_GLOBALS = {};
 
-/** `nativeConfig` with the file's `languageOptions.globals` added. */
-function _withGlobals(nativeConfig, globals) {
-  if (!nativeConfig || !globals) return nativeConfig;
-  let byGlobals = _globalsConfigs.get(nativeConfig);
-  if (!byGlobals) _globalsConfigs.set(nativeConfig, byGlobals = new WeakMap());
-  let config = byGlobals.get(globals);
+/** `nativeConfig` with the file's `languageOptions.globals` and `ecmaVersion` added. */
+function _withLanguageOptions(nativeConfig, globals, ecmaVersion) {
+  if (!nativeConfig || (!globals && ecmaVersion === undefined)) return nativeConfig;
+  let byVersion = _languageConfigs.get(nativeConfig);
+  if (!byVersion) _languageConfigs.set(nativeConfig, byVersion = new Map());
+  let byGlobals = byVersion.get(ecmaVersion);
+  if (!byGlobals) byVersion.set(ecmaVersion, byGlobals = new WeakMap());
+  const key = globals || _NO_GLOBALS;
+  let config = byGlobals.get(key);
   if (!config) {
-    config = buildNativeConfig({ ...JSON.parse(new TextDecoder().decode(nativeConfig)), languageOptions: { globals } });
-    byGlobals.set(globals, config);
+    config = buildNativeConfig({ ...JSON.parse(new TextDecoder().decode(nativeConfig)), languageOptions: { globals, ecmaVersion } });
+    byGlobals.set(key, config);
   }
   return config;
 }
@@ -556,8 +564,8 @@ function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
   const { jsPlugins, ruleConfig, ruleSeverities } = resolved;
 
   // Parse with the settings ESLint would use, and run rules with the same.
-  const { parser, globals, ...parseOptions } = _parseSettingsFor(filePath, resolved);
-  const config = _withGlobals(nativeConfig, globals);
+  const { parser, globals, ecmaVersion, ...parseOptions } = _parseSettingsFor(filePath, resolved);
+  const config = _withLanguageOptions(nativeConfig, globals, ecmaVersion);
   // With a custom parser, ez's parse errors may not be the user's (e.g. Babel
   // syntax plugins): keep linting the file as if it parsed.
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
@@ -593,9 +601,9 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const { parser, globals, ...parseOptions } = _parseSettingsFor(filename, resolved);
+  const { parser, globals, ecmaVersion, ...parseOptions } = _parseSettingsFor(filename, resolved);
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
-  const config = _withGlobals(nativeConfig, globals);
+  const config = _withLanguageOptions(nativeConfig, globals, ecmaVersion);
   const ast = parseSource(source, { filename, ...parseOptions });
   if (ast.parseError && !parser) return [_fromParseError(ast.parseError)];
   const nativeDiags = config ? lintSourceNative(source, { filename, config, ...parseOptions }) : [];

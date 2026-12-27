@@ -137,6 +137,7 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
         // Direct `Object.assign`.
         if (!std.mem.eql(u8, ctx.tokenText(ctx.nodeMainToken(obj)), "Object")) return;
         if (!ctx.isGlobalReference(obj)) return;
+        if (!ctx.isDefinedGlobal("Object")) return;
         if (globalNameModified(ctx, "Object")) return;
     } else if (memberPropName(obj, ctx)) |obj_prop| {
         // `<globalObject>.Object.assign` — the `.Object` is a property access on
@@ -153,10 +154,9 @@ pub fn run(node: NodeIndex, ctx: *const LintContext) void {
             }
         }
         if (!is_global_obj) return;
-        // `globalThis` is only a predefined global from ES2020 onward; before
-        // that it is an ordinary (undefined) identifier and must not be treated
-        // as the global object.
-        if (std.mem.eql(u8, root_name, "globalThis") and ctx.getEcmaVersion() < 2020) return;
+        // `window`, or `globalThis` before ES2020, is the global object only
+        // where it is a global.
+        if (!ctx.isDefinedGlobal(root_name)) return;
         if (!ctx.isGlobalReference(root)) return;
         if (globalNameModified(ctx, root_name)) return;
     } else return;
