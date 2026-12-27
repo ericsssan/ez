@@ -33,6 +33,12 @@ all='1 10 18 27 35 46 '
 cp "$TMP/a.cjs" "$TMP/b.cjs"
 [ "$(columns default "$TMP/a.cjs" "$TMP/b.cjs")" = "$node_only$node_only" ]
 
+# A comment overrides the config; text in a string is not a comment.
+printf '%s\n' '/* global require */ require;' > "$TMP/directive.cjs"
+[ "$(columns off "$TMP/directive.cjs")" = '' ]
+printf '%s\n' '"/* global __dirname */"; __dirname;' > "$TMP/string.cjs"
+[ "$(columns default "$TMP/string.cjs")" = '27 ' ]
+
 # `exports` is the only writable CommonJS global.
 printf '%s\n' 'require = 1; module = 1; exports = 1; global = 1;' > "$TMP/write.cjs"
 printf '%s\n' '{"rules":{"no-global-assign":"error"}}' > "$TMP/assign.json"

@@ -24,7 +24,11 @@ fn lintSource(source: []const u8) ![]const LintDiagnostic {
         .build_parents = true,
     });
     defer sem.deinit(allocator);
-    const diags = try linter.lint(allocator, &tree, &sem, null, .js);
+    const diags = try linter.lintFile(allocator, &tree, &sem, null, .js, .{ .comments = .{
+        .starts = lex_result.comment_starts,
+        .ends = lex_result.comment_ends,
+        .kinds = lex_result.comment_kinds,
+    } });
     errdefer linter.freeDiagnostics(allocator, diags);
     return diags;
 }
@@ -1538,7 +1542,7 @@ test "a conditional type read by one rule does not silence a later whole-file ru
     var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
     var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
     const all = try linter.lint(allocator, &tree, &sem, null, .ts);
-    const named = try linter.lintRulesByName(allocator, &tree, &sem, .ts, &.{
+    const named = try linter.lintRulesByName(allocator, &tree, &sem, .ts, .{}, &.{
         "strict-boolean-expressions",
         "no-const-assign",
         "no-undef",
@@ -1575,7 +1579,7 @@ test "type member lists stay valid while a rule asks for more types" {
     // An allocator that unmaps what is freed, so that a list read after it moved
     // is caught. Not `testing.allocator`, which also fails on the checker's leaks.
     var debug: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
-    const diags = try linter.lintRulesByName(debug.allocator(), &tree, &sem, .ts, &.{"no-base-to-string"});
+    const diags = try linter.lintRulesByName(debug.allocator(), &tree, &sem, .ts, .{}, &.{"no-base-to-string"});
     try testing.expectEqual(@as(usize, 1), countRule(diags, "no-base-to-string"));
 }
 
@@ -1616,7 +1620,7 @@ fn expectReports(rule: []const u8, options: ?[]const u8, errors: usize, source: 
             \\{{"rules":{{"{s}":["error",{s}]}}}}
         , .{ rule, json }));
         break :blk try linter.lint(gpa, &tree, &sem, &config, .ts);
-    } else try linter.lintRulesByName(gpa, &tree, &sem, .ts, &.{rule});
+    } else try linter.lintRulesByName(gpa, &tree, &sem, .ts, .{}, &.{rule});
     testing.expectEqual(errors, countRule(diags, rule)) catch |err| {
         std.debug.print("{s}: {s}\n", .{ rule, source });
         return err;

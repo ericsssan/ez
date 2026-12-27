@@ -85,8 +85,11 @@ pub const ParallelRunner = struct {
         return parseOptionsForFile(path, if (self.config) |cfg| cfg.language_options else null, self.experimental_decorators);
     }
 
-    pub fn fileInfo(self: *const ParallelRunner, path: []const u8) linter_mod.FileInfo {
-        return .{ .commonjs = isCommonJs(path, if (self.config) |cfg| cfg.language_options else null) };
+    pub fn fileInfo(self: *const ParallelRunner, path: []const u8, lex: Lexer.TokenizeResult) linter_mod.FileInfo {
+        return .{
+            .commonjs = isCommonJs(path, if (self.config) |cfg| cfg.language_options else null),
+            .comments = .{ .starts = lex.comment_starts, .ends = lex.comment_ends, .kinds = lex.comment_kinds },
+        };
     }
 
     allocator: std.mem.Allocator,
@@ -1186,7 +1189,7 @@ pub const ParallelRunner = struct {
 
         const raw_diagnostics: []const LintDiagnostic = if (self.bench_skip_lint)
             &[_]LintDiagnostic{}
-        else linter_mod.lintFile(arena, &tree, &sem_result, self.config, lang, self.fileInfo(file_path)) catch {
+        else linter_mod.lintFile(arena, &tree, &sem_result, self.config, lang, self.fileInfo(file_path, lex_result)) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: linting failed\n",

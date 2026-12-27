@@ -453,7 +453,7 @@ function emit(rule) {
     relevantTags = collectRelevantTags(rule.handlers);
   }
   const out = [];
-  const ctx = { helpers: rule.helpers || {}, constants: rule.constants || {} };
+  const ctx = { ruleName: rule.name, helpers: rule.helpers || {}, constants: rule.constants || {} };
 
   out.push(`// GENERATED — do not edit. Source: tools/rule-ir-extract.js + tools/rule-codegen.js.`);
   out.push(`// Rule: ${rule.name}`);
@@ -1624,8 +1624,12 @@ function emitUnresolvedGlobalRefHandler(handler, ctx) {
   lines.push(`        var __matches = false;`);
   lines.push(`        for (${namesConst}) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }`);
   lines.push(`        if (!__matches) continue;`);
-  lines.push(`        // Respect ESLint globals:"off" (config + inline /* global X:off */)`);
-  lines.push(`        if (ctx.globalIsOff(__name__)) continue;`);
+  // ESLint's no-new-object looks for a local declaration, so it still reports
+  // a global that is turned off.
+  if (ctx.ruleName !== "no-new-object") {
+    lines.push(`        // Respect ESLint globals:"off" (config + inline /* global X:off */)`);
+    lines.push(`        if (ctx.globalIsOff(__name__)) continue;`);
+  }
   const loopCtx = { ...ctx, loopBodyExit: "continue" };
   for (const s of handler.body) for (const l of emitStatement(s, 2, loopCtx)) lines.push(l);
   if (handler.methodChainCheck) {

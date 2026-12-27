@@ -23,10 +23,17 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   `parserOptions.sourceType` has no effect (#93). A script with
   `parserOptions.ecmaFeatures.globalReturn` does not get these globals.
 - `no-global-assign` reports only writes that reach a global, not writes to a
-  local binding of the same name.
-- Turning a global off with `/* global name:off */` or `"off"` in the config
-  works in `lintSource` and `lintSourceNative`. `lint` and `lintSource` pass
-  `languageOptions.globals` to native rules.
+  local binding of the same name. A type, an interface or a `var` in
+  `declare global` is not such a binding.
+- Native `no-undef` accepts globals enabled in `languageOptions.globals` or by
+  a `/* global name */` comment, including `null` as a value in the config. A
+  comment overrides the config, also to turn a global back on. `lint` and
+  `lintSource` pass `languageOptions.globals` to native rules.
+- `/* global */` comments are read as ESLint reads them, from block comments
+  only: not from strings, template literals, line comments, JSX text or the
+  text after ` -- `, and with white space allowed around the colon.
+- As in ESLint, `no-new-object` reports `new Object()` when `Object` is turned
+  off, and `no-implied-eval` skips `globalThis` when it is turned off.
 - `no-shadow` reports classes and functions declared in a block that shadow an
   outer declaration (#90).
 - The native CLI counts columns in UTF-16 code units, as ESLint does, instead of

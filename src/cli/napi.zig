@@ -1268,6 +1268,7 @@ fn parseAndLintImpl(
     if (parse_errors.count == 0 or lint_on_parse_error) {
         raw_diagnostics = linter_mod.lintFile(lint_arena, &tree, sem_ptr, config, language, .{
             .commonjs = commonjs,
+            .comments = commentsOf(lex_result),
         }) catch &.{};
     }
     const diagnostics = filterDiagsByDisables(lint_arena, raw_diagnostics, source) catch raw_diagnostics;
@@ -1587,9 +1588,13 @@ pub export fn ez_lint_with_path(
 /// Build a null-separated `name\0name\0…` buffer from the default ES
 /// builtin global list.  event_resolver pre-declares each as an
 /// implicit_global symbol so references resolve cleanly.
+fn commentsOf(lex: Lexer.TokenizeResult) linter_root.inline_disable.Comments {
+    return .{ .starts = lex.comment_starts, .ends = lex.comment_ends, .kinds = lex.comment_kinds };
+}
+
 fn buildGlobalsBytes(
     arena: std.mem.Allocator,
-    inline_globals: []const linter_root.lint_context.InlineGlobalEntry,
+    inline_globals: *const linter_root.inline_disable.InlineGlobals,
     config: ?*const linter_root.config.Config,
     is_commonjs: bool,
 ) ![]u8 {
@@ -1627,7 +1632,8 @@ fn buildGlobalsBytes(
     if (include_es2015) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2015_GLOBALS);
     if (include_es2020) try names.appendSlice(arena, &linter_root.lint_context.BUILTIN_ES2020_GLOBALS);
     if (is_commonjs) try names.appendSlice(arena, &linter_root.lint_context.COMMONJS_GLOBALS);
-    for (inline_globals) |ig| try names.append(arena, ig.name);
+    var inline_names = inline_globals.keyIterator();
+    while (inline_names.next()) |name| try names.append(arena, name.*);
     const language_options = if (config) |cfg| cfg.language_options else null;
     if (language_options) |lo| if (lo.* == .object) {
         if (lo.object.get("globals")) |gv| if (gv == .object) {
@@ -1636,7 +1642,7 @@ fn buildGlobalsBytes(
     };
     var buf: std.ArrayList(u8) = .empty;
     for (names.items) |name| {
-        if (linter_root.lint_context.globalTurnedOff(language_options, inline_globals, name)) continue;
+        if (linter_root.lint_context.declaredGlobal(language_options, inline_globals, name) == .off) continue;
         try buf.appendSlice(arena, name);
         try buf.append(arena, 0);
     }
@@ -1686,8 +1692,9 @@ fn lintImpl(
     // in inline `/* global X */` directives as implicit_global symbols.
     // Without this every ref to Object / declared-global is unresolved and
     // rules like no-undef fire false positives.
-    const inline_globals = @import("../linter/lint_context.zig").scanInlineGlobals(arena, source) catch &[_]@import("../linter/lint_context.zig").InlineGlobalEntry{};
-    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config, commonJsFlag(lang_val)) catch &[_]u8{};
+    const comments = commentsOf(lex_result);
+    const inline_globals = try linter_root.inline_disable.parseGlobals(arena, source, comments, &tree);
+    const globals_bytes = buildGlobalsBytes(arena, &inline_globals, config, commonJsFlag(lang_val)) catch &[_]u8{};
 
     var sem_result = if (linter_mod.needsSemantic(config))
         try semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{
@@ -1700,6 +1707,7 @@ fn lintImpl(
     const raw_diagnostics = try linter_mod.lintFile(arena, &tree, &sem_result, config, language, .{
         .path = file_path,
         .commonjs = commonJsFlag(lang_val),
+        .comments = comments,
     });
     const diagnostics = filterDiagsByDisables(arena, raw_diagnostics, source) catch raw_diagnostics;
 

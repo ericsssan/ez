@@ -11,7 +11,8 @@ const LintDiagnostic = lint_context_mod.LintDiagnostic;
 const registry = @import("native/registry.zig");
 const Config = @import("config.zig").Config;
 const RuleSeverity = @import("config.zig").RuleSeverity;
-const InlineDisables = @import("inline_disable.zig").InlineDisables;
+const inline_disable = @import("inline_disable.zig");
+const InlineDisables = inline_disable.InlineDisables;
 const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const Language = parser.token.Language;
 const RuleLang = @import("native/rule.zig").Lang;
@@ -258,6 +259,8 @@ pub const FileInfo = struct {
     path: []const u8 = "",
     /// Parsed as CommonJS, which declares the CommonJS globals.
     commonjs: bool = false,
+    /// The lexer's comments, which `/* global */` directives are read from.
+    comments: inline_disable.Comments = .{},
 };
 
 pub fn lintFile(
@@ -277,8 +280,8 @@ pub fn lintFile(
     var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
     errdefer diagnostics.deinit(allocator);
 
-    const inline_globals = try @import("lint_context.zig").scanInlineGlobals(allocator, tree.source);
-    defer allocator.free(inline_globals);
+    var inline_globals = try inline_disable.parseGlobals(allocator, tree.source, file.comments, tree);
+    defer inline_globals.deinit(allocator);
 
     // Compute per-node min/max-token tables so nodeSpan() can return the full
     // subtree extent rather than just the main_token's position.  ESLint's
@@ -461,7 +464,6 @@ pub fn lintSymbolRuleOnly(
         .language = language,
         .settings = null,
         .language_options = null,
-        .inline_globals = &[_]@import("lint_context.zig").InlineGlobalEntry{},
         .node_max_toks = &[_]u32{},
     };
     ctx.severity_override = .@"error";
@@ -484,6 +486,7 @@ pub fn lintRulesByName(
     tree: *const Ast,
     semantic: *const SemanticResult,
     language: Language,
+    file: FileInfo,
     rule_names_to_run: []const []const u8,
 ) ![]const LintDiagnostic {
     @setRuntimeSafety(false);
@@ -504,8 +507,8 @@ pub fn lintRulesByName(
     var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
     errdefer diagnostics.deinit(allocator);
 
-    const inline_globals = try @import("lint_context.zig").scanInlineGlobals(allocator, tree.source);
-    defer allocator.free(inline_globals);
+    var inline_globals = try inline_disable.parseGlobals(allocator, tree.source, file.comments, tree);
+    defer inline_globals.deinit(allocator);
 
     // Same node_min/max-toks pass as `lint()`. Required for any node-walk
     // rule that reads ctx.nodeSpan() — start/end come from the subtree-min

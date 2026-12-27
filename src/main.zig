@@ -467,6 +467,7 @@ fn lintSingleFile(
 
     const raw_diagnostics = try linter.lintFile(allocator, &tree, &sem_result, config, lang, .{
         .commonjs = isCommonJs(file_path, if (config) |cfg| cfg.language_options else null),
+        .comments = .{ .starts = lex_result.comment_starts, .ends = lex_result.comment_ends, .kinds = lex_result.comment_kinds },
     });
 
     // Apply inline disable filtering.  Reuse the lexer's comment list instead
