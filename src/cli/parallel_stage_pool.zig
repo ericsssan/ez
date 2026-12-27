@@ -304,7 +304,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
     // exposed from parallel.zig. For now: re-lex via lintSource (cheap fallback
     // — bench mode skips this path). Real production split lands in next pass.
     const lex = state.lex_result.?;
-    const raw_diagnostics = linter_mod.lint(arena, &tree, &sem_result, ctx.runner.config, lang) catch {
+    const raw_diagnostics = linter_mod.lintFile(arena, &tree, &sem_result, ctx.runner.config, lang, ctx.runner.fileInfo(state.file_path, lex)) catch {
         const out = std.fmt.allocPrint(
             ctx.runner.allocator, "{s}: error: linting failed\n", .{state.file_path},
         ) catch "";

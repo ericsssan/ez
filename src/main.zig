@@ -465,7 +465,10 @@ fn lintSingleFile(
     defer sem_result.deinit(allocator);
     try type_refs.rebind(allocator, &tree, &sem_result);
 
-    const raw_diagnostics = try linter.lint(allocator, &tree, &sem_result, config, lang);
+    const raw_diagnostics = try linter.lintFile(allocator, &tree, &sem_result, config, lang, .{
+        .commonjs = isCommonJs(file_path, if (config) |cfg| cfg.language_options else null),
+        .comments = .{ .starts = lex_result.comment_starts, .ends = lex_result.comment_ends, .kinds = lex_result.comment_kinds },
+    });
 
     // Apply inline disable filtering.  Reuse the lexer's comment list instead
     // of re-scanning the source.
@@ -508,6 +511,7 @@ const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
 const parseOptionsForFile = @import("cli/file_discovery.zig").parseOptionsForFile;
 const parseSource = @import("cli/file_discovery.zig").parseSource;
+const isCommonJs = @import("cli/file_discovery.zig").isCommonJs;
 const isTokenChar = Token.isIdentChar;
 const Config = linter_root.config.Config;
 const ConfigResolver = linter_root.config_resolver.ConfigResolver;

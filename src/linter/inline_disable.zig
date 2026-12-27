@@ -898,6 +898,110 @@ fn justificationStart(value: []const u8) usize {
     return value.len;
 }
 
+// ── Globals ──────────────────────────────────────────────────
+
+pub const GlobalSetting = enum { off, readonly, writable };
+
+/// The names set by `global` comments. The keys borrow from the source.
+pub const InlineGlobals = std.StringHashMapUnmanaged(GlobalSetting);
+
+/// The lexer's comment list, as `parseFromComments` takes it.
+pub const Comments = struct {
+    starts: []const u32 = &.{},
+    ends: []const u32 = &.{},
+    kinds: []const u8 = &.{},
+};
+
+/// The setting a value stands for, or null when ESLint rejects it. A name
+/// without a value is read-only.
+pub fn globalSetting(value: ?[]const u8) ?GlobalSetting {
+    const text = value orelse return .readonly;
+    const values = std.StaticStringMap(GlobalSetting).initComptime(.{
+        .{ "off", .off },
+        .{ "true", .writable },
+        .{ "writable", .writable },
+        .{ "writeable", .writable },
+        .{ "false", .readonly },
+        .{ "readable", .readonly },
+        .{ "readonly", .readonly },
+    });
+    return values.get(text);
+}
+
+/// The globals named by `/* global */` and `/* globals */` comments. The last
+/// valid setting of a name wins.
+pub fn parseGlobals(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    comments: Comments,
+    tree: *const Ast,
+) !InlineGlobals {
+    var globals: InlineGlobals = .empty;
+    errdefer globals.deinit(allocator);
+
+    var jsx_text: ?[]const Range = null;
+    defer if (jsx_text) |ranges| allocator.free(ranges);
+
+    const n = @min(@min(comments.starts.len, comments.ends.len), comments.kinds.len);
+    for (comments.starts[0..n], comments.ends[0..n], comments.kinds[0..n]) |start, end, kind| {
+        // Block comments only; an unterminated one has no `*/`.
+        if (kind != 1 or start + 4 > end or end > source.len or source[start] != '/') continue;
+        const value = source[start + 2 .. end - 2];
+        const text = trim(value[0..justificationStart(value)]);
+        var label_end: usize = 0;
+        while (label_end < text.len and spaceLen(text[label_end..]) == 0) label_end += 1;
+        const label = text[0..label_end];
+        if (!std.mem.eql(u8, label, "global") and !std.mem.eql(u8, label, "globals")) continue;
+        if (jsx_text == null) jsx_text = try jsxTextRanges(allocator, tree);
+        if (inRanges(jsx_text.?, start)) continue;
+        try addGlobals(allocator, &globals, text[label_end..]);
+    }
+    return globals;
+}
+
+/// Reads `name`, `name:value` entries separated by commas or white space, with
+/// white space allowed around the colon.
+fn addGlobals(allocator: std.mem.Allocator, globals: *InlineGlobals, list: []const u8) !void {
+    var i: usize = 0;
+    while (true) {
+        i = skipSeparators(list, i);
+        if (i >= list.len) return;
+        const name_start = i;
+        i = wordEnd(list, i);
+        const name = list[name_start..i];
+        var value: ?[]const u8 = null;
+        var part: usize = 0;
+        while (true) : (part += 1) {
+            const colon = skipSpaces(list, i);
+            if (colon >= list.len or list[colon] != ':') break;
+            const value_start = skipSpaces(list, colon + 1);
+            i = wordEnd(list, value_start);
+            // As in ESLint, what follows a second colon is ignored.
+            if (part == 0) value = list[value_start..i];
+        }
+        if (name.len == 0) continue;
+        if (globalSetting(value)) |setting| try globals.put(allocator, name, setting);
+    }
+}
+
+fn skipSpaces(s: []const u8, from: usize) usize {
+    var i = from;
+    while (i < s.len and spaceLen(s[i..]) > 0) i += spaceLen(s[i..]);
+    return i;
+}
+
+fn skipSeparators(s: []const u8, from: usize) usize {
+    var i = skipSpaces(s, from);
+    while (i < s.len and s[i] == ',') i = skipSpaces(s, i + 1);
+    return i;
+}
+
+fn wordEnd(s: []const u8, from: usize) usize {
+    var i = from;
+    while (i < s.len and s[i] != ':' and s[i] != ',' and spaceLen(s[i..]) == 0) i += 1;
+    return i;
+}
+
 // ── Tests ────────────────────────────────────────────────────
 
 test "parse disable-next-line" {
@@ -1114,4 +1218,17 @@ test "plugin rule ids" {
     try expectSuppressed(false, "/* eslint-disable @typescript-eslint/no-array-constructor */ X", "no-array-constructor");
     try expectSuppressed(false, "/* eslint-disable @typescript-eslint/no-debugger */ X", "no-debugger");
     try expectSuppressed(false, "/* eslint-disable unicorn/no-nested-ternary */ X", "no-nested-ternary");
+}
+
+test "global comment entries" {
+    var globals: InlineGlobals = .empty;
+    defer globals.deinit(std.testing.allocator);
+    try addGlobals(std.testing.allocator, &globals, " a, b:writable c : off ,d\t:\ntrue e: f:bogus g:false:x, :off");
+
+    try std.testing.expectEqual(5, globals.count());
+    try std.testing.expectEqual(GlobalSetting.readonly, globals.get("a").?);
+    try std.testing.expectEqual(GlobalSetting.writable, globals.get("b").?);
+    try std.testing.expectEqual(GlobalSetting.off, globals.get("c").?);
+    try std.testing.expectEqual(GlobalSetting.writable, globals.get("d").?);
+    try std.testing.expectEqual(GlobalSetting.readonly, globals.get("g").?);
 }

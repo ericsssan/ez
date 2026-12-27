@@ -40,13 +40,9 @@ const GLOBAL_CANDIDATES = [_][]const u8{ "global", "globalThis", "window", "self
 /// check rather than hardcoding it.
 fn isKnownGlobalName(name: []const u8, ctx: *const LintContext) bool {
     // `globalThis` is a built-in starting ES2020.
-    if (std.mem.eql(u8, name, "globalThis") and ctx.getEcmaVersion() >= 2020) return true;
-    // `global` is a Node.js built-in under `sourceType: "commonjs"`.
-    if (std.mem.eql(u8, name, "global")) {
-        if (ctx.getLanguageOptionString("sourceType")) |st| {
-            if (std.mem.eql(u8, st, "commonjs")) return true;
-        }
-    }
+    if (std.mem.eql(u8, name, "globalThis") and ctx.getEcmaVersion() >= 2020) return !ctx.globalIsOff(name);
+    // `global` is a global in files parsed as CommonJS.
+    if (std.mem.eql(u8, name, "global") and ctx.isCommonJsGlobal(name) and !ctx.globalIsOff(name)) return true;
     return ctx.globalIsExplicitlyEnabled(name);
 }
 

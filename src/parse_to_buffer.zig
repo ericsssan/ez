@@ -129,10 +129,15 @@ pub fn parseToBuffer(
         const sem_alloc = sem_arena.allocator();
         // When a filter is provided, only those rules fire. When null, run
         // every native rule with default_severity != .off (legacy / tests).
+        const file: linter_mod.FileInfo = .{ .comments = .{
+            .starts = lex_result.comment_starts,
+            .ends = lex_result.comment_ends,
+            .kinds = lex_result.comment_kinds,
+        } };
         const diag_list = if (native_rules_filter) |filter|
-            try linter_mod.lintRulesByName(sem_alloc, &tree, &sem, language, filter)
+            try linter_mod.lintRulesByName(sem_alloc, &tree, &sem, language, file, filter)
         else
-            try linter_mod.lint(sem_alloc, &tree, &sem, null, language);
+            try linter_mod.lintFile(sem_alloc, &tree, &sem, null, language, file);
         var positions = ColumnIndex.init(sem_alloc, source, line_starts);
         for (diag_list) |d| {
             const loc = positions.locate(d.span.start);

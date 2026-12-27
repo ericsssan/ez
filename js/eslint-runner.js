@@ -3501,14 +3501,15 @@ class SourceCode {
       }
     }
 
-    // CommonJS globals: require, module, exports, __dirname, __filename, global, process, Buffer
+    // ESLint's CommonJS globals: exports (writable), global, module, require.
     // Skip names explicitly disabled via configGlobals: { name: 'off' }
     if (kind === 0 && this._sourceType === 'commonjs') {
       const cjsDisabled = this._configGlobals;
-      for (const name of ['require', 'module', 'exports', '__dirname', '__filename', 'global', 'process', 'Buffer', 'clearImmediate', 'setImmediate']) {
+      for (const name of ['exports', 'global', 'module', 'require']) {
         if (cjsDisabled && cjsDisabled[name] === 'off') continue;
         if (!set.has(name)) {
-          const g = _mkGlobalVar(name, globalScopeRef, false, 'readonly');
+          const writable = name === 'exports';
+          const g = _mkGlobalVar(name, globalScopeRef, writable, writable ? 'writable' : 'readonly');
           set.set(name, g);
           variables.push(g);
         }

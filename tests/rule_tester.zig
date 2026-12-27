@@ -115,5 +115,9 @@ fn lintWithLang(source: []const u8, lang: Language) ![]const LintDiagnostic {
     });
     defer sem.deinit(allocator);
 
-    return linter.lint(allocator, &tree, &sem, null, lang);
+    return linter.lintFile(allocator, &tree, &sem, null, lang, .{ .comments = .{
+        .starts = lex_result.comment_starts,
+        .ends = lex_result.comment_ends,
+        .kinds = lex_result.comment_kinds,
+    } });
 }
