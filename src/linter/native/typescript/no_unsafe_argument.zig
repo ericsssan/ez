@@ -316,7 +316,7 @@ fn checkArgAgainstType(arg: NodeIndex, param_ty_node: NodeIndex, ctx: *const Lin
     const arg_is_any = ctx.typeNodeContainsAny(arg) or ctx.typeNodeContainsError(arg)
         or isUnresolvedIdent(arg, ctx);
     if (!arg_is_any) return;
-    if (rhsIsExplicitNonAnyCast(arg, ctx)) return;
+    if (rhsIsExplicitNonAnyCast(arg, ctx) or ctx.isEmptyMapConstructor(arg)) return;
     ctx.reportWithMessageId(arg, "unsafeArgument");
 }
 

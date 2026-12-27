@@ -1815,3 +1815,11 @@ test "member chain work grows linearly: type names" {
 test "member chain work grows linearly: with a conditional type" {
     try expectLinearChain("type T<X> = X extends 1 ? 2 : 3;\n", ".a", ";", 1);
 }
+
+test "no-unsafe rules: an empty new Map() fills a typed Map" {
+    try expectReports("no-unsafe-assignment", null, 0, "const x: Map<string, string> = new Map(); let y: Map<string, string>; y = (new Map); const o: { m: Map<string, string> } = { m: new Map() };");
+    try expectReports("no-unsafe-assignment", null, 1, "const x: Map<string, string> = new Map<any, any>();");
+    try expectReports("no-unsafe-argument", null, 0, "declare function f(m: Map<string, string>): void; f(new Map());");
+    try expectReports("no-unsafe-argument", null, 1, "declare function f(m: Map<string, string>): void; f(new Map<any, any>());");
+    try expectReports("no-unsafe-return", null, 0, "function f(): Map<string, string> { return new Map(); }");
+}

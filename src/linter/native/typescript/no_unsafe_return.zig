@@ -172,7 +172,7 @@ fn reportIfUnsafeReturn(
     //     (Set<any> → Set<any> is identity, no diff)
     if (!has_effective_type) return;
     if (!ctx.typeNodeContainsAny(ret_value)) return;
-    if (rhsIsExplicitNonAnyCast(ret_value, ctx)) return;
+    if (rhsIsExplicitNonAnyCast(ret_value, ctx) or ctx.isEmptyMapConstructor(ret_value)) return;
     if (!ctx.typeIdSameOuterRef(ret_ty, effective_ret_ty)) return;
     // Suppress when the receiver also contains any in the same slots
     // — that's an opt-in, not a mismatch.

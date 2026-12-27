@@ -5137,6 +5137,22 @@ pub const LintContext = struct {
         return best;
     }
 
+    /// True for `new Map()` with no arguments or type arguments.  Its type is
+    /// `Map<any, any>`, which typescript-eslint's `no-unsafe-*` rules accept
+    /// wherever a typed `Map` is expected.
+    pub fn isEmptyMapConstructor(self: *const LintContext, node: NodeIndex) bool {
+        var n = node;
+        while (n != .none and self.nodeTag(n) == .grouping_expr) n = self.nodeData(n).lhs;
+        if (n == .none or self.nodeTag(n) != .new_expr) return false;
+        const data = self.nodeData(n);
+        if (data.lhs == .none or self.nodeTag(data.lhs) != .identifier) return false;
+        if (!std.mem.eql(u8, self.tokenText(self.nodeMainToken(data.lhs)), "Map")) return false;
+        if (self.nodeHasTypeArguments(n)) return false;
+        if (data.rhs == .none) return true;
+        const args = self.extraData(SubRange, @intFromEnum(data.rhs));
+        return args.start == args.end;
+    }
+
     /// True when a Call/NewExpression has TypeScript generic type arguments
     /// (`f<T>()` / `new Foo<T>()`).  ESTree exposes this as a `typeArguments`
     /// property on the call itself; our parser may wrap the callee in a
