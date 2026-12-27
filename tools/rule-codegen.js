@@ -453,7 +453,7 @@ function emit(rule) {
     relevantTags = collectRelevantTags(rule.handlers);
   }
   const out = [];
-  const ctx = { helpers: rule.helpers || {}, constants: rule.constants || {} };
+  const ctx = { ruleName: rule.name, helpers: rule.helpers || {}, constants: rule.constants || {} };
 
   out.push(`// GENERATED — do not edit. Source: tools/rule-ir-extract.js + tools/rule-codegen.js.`);
   out.push(`// Rule: ${rule.name}`);
@@ -1624,8 +1624,12 @@ function emitUnresolvedGlobalRefHandler(handler, ctx) {
   lines.push(`        var __matches = false;`);
   lines.push(`        for (${namesConst}) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }`);
   lines.push(`        if (!__matches) continue;`);
-  lines.push(`        // Respect ESLint globals:"off" (config + inline /* global X:off */)`);
-  lines.push(`        if (ctx.globalIsOff(__name__)) continue;`);
+  // ESLint's no-new-object looks for a local declaration, so it still reports
+  // a global that is turned off.
+  if (ctx.ruleName !== "no-new-object") {
+    lines.push(`        // Respect ESLint globals:"off" (config + inline /* global X:off */)`);
+    lines.push(`        if (ctx.globalIsOff(__name__)) continue;`);
+  }
   const loopCtx = { ...ctx, loopBodyExit: "continue" };
   for (const s of handler.body) for (const l of emitStatement(s, 2, loopCtx)) lines.push(l);
   if (handler.methodChainCheck) {
@@ -1648,10 +1652,9 @@ function emitUnresolvedGlobalRefHandler(handler, ctx) {
 //
 // Notes vs ESLint scope analysis:
 //   * ESLint groups references per `Variable` and walks `globalScope.variables`.
-//     We walk all references and key on the identifier's *token text* — same
-//     observable result for built-in / configured globals because their names
-//     are uniquely owned at global scope, but it lets us avoid materializing
-//     a global-scope variable list.
+//     We walk all references, drop those bound below the global scope, and key
+//     on the identifier's *token text*, which avoids materializing a
+//     global-scope variable list.
 //   * `reference.init === false` filters out variable-declaration initializers.
 //     Initializers in our model resolve to the local declaration, never to a
 //     readonly global, so the filter is implicit (we only see refs whose name
@@ -1676,6 +1679,8 @@ function emitReadonlyGlobalWriteRefHandler(handler, _ctx) {
   lines.push(`        if (kind == .write_init) continue;`);
   lines.push(`        const id_node = refs.getNode(ref_id);`);
   lines.push(`        if (id_node == .none) continue;`);
+  lines.push(`        // A write to a local binding of the same name is not a global write.`);
+  lines.push(`        if (!ctx.refIsToGlobal(ref_id)) continue;`);
   lines.push(`        // Identifier nodes carry the name as their main-token text.`);
   lines.push(`        const name = ctx.tokenText(ctx.nodeMainToken(id_node));`);
   lines.push(`        if (!ctx.globalIsReadOnly(name)) continue;`);

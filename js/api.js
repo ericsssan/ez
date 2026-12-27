@@ -267,7 +267,7 @@ async function loadLanguageSettings(configPath, baseDir) {
 }
 
 /**
- * The parser-relevant part of one config entry, or null when the entry sets
+ * The parser settings and globals of one config entry, or null when the entry sets
  * none of it. `files` / `ignores` are kept as given (strings, nested arrays,
  * functions). Reads
  * languageOptions.sourceType and the parser from config entries, plus JSX,
@@ -286,9 +286,11 @@ function _languageEntry(cfg, baseDir) {
     globalReturn: feature(po, "globalReturn") ?? feature(legacyPO, "globalReturn"),
     experimentalDecorators: decoratorsOf(po) ?? decoratorsOf(legacyPO),
     parser: _parserName(lo.parser ?? cfg.parser),
+    globals: lo.globals && typeof lo.globals === "object" ? lo.globals : undefined,
   };
   if (entry.sourceType === undefined && entry.jsx === undefined &&
-      entry.globalReturn === undefined && entry.experimentalDecorators === undefined && entry.parser === undefined) return null;
+      entry.globalReturn === undefined && entry.experimentalDecorators === undefined && entry.parser === undefined &&
+      entry.globals === undefined) return null;
   entry.files = Array.isArray(cfg.files) ? cfg.files : undefined;
   entry.ignores = Array.isArray(cfg.ignores) ? cfg.ignores : undefined;
   entry.baseDir = baseDir;
@@ -374,7 +376,7 @@ function extractLanguageSettings(configArray, baseDir) {
  * otherwise ESLint's defaults: commonjs for .cjs, module for the rest.
  */
 function _parseSettingsFor(filename, resolved) {
-  let sourceType, jsx, globalReturn, experimentalDecorators, parser;
+  let sourceType, jsx, globalReturn, experimentalDecorators, parser, globals;
   const settings = resolved.languageSettings;
   if (settings && settings.entries.length > 0) {
     const abs = path.resolve(resolved.cwd || process.cwd(), filename);
@@ -386,6 +388,8 @@ function _parseSettingsFor(filename, resolved) {
       if (e.globalReturn !== undefined) globalReturn = e.globalReturn;
       if (e.experimentalDecorators !== undefined) experimentalDecorators = e.experimentalDecorators;
       if (e.parser !== undefined) parser = e.parser;
+      // One entry's object is kept as is, so _withGlobals can reuse its encoding.
+      if (e.globals !== undefined) globals = globals ? { ...globals, ...e.globals } : e.globals;
     }
   }
   return {
@@ -393,7 +397,23 @@ function _parseSettingsFor(filename, resolved) {
     lang: jsx && /\.[mc]?js$/.test(filename) ? "jsx" : undefined,
     parserOptions: { experimentalDecorators, ecmaFeatures: { globalReturn } },
     parser,
+    globals,
   };
+}
+
+const _globalsConfigs = new WeakMap(); // native config → globals → native config
+
+/** `nativeConfig` with the file's `languageOptions.globals` added. */
+function _withGlobals(nativeConfig, globals) {
+  if (!nativeConfig || !globals) return nativeConfig;
+  let byGlobals = _globalsConfigs.get(nativeConfig);
+  if (!byGlobals) _globalsConfigs.set(nativeConfig, byGlobals = new WeakMap());
+  let config = byGlobals.get(globals);
+  if (!config) {
+    config = buildNativeConfig({ ...JSON.parse(new TextDecoder().decode(nativeConfig)), languageOptions: { globals } });
+    byGlobals.set(globals, config);
+  }
+  return config;
 }
 
 let _warnedCustomParser = false;
@@ -536,14 +556,15 @@ function _lintOne(filePath, resolved, nativeConfig = resolved.nativeConfig) {
   const { jsPlugins, ruleConfig, ruleSeverities } = resolved;
 
   // Parse with the settings ESLint would use, and run rules with the same.
-  const { parser, ...parseOptions } = _parseSettingsFor(filePath, resolved);
+  const { parser, globals, ...parseOptions } = _parseSettingsFor(filePath, resolved);
+  const config = _withGlobals(nativeConfig, globals);
   // With a custom parser, ez's parse errors may not be the user's (e.g. Babel
   // syntax plugins): keep linting the file as if it parsed.
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
 
   // Parse + native lint in one pass
-  const { ast, diags: nativeDiags } = nativeConfig
-    ? parseAndLintNative(filePath, { config: nativeConfig, ...parseOptions, lintOnParseError: !!parser })
+  const { ast, diags: nativeDiags } = config
+    ? parseAndLintNative(filePath, { config, ...parseOptions, lintOnParseError: !!parser })
     : { ast: require("./index").parse(filePath, parseOptions), diags: [] };
   if (ast.parseError && !parser) return { diagnostics: [_fromParseError(ast.parseError)], ast };
 
@@ -572,11 +593,12 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
   const tagNames = getTagNames();
   const { jsPlugins, nativeConfig, ruleConfig, ruleSeverities } = resolved;
 
-  const { parser, ...parseOptions } = _parseSettingsFor(filename, resolved);
+  const { parser, globals, ...parseOptions } = _parseSettingsFor(filename, resolved);
   if (parser && resolved.warnCustomParser) warnCustomParser(parser);
+  const config = _withGlobals(nativeConfig, globals);
   const ast = parseSource(source, { filename, ...parseOptions });
   if (ast.parseError && !parser) return [_fromParseError(ast.parseError)];
-  const nativeDiags = nativeConfig ? lintSourceNative(source, { filename, config: nativeConfig, ...parseOptions }) : [];
+  const nativeDiags = config ? lintSourceNative(source, { filename, config, ...parseOptions }) : [];
 
   const rawReports = jsPlugins.length > 0
     ? runPlugins(ast, jsPlugins, {

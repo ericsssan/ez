@@ -45,6 +45,8 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         // Identifier nodes carry the name as their main-token text.
         const name = ctx.tokenText(ctx.nodeMainToken(id_node));
         if (!ctx.globalIsReadOnly(name)) continue;
+        // A write to a local binding of the same name is not a global write.
+        if (!ctx.refIsToGlobal(ref_id)) continue;
         // Honour { exceptions: [...] } option — names listed there are exempt.
         if (ctx.optionArrayContains("exceptions", name)) continue;
         // Destructuring with defaults can yield two write references that share

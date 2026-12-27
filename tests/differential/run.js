@@ -441,12 +441,14 @@ function runNativeForCase(code, ruleName, ruleConfig, hasCustomParser, hasOption
     } else {
       lang = isTs ? (isJsx ? "tsx" : "ts") : (isJsx ? "jsx" : "js");
     }
-    // Forward sourceType only when explicitly "module" — top-level await
-    // requires module mode in the parser.  Leaving sourceType
+    // Forward sourceType only when explicitly "module" or "commonjs": top-level
+    // await requires module mode, and CommonJS globals follow the parser's
+    // source type.  Leaving sourceType
     // undefined for "script"/missing lets lintSourceNative use its
     // detection heuristic (otherwise we override its smarter default).
     const opts = { config, lang };
-    if (tcLanguageOptions?.sourceType === "module") opts.sourceType = "module";
+    const declared = tcLanguageOptions?.sourceType;
+    if (declared === "module" || declared === "commonjs") opts.sourceType = declared;
     const diags = ezLint(code, opts);
     // Native diags emit only {offset, severity, ruleName}. ESLint diags
     // carry {line, column, endLine, endColumn, messageId}. To compare

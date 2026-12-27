@@ -23,6 +23,28 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   arguments. `no-unsafe-assignment`, `no-unsafe-argument` and
   `no-unsafe-return` accept an empty `new Map()` where a typed `Map` is
   expected.
+- CommonJS globals follow the source type used for parsing, so `no-undef`
+  accepts `require`, `module`, `exports` and `global` in `.cjs` files and with
+  `sourceType: "commonjs"`. As in ESLint, `__dirname`, `__filename`, `process`
+  and `Buffer` are not among them, `exports` is writable, and
+  `parserOptions.sourceType` has no effect (#93). A script with
+  `parserOptions.ecmaFeatures.globalReturn` does not get these globals.
+- `no-global-assign` reports only writes that reach a global, not writes to a
+  local binding of the same name. A type, an interface or a `var` in
+  `declare global` is not such a binding.
+- Native `no-undef` accepts globals enabled in `languageOptions.globals` or by
+  a `/* global name */` comment, including `null` as a value in the config. A
+  comment overrides the config, also to turn a global back on. `lint` and
+  `lintSource` pass `languageOptions.globals` to native rules.
+- `/* global name:off */` or `"off"` in the config turns a global off in
+  `lintSource` and `lintSourceNative`.
+- Native rules read `/* global */` comments as ESLint does, from block comments
+  only: not from strings, template literals, line comments, JSX text or the
+  text after ` -- `, and with white space allowed around the colon.
+- As in ESLint, `no-new-object` reports `new Object()` when `Object` is turned
+  off, and `no-implied-eval` skips `globalThis` when it is turned off.
+- `no-shadow` reports classes and functions declared in a block that shadow an
+  outer declaration (#90).
 - The native CLI counts columns in UTF-16 code units, as ESLint does, instead of
   bytes, and no longer counts a byte order mark on the first line. This covers
   text and JSON diagnostics, parse errors and unused export reports. The

@@ -51,8 +51,6 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         var __matches = false;
         for (__Object_names__) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }
         if (!__matches) continue;
-        // Respect ESLint globals:"off" (config + inline /* global X:off */)
-        if (ctx.globalIsOff(__name__)) continue;
         if (((ctx.nodeTag(ctx.parentOfSkipGrouping(__ref_identifier__)) == .new_expr) and (ctx.calleeOf(ctx.parentOfSkipGrouping(__ref_identifier__)) == __ref_identifier__))) {
             ctx.reportWithMessageId(ctx.parentOfSkipGrouping(__ref_identifier__), "preferLiteral");
         }

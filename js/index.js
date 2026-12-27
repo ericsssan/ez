@@ -609,7 +609,7 @@ function sourceTypeForFile(filename) {
   return filename && filename.endsWith(".cjs") ? "commonjs" : "module";
 }
 
-/** Native source-type bits: bit 7 module, bit 6 global return. */
+/** Native source-type bits: bit 7 module, bit 6 global return, bit 10 CommonJS. */
 function _sourceTypeBits(options, filename = options.filename) {
   let sourceType = options.sourceType;
   if (sourceType !== "module" && sourceType !== "script" && sourceType !== "commonjs") {
@@ -617,7 +617,7 @@ function _sourceTypeBits(options, filename = options.filename) {
       sourceTypeForFile(filename) === "commonjs" ? "commonjs" : "script";
   }
   if (sourceType === "module") return 0x80;
-  if (sourceType === "commonjs") return 0x40;
+  if (sourceType === "commonjs") return 0x400 | 0x40;
   return options.parserOptions?.ecmaFeatures?.globalReturn ? 0x40 : 0;
 }
 
