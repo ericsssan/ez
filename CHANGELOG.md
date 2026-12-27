@@ -16,6 +16,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The type checker is updated: missing members and elements, calls on values
+  with no call signature, and `TNext` of a contextually typed generator give
+  `any`; defaulted parameters are optional only where tsc makes them optional;
+  and `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` get inferred type
+  arguments. `no-unsafe-assignment`, `no-unsafe-argument` and
+  `no-unsafe-return` accept an empty `new Map()` where a typed `Map` is
+  expected.
 - The native CLI counts columns in UTF-16 code units, as ESLint does, instead of
   bytes, and no longer counts a byte order mark on the first line. This covers
   text and JSON diagnostics, parse errors and unused export reports. The
