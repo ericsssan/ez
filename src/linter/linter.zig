@@ -12,7 +12,7 @@ const registry = @import("native/registry.zig");
 const Config = @import("config.zig").Config;
 const RuleSeverity = @import("config.zig").RuleSeverity;
 const InlineDisables = @import("inline_disable.zig").InlineDisables;
-const Location = parser.span.Location;
+const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const Language = parser.token.Language;
 const RuleLang = @import("native/rule.zig").Lang;
 
@@ -318,7 +318,11 @@ pub fn lintWithPath(
     var mc_storage: ?ModuleCache = if (file_path.len > 0) ModuleCache.init(allocator) else null;
     defer if (mc_storage) |*mc| mc.deinit();
 
+    var positions = ColumnIndex.init(allocator, tree.source, &.{});
+    defer positions.deinit();
+
     var ctx = LintContext{
+        .positions = &positions,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,
@@ -425,7 +429,11 @@ pub fn lintSymbolRuleOnly(
     var diagnostics: std.ArrayList(LintDiagnostic) = .empty;
     errdefer diagnostics.deinit(allocator);
 
+    var positions = ColumnIndex.init(allocator, tree.source, &.{});
+    defer positions.deinit();
+
     var ctx = LintContext{
+        .positions = &positions,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,
@@ -522,7 +530,11 @@ pub fn lintRulesByName(
     var memo: LintContext.Memo = .empty;
     defer memo.deinit(allocator);
 
+    var positions = ColumnIndex.init(allocator, tree.source, &.{});
+    defer positions.deinit();
+
     var ctx = LintContext{
+        .positions = &positions,
         .ast = tree,
         .semantic = semantic,
         .diagnostics = &diagnostics,

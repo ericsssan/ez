@@ -1,4 +1,5 @@
 const std = @import("std");
+const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const work_count = @import("../work_count.zig");
 const parser = @import("es_parser");
 const ast_mod = parser.ast;
@@ -15,7 +16,6 @@ const Checker = checker_mod.Checker;
 const ModuleResolver = checker_mod.ModuleResolver;
 const tymod = checker_mod.types;
 const Span = parser.span.Span;
-const Location = parser.span.Location;
 const Severity = parser.diagnostic.Severity;
 const Language = parser.token.Language;
 const semantic_mod = parser.semantic;
@@ -84,13 +84,12 @@ pub const LintDiagnostic = struct {
     /// Format as "file:line:col: severity(rule-name)"
     pub fn format(
         self: *const LintDiagnostic,
-        line_starts: []const u32,
-        source: []const u8,
+        positions: *ColumnIndex,
         file_path: []const u8,
         rule_names: []const []const u8,
         writer: anytype,
     ) !void {
-        const loc = Location.fromLineStarts(line_starts, source, self.span.start);
+        const loc = positions.locate(self.span.start);
         const name = if (self.rule_index < rule_names.len) rule_names[self.rule_index] else "unknown";
         try writer.print("{s}:{d}:{d}: {s}({s})\n", .{
             file_path,
@@ -210,6 +209,10 @@ pub const LintContext = struct {
     /// not provide type-checker storage; type-aware helpers degrade to
     /// "everything is any" in that case.
     checker_storage: ?*?Checker = null,
+
+    /// Line and column lookup for the file, for messages that name a position.
+    /// Null when the caller does not provide one.
+    positions: ?*ColumnIndex = null,
 
     /// Set when the running rule was given a type that holds an unexpanded
     /// conditional alias reference; its reports are then dropped. Null when

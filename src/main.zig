@@ -1,4 +1,5 @@
 const std = @import("std");
+const ColumnIndex = @import("column_index.zig").ColumnIndex;
 const Io = std.Io;
 const parser_root = @import("es_parser");
 const Lexer = parser_root.Lexer;
@@ -350,17 +351,19 @@ pub fn main(init: std.process.Init) !void {
 
         const line_starts = try parser.span.computeLineStarts(allocator, source);
         defer allocator.free(line_starts);
+        var positions = ColumnIndex.init(allocator, source, line_starts);
+        defer positions.deinit();
 
         if (tree.errors.len > 0) {
             for (tree.errors) |err| {
-                try writeParseError(&err, line_starts, source, file_path, stdout);
+                try writeParseError(&err, &positions, file_path, stdout);
             }
         }
 
         if (!json_format) {
             try debug.dumpAst(&tree, stdout);
         } else {
-            try writeParseErrorsJson(tree.errors, line_starts, source, file_path, stdout);
+            try writeParseErrorsJson(tree.errors, &positions, file_path, stdout);
         }
         try stdout.flush();
     }
@@ -373,12 +376,11 @@ pub fn main(init: std.process.Init) !void {
 /// Write one parse error as "file:line:col: severity: message".
 fn writeParseError(
     err: *const Diagnostic,
-    line_starts: []const u32,
-    source: []const u8,
+    positions: *ColumnIndex,
     file_path: []const u8,
     writer: *Io.Writer,
 ) !void {
-    const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+    const loc = positions.locate(err.span.start);
     try writer.print("{s}:{d}:{d}: {s}: {s}\n", .{
         file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
     });
@@ -387,15 +389,14 @@ fn writeParseError(
 /// Write parse errors as a JSON array (the `--json` form of the AST dump).
 fn writeParseErrorsJson(
     errors: []const Diagnostic,
-    line_starts: []const u32,
-    source: []const u8,
+    positions: *ColumnIndex,
     file_path: []const u8,
     writer: *Io.Writer,
 ) !void {
     try writer.writeAll("[");
     for (errors, 0..) |err, i| {
         if (i > 0) try writer.writeAll(",");
-        const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+        const loc = positions.locate(err.span.start);
         try writer.print(
             \\{{"severity":"{s}","message":"{s}","file":"{s}","line":{d},"column":{d},"offset":{d}}}
         , .{
@@ -443,16 +444,18 @@ fn lintSingleFile(
 
     const line_starts = try parser.span.computeLineStarts(allocator, source);
     defer allocator.free(line_starts);
+    var positions = ColumnIndex.init(allocator, source, line_starts);
+    defer positions.deinit();
 
     if (json_format) try stdout.writeAll("[");
     var json_count: usize = 0;
     for (tree.errors) |err| {
         if (json_format) {
-            const loc = parser.span.Location.fromLineStarts(line_starts, source, err.span.start);
+            const loc = positions.locate(err.span.start);
             try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
             json_count += 1;
             try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), null, err.message);
-        } else try writeParseError(&err, line_starts, source, file_path, stdout);
+        } else try writeParseError(&err, &positions, file_path, stdout);
     }
 
     var sem_result = try semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{
@@ -483,12 +486,12 @@ fn lintSingleFile(
 
     for (lint_diagnostics) |*diag| {
         if (json_format) {
-            const loc = parser.span.Location.fromLineStarts(line_starts, source, diag.span.start);
+            const loc = positions.locate(diag.span.start);
             const name = if (diag.rule_index < linter.rule_names.len) linter.rule_names[diag.rule_index] else "unknown";
             try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
             json_count += 1;
             try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), name, null);
-        } else try diag.format(line_starts, source, file_path, &linter.rule_names, stdout);
+        } else try diag.format(&positions, file_path, &linter.rule_names, stdout);
     }
     if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
