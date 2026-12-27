@@ -104,56 +104,67 @@ pub const LintDiagnostic = struct {
     }
 };
 
-/// Built-in globals that ESLint treats as read-only by default — assigning to
-/// them is the canonical no-global-assign violation.  Mirrors the `builtin`
-/// set from the `globals` npm package + ECMAScript globals.
-/// ES5-only global builtins — always added regardless of ecmaVersion.
-pub const BUILTIN_ES5_GLOBALS = [_][]const u8{
-    "undefined",     "NaN",            "Infinity",
-    "eval",          "isFinite",       "isNaN",            "parseFloat",
-    "parseInt",      "decodeURI",      "decodeURIComponent",
-    "encodeURI",     "encodeURIComponent",
-    "Object",        "Function",       "Boolean",          "Number",
-    "Math",          "Date",           "String",           "RegExp",
-    "Array",         "JSON",
-    "Error",         "EvalError",      "RangeError",       "ReferenceError",
-    "SyntaxError",   "TypeError",      "URIError",
-    // Object.prototype methods commonly used as bare globals in scripts.
-    "toString",      "hasOwnProperty", "valueOf",          "isPrototypeOf",
-    "propertyIsEnumerable", "toLocaleString",
+/// The ECMAScript globals of ESLint's `conf/globals.js`, each group with the
+/// edition that added it (3 and 5 for ES3 and ES5). All are read-only.
+/// Host globals such as `console` are not part of any edition.
+const BuiltinGlobals = struct { since: u16, names: []const []const u8 };
+
+pub const BUILTIN_GLOBALS = [_]BuiltinGlobals{
+    .{ .since = 3, .names = &.{
+        "Array",              "Boolean",        "constructor",          "Date",
+        "decodeURI",          "decodeURIComponent", "encodeURI",        "encodeURIComponent",
+        "Error",              "escape",         "eval",                 "EvalError",
+        "Function",           "hasOwnProperty", "Infinity",             "isFinite",
+        "isNaN",              "isPrototypeOf",  "Math",                 "NaN",
+        "Number",             "Object",         "parseFloat",           "parseInt",
+        "propertyIsEnumerable", "RangeError",   "ReferenceError",       "RegExp",
+        "String",             "SyntaxError",    "toLocaleString",       "toString",
+        "TypeError",          "undefined",      "unescape",             "URIError",
+        "valueOf",
+    } },
+    .{ .since = 5, .names = &.{"JSON"} },
+    .{ .since = 2015, .names = &.{
+        "ArrayBuffer",  "DataView",     "Float32Array", "Float64Array",
+        "Int16Array",   "Int32Array",   "Int8Array",    "Intl",
+        "Map",          "Promise",      "Proxy",        "Reflect",
+        "Set",          "Symbol",       "Uint16Array",  "Uint32Array",
+        "Uint8Array",   "Uint8ClampedArray", "WeakMap", "WeakSet",
+    } },
+    .{ .since = 2017, .names = &.{ "Atomics", "SharedArrayBuffer" } },
+    .{ .since = 2020, .names = &.{ "BigInt", "BigInt64Array", "BigUint64Array", "globalThis" } },
+    .{ .since = 2021, .names = &.{ "AggregateError", "FinalizationRegistry", "WeakRef" } },
+    .{ .since = 2025, .names = &.{ "Float16Array", "Iterator" } },
+    .{ .since = 2026, .names = &.{ "AsyncDisposableStack", "DisposableStack", "SuppressedError" } },
 };
 
-/// ES2015+ global builtins — added when ecmaVersion >= 2015.
-pub const BUILTIN_ES2015_GLOBALS = [_][]const u8{
-    "Symbol",
-    "Int8Array",     "Uint8Array",     "Uint8ClampedArray", "Int16Array",
-    "Uint16Array",   "Int32Array",     "Uint32Array",    "Float32Array",
-    "Float64Array",  "ArrayBuffer",    "DataView",
-    "Map",           "Set",            "WeakMap",          "WeakSet",
-    "Promise",       "Reflect",        "Proxy",
-    "SharedArrayBuffer", "Atomics",
-    "BigInt",        "BigInt64Array",  "BigUint64Array",
-    "AggregateError", "FinalizationRegistry", "WeakRef",
-    "Intl",
-    // NOTE: `console` is intentionally NOT listed here.  It is a host/env
-    // global (browser/Node), not an ECMAScript builtin — mirroring the JS
-    // side (`_ENV_GLOBALS`, added only when env is enabled).  Pre-declaring
-    // it as an implicit-global symbol shadowed the type-checker's curated
-    // `Console` type, making `console.log(...)` resolve to `any` instead of
-    // `void` (breaking no-confusing-void-expression).  Unresolved `console`
-    // references still report as global refs via isGlobalReference.
-    // ES2024+ globals
-    "Float16Array",  "Iterator",       "AsyncIterator",
-    "AsyncDisposableStack", "DisposableStack", "SuppressedError",
-};
+/// The newest edition in `BUILTIN_GLOBALS`, meant by "latest" and by default.
+pub const LATEST_ECMA_VERSION: u16 = 2026;
 
-/// ES2020+ global builtins — added when ecmaVersion >= 2020 or unspecified.
-pub const BUILTIN_ES2020_GLOBALS = [_][]const u8{
-    "globalThis",
-};
+/// `languageOptions.ecmaVersion` as 3, 5 or a year. ESLint also accepts 6 and
+/// up as the short form of 2015 and up.
+pub fn ecmaVersionOf(language_options: ?*const std.json.Value) u16 {
+    const lo = language_options orelse return LATEST_ECMA_VERSION;
+    if (lo.* != .object) return LATEST_ECMA_VERSION;
+    const version: i64 = switch (lo.object.get("ecmaVersion") orelse return LATEST_ECMA_VERSION) {
+        .integer => |i| i,
+        .float => |f| std.math.lossyCast(i64, f),
+        else => return LATEST_ECMA_VERSION,
+    };
+    const year = if (version >= 6 and version < 2015) version + 2009 else version;
+    return std.math.cast(u16, year) orelse LATEST_ECMA_VERSION;
+}
 
-/// All built-in globals (ES5 + ES2015+ + ES2020+) — used when ecmaVersion is unspecified.
-pub const BUILTIN_READONLY_GLOBALS = BUILTIN_ES5_GLOBALS ++ BUILTIN_ES2015_GLOBALS ++ BUILTIN_ES2020_GLOBALS;
+/// True when `name` is a global of the ECMAScript edition `version`.
+pub fn isBuiltinGlobal(name: []const u8, version: u16) bool {
+    for (BUILTIN_GLOBALS) |group| {
+        // ES3 and ES5 sort below every year, as they should.
+        if (group.since > version) break;
+        for (group.names) |builtin| {
+            if (std.mem.eql(u8, builtin, name)) return true;
+        }
+    }
+    return false;
+}
 
 /// The globals ESLint adds for a file parsed as CommonJS. `exports` is
 /// writable, the others are read-only. Node's `__dirname`, `__filename`,
@@ -6668,19 +6679,12 @@ pub const LintContext = struct {
         return self.semantic.symbols.isImplicitGlobal(sym_id);
     }
 
-    /// Like isGlobalReference but requires the symbol to be a KNOWN implicit
-    /// global (sym_id != .none).  Unresolved references (sym_id == .none)
-    /// return false — they may just be undeclared locals, not recognised globals.
-    /// Use for identifiers like `globalThis` where ecmaVersion controls
-    /// whether it is a recognised global.
+    /// Like isGlobalReference but requires the name to be a defined global, so
+    /// that an undeclared name does not count. Use for identifiers like
+    /// `globalThis` where ecmaVersion controls whether it is one.
     pub fn isKnownImplicitGlobal(self: *const LintContext, n: NodeIndex) bool {
-        if (n == .none) return false;
-        if (self.ast.nodeTag(n) != .identifier) return false;
-        const ref_id = self.nodeRefId(n);
-        if (ref_id == .none) return false;
-        const sym_id = self.semantic.references.getSymbol(ref_id);
-        if (sym_id == .none) return false;
-        return self.semantic.symbols.isImplicitGlobal(sym_id);
+        if (!self.isGlobalReference(n)) return false;
+        return self.isDefinedGlobal(self.tokenText(self.ast.nodeMainToken(n)));
     }
 
     /// True when an identifier node `n` shadows a binding with the SAME
@@ -8854,8 +8858,9 @@ pub const LintContext = struct {
             const id_node = refs.getNode(ref_id);
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
-            if (!self.globalIsOff(name) and
-                (self.isCommonJsGlobal(name) or self.globalIsExplicitlyEnabled(name))) continue;
+            if (self.isDefinedGlobal(name)) continue;
+            // CommonJS code runs in a function, which has `arguments`.
+            if (self.commonjs and std.mem.eql(u8, name, "arguments")) continue;
             // Skip `typeof X` shapes when default option is in effect.
             // Walk up through grouping_expr wrappers so `typeof (a)` still
             // hits the typeof_expr.
@@ -9167,17 +9172,17 @@ pub const LintContext = struct {
         return _jsonFieldString(self.language_options, key);
     }
 
-    /// Get languageOptions.ecmaVersion as an integer. Returns 2022 when absent or "latest".
+    /// languageOptions.ecmaVersion as 3, 5 or a year; see `ecmaVersionOf`.
     pub fn getEcmaVersion(self: *const LintContext) i64 {
-        const lo = self.language_options orelse return 2022;
-        if (lo.* != .object) return 2022;
-        const val = lo.object.get("ecmaVersion") orelse return 2022;
-        return switch (val) {
-            .integer => |i| i,
-            .float => |f| @intFromFloat(f),
-            .string => 2022, // "latest"
-            else => 2022,
-        };
+        return ecmaVersionOf(self.language_options);
+    }
+
+    /// True when the global scope has `name`: a comment or the config declares
+    /// it, or it comes with the ECMAScript edition or CommonJS.
+    pub fn isDefinedGlobal(self: *const LintContext, name: []const u8) bool {
+        if (self.declaredAs(name)) |setting| return setting != .off;
+        return isBuiltinGlobal(name, ecmaVersionOf(self.language_options)) or
+            self.isCommonJsGlobal(name);
     }
 
     /// What a comment or the config declares `name` as.
@@ -9203,9 +9208,7 @@ pub const LintContext = struct {
     /// `exports`. Used by no-global-assign to flag writes.
     pub fn globalIsReadOnly(self: *const LintContext, name: []const u8) bool {
         if (self.declaredAs(name)) |setting| return setting == .readonly;
-        for (BUILTIN_READONLY_GLOBALS) |g| {
-            if (std.mem.eql(u8, g, name)) return true;
-        }
+        if (isBuiltinGlobal(name, ecmaVersionOf(self.language_options))) return true;
         return self.isCommonJsGlobal(name) and !std.mem.eql(u8, name, "exports");
     }
 

@@ -26,6 +26,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   get inferred type arguments. `no-unsafe-assignment`, `no-unsafe-argument` and
   `no-unsafe-return` accept an empty `new Map()` where a typed `Map` is
   expected.
+- `no-undef` accepts ECMAScript builtins such as `Object` in every entry point,
+  following ESLint's list for `languageOptions.ecmaVersion`. `escape`,
+  `unescape` and `constructor` are now builtins, `AsyncIterator` is not, and
+  `lint` and `lintSource` pass `ecmaVersion` to the native rules. It also
+  accepts `arguments` at the top of a CommonJS file. `no-alert`, `no-eval` and
+  `prefer-object-spread` treat global objects the same way, including ones
+  turned off in `globals`.
 - CommonJS globals follow the source type used for parsing, so `no-undef`
   accepts `require`, `module`, `exports` and `global` in `.cjs` files and with
   `sourceType: "commonjs"`. As in ESLint, `__dirname`, `__filename`, `process`

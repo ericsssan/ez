@@ -1,0 +1,98 @@
+"use strict";
+const { test, expect } = require("bun:test");
+const { spawnSync } = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const ez = require(path.join(__dirname, "../../js/index.js"));
+const api = require(path.join(__dirname, "../../js/api.js"));
+const CLI = path.join(__dirname, "../../zig-out/bin/ez");
+
+// Expects the same "line:column" reports from every native entry point.
+async function expectReports(expected, code, rule, { ecmaVersion, globals, sourceType = "script" } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ez-builtins-"));
+  const file = path.join(dir, "a.js");
+  const languageOptions = {
+    sourceType,
+    ...(ecmaVersion !== undefined && { ecmaVersion }),
+    ...(globals && { globals }),
+  };
+  const rules = { [rule]: "error" };
+  const options = { filename: file, sourceType, config: ez.buildNativeConfig({ rules, languageOptions }) };
+  fs.writeFileSync(file, code);
+  fs.writeFileSync(path.join(dir, "ez.json"), JSON.stringify({ rules, languageOptions }));
+  const native = diags => diags.map(d => `${d.line}:${d.col + 1}`);
+  const js = diags => diags.map(d => `${d.line}:${d.column}`);
+  try {
+    const cli = spawnSync(CLI, ["--lint", `--config=${path.join(dir, "ez.json")}`, file], { encoding: "utf8" });
+    const apiConfig = { rules, languageOptions, noConfigLookup: true };
+    const linted = await api.lint(file, apiConfig);
+    const actual = {
+      cli: [...`${cli.stdout}${cli.stderr}`.matchAll(/:(\d+:\d+): \w+\((.+)\)$/gm)]
+        .filter(m => m[2] === rule).map(m => m[1]).sort((a, b) => parseInt(a) - parseInt(b)),
+      lintSourceNative: native(ez.lintSourceNative(code, options)),
+      parseAndLintSource: native(ez.parseAndLintSource(code, options).diags),
+      parseAndLintNative: native(ez.parseAndLintNative(file, options).diags),
+      lintSource: js(await api.lintSource(code, { ...apiConfig, filename: file })),
+      lint: js(linted.flatMap(r => r.diagnostics)),
+    };
+    expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map(k => [k, expected])));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Each name on its own line, so a report's line says which name it is.
+const names = [
+  "Object", "escape", "unescape", "constructor", "JSON", "Map", "Atomics", "BigInt",
+  "globalThis", "WeakRef", "Iterator", "DisposableStack",
+  // Not ECMAScript builtins.
+  "AsyncIterator", "console", "window", "nope",
+];
+const code = names.map(n => `${n};`).join("\n");
+const reportsOf = (...undef) => undef.map(n => `${names.indexOf(n) + 1}:1`);
+const host = ["AsyncIterator", "console", "window", "nope"];
+
+test.each([
+  [undefined, host],
+  ["latest", host],
+  [2026, host],
+  [2025, ["DisposableStack", ...host]],
+  [2021, ["Iterator", "DisposableStack", ...host]],
+  [11, ["WeakRef", "Iterator", "DisposableStack", ...host]],
+  [2017, ["BigInt", "globalThis", "WeakRef", "Iterator", "DisposableStack", ...host]],
+  [6, ["Atomics", "BigInt", "globalThis", "WeakRef", "Iterator", "DisposableStack", ...host]],
+  [5, ["Map", "Atomics", "BigInt", "globalThis", "WeakRef", "Iterator", "DisposableStack", ...host]],
+  [3, ["JSON", "Map", "Atomics", "BigInt", "globalThis", "WeakRef", "Iterator", "DisposableStack", ...host]],
+])("no-undef knows the builtins of ecmaVersion %s", async (ecmaVersion, undef) => {
+  const expected = reportsOf(...names.filter(n => undef.includes(n)));
+  await expectReports(expected, code, "no-undef", { ecmaVersion });
+});
+
+test("configured globals add and remove names", async () => {
+  const globals = { Object: "off", nope: "readonly", window: "writable" };
+  await expectReports(reportsOf("Object", "AsyncIterator", "console"), code, "no-undef", { globals });
+});
+
+test("no-global-assign follows the builtins of the ecmaVersion", async () => {
+  await expectReports(["1:1", "2:1"], "escape = 1;\nMap = 1;", "no-global-assign");
+  await expectReports(["1:1"], "escape = 1;\nMap = 1;", "no-global-assign", { ecmaVersion: 5 });
+});
+
+test("globalThis is a global from ES2020 in every entry point", async () => {
+  await expectReports(["1:1"], "globalThis.alert(1);", "no-alert");
+  await expectReports([], "globalThis.alert(1);", "no-alert", { ecmaVersion: 2019 });
+});
+
+test("the builtins and globals turned off apply to other rules too", async () => {
+  await expectReports(["1:12"], "globalThis.eval(\"x\");", "no-eval");
+  await expectReports([], "window.eval(\"x\");", "no-eval");
+  await expectReports(["1:8"], "window.eval(\"x\");", "no-eval", { globals: { window: "readonly" } });
+  await expectReports(["1:1"], "Object.assign({}, a);", "prefer-object-spread");
+  await expectReports([], "Object.assign({}, a);", "prefer-object-spread", { globals: { Object: "off" } });
+});
+
+test("arguments is defined at the top of a CommonJS file", async () => {
+  await expectReports([], "arguments;", "no-undef", { sourceType: "commonjs" });
+  await expectReports(["1:1"], "arguments;", "no-undef");
+});

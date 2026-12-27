@@ -136,9 +136,8 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             }
             if (!is_global_obj) continue;
 
-            // Require a KNOWN implicit global (not just unresolved).
-            // This distinguishes `window` in browser env from an undeclared `window`.
-            if (sym_id == .none) continue;
+            // An undeclared `window` is not the host's global object.
+            if (!ctx.isDefinedGlobal(name)) continue;
 
             checkGlobalObjEvalRef(ctx, id_node);
         }
