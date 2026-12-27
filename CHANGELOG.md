@@ -16,11 +16,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
-- The type checker is updated: missing members and elements, calls on values
-  with no call signature, and `TNext` of a contextually typed generator give
-  `any`; defaulted parameters are optional only where tsc makes them optional;
-  and `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` get inferred type
-  arguments. `no-unsafe-assignment`, `no-unsafe-argument` and
+- The type checker is updated. A missing member or call signature of a
+  primitive gives `any`, as in tsc, only where the source spells the primitive
+  out: a literal, a cast to a primitive type, or a variable annotated with
+  primitive types (or initialized from such a value) that is not passed to a
+  call. A literal-key element of `{}` and the `TNext` of a contextually typed
+  generator give `any` too. Defaulted parameters are optional only where tsc
+  makes them optional, and `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise`
+  get inferred type arguments. `no-unsafe-assignment`, `no-unsafe-argument` and
   `no-unsafe-return` accept an empty `new Map()` where a typed `Map` is
   expected.
 - CommonJS globals follow the source type used for parsing, so `no-undef`
