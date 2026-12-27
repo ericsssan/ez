@@ -250,6 +250,25 @@ pub fn lintWithPath(
     language: Language,
     file_path: []const u8,
 ) ![]const LintDiagnostic {
+    return lintFile(allocator, tree, semantic, config, language, .{ .path = file_path });
+}
+
+/// What the linter needs to know about a file besides its tree.
+pub const FileInfo = struct {
+    path: []const u8 = "",
+    /// Parsed as CommonJS, which declares the CommonJS globals.
+    commonjs: bool = false,
+};
+
+pub fn lintFile(
+    allocator: std.mem.Allocator,
+    tree: *const Ast,
+    semantic: *const SemanticResult,
+    config: ?*const Config,
+    language: Language,
+    file: FileInfo,
+) ![]const LintDiagnostic {
+    const file_path = file.path;
     // The earlier illegal-instruction hazard on generator+class+yield combos
     // was traced to specific rule bugs (require-yield, extraData OOB) which
     // are now fixed — no need to force safety back on in the hot loop.
@@ -331,6 +350,7 @@ pub fn lintWithPath(
         .settings = if (config) |cfg| cfg.settings else null,
         .language_options = if (config) |cfg| cfg.language_options else null,
         .inline_globals = inline_globals,
+        .commonjs = file.commonjs,
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,

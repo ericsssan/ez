@@ -1265,7 +1265,10 @@ fn parseAndLintImpl(
     // report noise on the recovered AST. JS reports the parse error instead.
     var raw_diagnostics: []const linter_root.LintDiagnostic = &.{};
     if (parse_errors.count == 0 or lint_on_parse_error) {
-        raw_diagnostics = linter_mod.lint(lint_arena, &tree, sem_ptr, config, language) catch &.{};
+        // The CommonJS source type is the only one that asks for globalReturn.
+        raw_diagnostics = linter_mod.lintFile(lint_arena, &tree, sem_ptr, config, language, .{
+            .commonjs = parse_options.global_return,
+        }) catch &.{};
     }
     const diagnostics = filterDiagsByDisables(lint_arena, raw_diagnostics, source) catch raw_diagnostics;
 
@@ -1588,29 +1591,15 @@ fn buildGlobalsBytes(
     arena: std.mem.Allocator,
     inline_globals: []const linter_root.lint_context.InlineGlobalEntry,
     config: ?*const linter_root.config.Config,
+    is_commonjs: bool,
 ) ![]u8 {
     // Pre-declare: (a) ES builtin readonly globals (Object, Array, ...),
-    // (b) CommonJS globals (require/module/exports) when sourceType is
-    // commonjs, (c) inline `/* global X */` directives, (d) config-supplied
+    // (b) CommonJS globals (require/module/exports) when the file is parsed
+    // as CommonJS, (c) inline `/* global X */` directives, (d) config-supplied
     // `languageOptions.globals` keys.  Symbol-phase rules tolerate
     // resolution to implicit_global symbols (codegen handles via
     // isImplicitGlobal check) so pre-declaring doesn't make existing
     // rules silently stop firing.
-    const is_commonjs = blk: {
-        if (config) |cfg| if (cfg.language_options) |lo| if (lo.* == .object) {
-            // sourceType lives in either languageOptions.sourceType OR
-            // languageOptions.parserOptions.sourceType — check both.
-            if (lo.object.get("sourceType")) |st| if (st == .string) {
-                if (std.mem.eql(u8, st.string, "commonjs")) break :blk true;
-            };
-            if (lo.object.get("parserOptions")) |po| if (po == .object) {
-                if (po.object.get("sourceType")) |st| if (st == .string) {
-                    if (std.mem.eql(u8, st.string, "commonjs")) break :blk true;
-                };
-            };
-        };
-        break :blk false;
-    };
     // Only include ES2015+ / ES2020+ globals based on ecmaVersion in languageOptions.
     // When ecmaVersion is explicitly < 2015, ES2015+ globals (Map, Set, Symbol, etc.)
     // are not in the environment.  When ecmaVersion is 2015–2019, globalThis is not
@@ -1642,7 +1631,7 @@ fn buildGlobalsBytes(
         for (linter_root.lint_context.BUILTIN_ES2020_GLOBALS) |g| total += g.len + 1;
     }
     if (is_commonjs) {
-        for (linter_root.lint_context.COMMONJS_READONLY_GLOBALS) |g| total += g.len + 1;
+        for (linter_root.lint_context.COMMONJS_GLOBALS) |g| total += g.len + 1;
     }
     for (inline_globals) |ig| {
         if (!ig.is_off) total += ig.name.len + 1;
@@ -1682,7 +1671,7 @@ fn buildGlobalsBytes(
         }
     }
     if (is_commonjs) {
-        for (linter_root.lint_context.COMMONJS_READONLY_GLOBALS) |g| {
+        for (linter_root.lint_context.COMMONJS_GLOBALS) |g| {
             @memcpy(buf[pos..pos + g.len], g);
             pos += g.len;
             buf[pos] = 0;
@@ -1757,7 +1746,7 @@ fn lintImpl(
     // Without this every ref to Object / declared-global is unresolved and
     // rules like no-undef fire false positives.
     const inline_globals = @import("../linter/lint_context.zig").scanInlineGlobals(arena, source) catch &[_]@import("../linter/lint_context.zig").InlineGlobalEntry{};
-    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config) catch &[_]u8{};
+    const globals_bytes = buildGlobalsBytes(arena, inline_globals, config, parse_options.global_return) catch &[_]u8{};
 
     var sem_result = if (linter_mod.needsSemantic(config))
         try semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{
@@ -1767,7 +1756,10 @@ fn lintImpl(
     else
         semantic_mod.SemanticResult.initEmpty(arena);
     try type_refs.rebind(arena, &tree, &sem_result);
-    const raw_diagnostics = try linter_mod.lintWithPath(arena, &tree, &sem_result, config, language, file_path);
+    const raw_diagnostics = try linter_mod.lintFile(arena, &tree, &sem_result, config, language, .{
+        .path = file_path,
+        .commonjs = parse_options.global_return,
+    });
     const diagnostics = filterDiagsByDisables(arena, raw_diagnostics, source) catch raw_diagnostics;
 
     // Serialize diagnostics into the caller's output buffer.

@@ -204,7 +204,7 @@ pub fn hasJsExtension(name: []const u8) bool {
 pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.Value, experimental_decorators: bool) @import("es_parser").Parser.ParseOptions {
     const parser_options = jsonField(language_options, "parserOptions");
     const source_type = sourceType(language_options);
-    const is_commonjs = if (source_type) |st| st == .commonjs else std.mem.endsWith(u8, path, ".cjs");
+    const is_commonjs = isCommonJs(path, language_options);
     const is_module = if (source_type) |st| st == .module else !is_commonjs;
     const global_return = jsonField(jsonField(parser_options, "ecmaFeatures"), "globalReturn");
     return .{
@@ -214,6 +214,11 @@ pub fn parseOptionsForFile(path: []const u8, language_options: ?*const std.json.
         .experimental_decorators = experimental_decorators,
         .emit_events = true,
     };
+}
+
+/// Whether the native CLI parses `path` as CommonJS.
+pub fn isCommonJs(path: []const u8, language_options: ?*const std.json.Value) bool {
+    return if (sourceType(language_options)) |st| st == .commonjs else std.mem.endsWith(u8, path, ".cjs");
 }
 
 /// Parses like `Parser.parseWithOptions`, but accepts what typescript-eslint

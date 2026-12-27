@@ -16,6 +16,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- CommonJS globals follow the source type used for parsing, so `no-undef`
+  accepts `require`, `module`, `exports` and `global` in `.cjs` files and with
+  `sourceType: "commonjs"`. As in ESLint, `__dirname`, `__filename`, `process`
+  and `Buffer` are not among them, `exports` is writable, and
+  `parserOptions.sourceType` has no effect (#93).
+- `no-shadow` reports classes and functions declared in a block that shadow an
+  outer declaration (#90).
 - The native CLI counts columns in UTF-16 code units, as ESLint does, instead of
   bytes, and no longer counts a byte order mark on the first line. This covers
   text and JSON diagnostics, parse errors and unused export reports. The

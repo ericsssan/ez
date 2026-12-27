@@ -2,6 +2,7 @@ const std = @import("std");
 const json_diag = @import("json_diag.zig");
 const stat_size = @import("stat_size.zig");
 const parseOptionsForFile = @import("file_discovery.zig").parseOptionsForFile;
+const isCommonJs = @import("file_discovery.zig").isCommonJs;
 const parseSource = @import("file_discovery.zig").parseSource;
 const Io = std.Io;
 const parser = @import("es_parser");
@@ -82,6 +83,10 @@ pub const PhaseTimings = struct {
 pub const ParallelRunner = struct {
     pub fn parseOptions(self: *const ParallelRunner, path: []const u8) parser_mod.Parser.ParseOptions {
         return parseOptionsForFile(path, if (self.config) |cfg| cfg.language_options else null, self.experimental_decorators);
+    }
+
+    pub fn fileInfo(self: *const ParallelRunner, path: []const u8) linter_mod.FileInfo {
+        return .{ .commonjs = isCommonJs(path, if (self.config) |cfg| cfg.language_options else null) };
     }
 
     allocator: std.mem.Allocator,
@@ -1181,7 +1186,7 @@ pub const ParallelRunner = struct {
 
         const raw_diagnostics: []const LintDiagnostic = if (self.bench_skip_lint)
             &[_]LintDiagnostic{}
-        else linter_mod.lint(arena, &tree, &sem_result, self.config, lang) catch {
+        else linter_mod.lintFile(arena, &tree, &sem_result, self.config, lang, self.fileInfo(file_path)) catch {
             const msg = std.fmt.allocPrint(
                 self.allocator,
                 "{s}: error: linting failed\n",

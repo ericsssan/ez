@@ -167,12 +167,10 @@ pub const BUILTIN_ES2020_GLOBALS = [_][]const u8{
 /// All built-in globals (ES5 + ES2015+ + ES2020+) — used when ecmaVersion is unspecified.
 pub const BUILTIN_READONLY_GLOBALS = BUILTIN_ES5_GLOBALS ++ BUILTIN_ES2015_GLOBALS ++ BUILTIN_ES2020_GLOBALS;
 
-/// CommonJS readonly globals — only treated as readonly when `sourceType: "commonjs"`.
-/// In plain script mode `require = 0` is just an implicit global write (handled by
-/// no-implicit-globals); only the commonjs env wires these as readonly variables.
-pub const COMMONJS_READONLY_GLOBALS = [_][]const u8{
-    "require", "module", "exports", "__dirname", "__filename", "global",
-};
+/// The globals ESLint adds for a file parsed as CommonJS. `exports` is
+/// writable, the others are read-only. Node's `__dirname`, `__filename`,
+/// `process` and so on are not part of this set.
+pub const COMMONJS_GLOBALS = [_][]const u8{ "exports", "global", "module", "require" };
 
 // ── Lint Context ───────────────────────────────────────────
 
@@ -202,6 +200,8 @@ pub const LintContext = struct {
     /// Inline `/* global <name>[:off|readonly|...] */` directives parsed from source.
     /// Populated once by the linter before rules run; empty when no directives exist.
     inline_globals: []const InlineGlobalEntry = &.{},
+    /// The file was parsed as CommonJS.
+    commonjs: bool = false,
     /// Lazily-built TS type checker storage.  Pointer to a slot owned by
     /// the linter; on first call to a type-aware helper we allocate the
     /// Checker into that slot, and subsequent helpers reuse it.  Null when
@@ -8830,6 +8830,7 @@ pub const LintContext = struct {
             const id_node = refs.getNode(ref_id);
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
+            if (self.isCommonJsGlobal(name) and !self.globalIsOff(name)) continue;
             // Skip `typeof X` shapes when default option is in effect.
             // Walk up through grouping_expr wrappers so `typeof (a)` still
             // hits the typeof_expr.
@@ -9242,13 +9243,15 @@ pub const LintContext = struct {
         for (BUILTIN_READONLY_GLOBALS) |g| {
             if (std.mem.eql(u8, g, name)) return true;
         }
-        // 4. CommonJS readonly globals — present when sourceType: "commonjs".
-        if (self.getLanguageOptionString("sourceType")) |st| {
-            if (std.mem.eql(u8, st, "commonjs")) {
-                for (COMMONJS_READONLY_GLOBALS) |g| {
-                    if (std.mem.eql(u8, g, name)) return true;
-                }
-            }
+        // 4. CommonJS globals.
+        return self.isCommonJsGlobal(name) and !std.mem.eql(u8, name, "exports");
+    }
+
+    /// True when `name` is a global because the file was parsed as CommonJS.
+    pub fn isCommonJsGlobal(self: *const LintContext, name: []const u8) bool {
+        if (!self.commonjs) return false;
+        for (COMMONJS_GLOBALS) |g| {
+            if (std.mem.eql(u8, g, name)) return true;
         }
         return false;
     }
