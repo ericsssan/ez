@@ -1750,3 +1750,64 @@ test "no-loss-of-precision: binary, octal and hexadecimal literals" {
     for (exact) |code| try expectReports("no-loss-of-precision", null, 0, code);
     for (lossy) |code| try expectReports("no-loss-of-precision", null, 1, code);
 }
+
+// ══════════════════════════════════════════════════════════════
+// Long member chains
+// ══════════════════════════════════════════════════════════════
+
+const ChainWork = struct { steps: usize, reports: usize };
+
+/// Lint `before` + `a` + `links` times `link` + `after` as TypeScript, building
+/// the traversal data the JS plugins get as well.
+fn chainWork(before: []const u8, link: []const u8, links: usize, after: []const u8) !ChainWork {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(allocator, before);
+    try source.append(allocator, 'a');
+    for (0..links) |_| try source.appendSlice(allocator, link);
+    try source.appendSlice(allocator, after);
+
+    var lex_result = try Lexer.tokenizeWithLanguage(allocator, source.items, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source.items, lex_result.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    ez.work_count.steps = 0;
+    const diags = try linter.lint(allocator, &tree, &sem, null, .ts);
+    _ = try ez.traversal_builder.buildTraversal(&tree, allocator);
+    return .{
+        .steps = ez.work_count.steps,
+        .reports = countRule(diags, "no-unsafe-member-access"),
+    };
+}
+
+fn expectLinearChain(before: []const u8, link: []const u8, after: []const u8, reports: usize) !void {
+    const short = try chainWork(before, link, 200, after);
+    const long = try chainWork(before, link, 800, after);
+    try testing.expectEqual(reports, short.reports);
+    try testing.expectEqual(reports, long.reports);
+    try testing.expect(short.steps >= 200);
+    // Four times the length: linear work is about 4 times, quadratic about 16.
+    try testing.expect(long.steps <= 5 * short.steps);
+}
+
+test "member chain work grows linearly: values" {
+    try expectLinearChain("", ".a", ";", 1);
+    try expectLinearChain("", "[0]", ";", 1);
+    try expectLinearChain("", "?.a", ";", 1);
+    try expectLinearChain("let a: { a: any };\n", ".a", ";", 1);
+    try expectLinearChain("interface A { a?: A }\ndeclare const a: A;\n", "?.a", ";", 0);
+}
+
+test "member chain work grows linearly: type names" {
+    try expectLinearChain("let x: ", ".a", ";", 0);
+    try expectLinearChain("let x: typeof ", ".a", ";", 0);
+    try expectLinearChain("interface I extends ", ".a", " {}", 0);
+}
+
+test "member chain work grows linearly: with a conditional type" {
+    try expectLinearChain("type T<X> = X extends 1 ? 2 : 3;\n", ".a", ";", 1);
+}

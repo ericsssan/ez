@@ -308,6 +308,8 @@ pub fn lintWithPath(
     var cannot_tell = false;
     var slices = std.heap.ArenaAllocator.init(allocator);
     defer slices.deinit();
+    var memo: LintContext.Memo = .empty;
+    defer memo.deinit(allocator);
     defer if (checker_storage) |*c| c.deinit();
 
     // Per-lint-call module cache for cross-file type resolution.
@@ -330,6 +332,7 @@ pub fn lintWithPath(
         .checker_storage = &checker_storage,
         .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
         .slices = &slices,
+        .memo = &memo,
         .file_path = file_path,
         .module_resolver = if (mc_storage) |*mc| mc.asModuleResolver() else null,
         .parent_indices_override = if (parent_override) |p| p else null,
@@ -516,6 +519,9 @@ pub fn lintRulesByName(
     defer slices.deinit();
     defer if (checker_storage) |*c| c.deinit();
 
+    var memo: LintContext.Memo = .empty;
+    defer memo.deinit(allocator);
+
     var ctx = LintContext{
         .ast = tree,
         .semantic = semantic,
@@ -528,6 +534,7 @@ pub fn lintRulesByName(
         .node_max_toks = node_max_toks,
         .node_min_toks = node_min_toks,
         .checker_storage = &checker_storage,
+        .memo = &memo,
         .cannot_tell = if (hasConditionalType(tree)) &cannot_tell else null,
         .slices = &slices,
         .parent_indices_override = if (parent_override2) |p| p else null,

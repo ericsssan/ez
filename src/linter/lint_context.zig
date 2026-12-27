@@ -1,4 +1,5 @@
 const std = @import("std");
+const work_count = @import("../work_count.zig");
 const parser = @import("es_parser");
 const ast_mod = parser.ast;
 const Ast = ast_mod.Ast;
@@ -219,6 +220,11 @@ pub const LintContext = struct {
     /// the caller does not provide one.
     slices: ?*std.heap.ArenaAllocator = null,
 
+    /// Answers kept for the whole file by walks that would otherwise repeat
+    /// for every link of a member chain. Null when the caller does not
+    /// provide one, and the walks then repeat.
+    memo: ?*Memo = null,
+
     /// Absolute path of the file being linted.  Set by the linter when the
     /// path is available; empty string disables cross-file type resolution.
     file_path: []const u8 = "",
@@ -242,6 +248,25 @@ pub const LintContext = struct {
     /// unavailable, in which case nodeSpan falls back to main_token.
     node_max_toks: []const u32 = &.{},
     node_min_toks: []const u32 = &.{},
+
+    pub const Memo = std.AutoHashMapUnmanaged(u64, u64);
+    pub const MemoKind = enum(u8) { chain_checked, type_position, member_state, chain_check_type };
+
+    fn memoKey(self: *const LintContext, kind: MemoKind, node: NodeIndex) u64 {
+        // Only member_state depends on the rule's options.
+        const rule: u64 = if (kind == .member_state) self.current_rule_index else 0;
+        return (@as(u64, @intFromEnum(kind)) << 56) | (rule << 32) | node.toInt();
+    }
+
+    pub fn memoGet(self: *const LintContext, kind: MemoKind, node: NodeIndex) ?u64 {
+        const memo = self.memo orelse return null;
+        return memo.get(self.memoKey(kind, node));
+    }
+
+    pub fn memoPut(self: *const LintContext, kind: MemoKind, node: NodeIndex, value: u64) void {
+        const memo = self.memo orelse return;
+        memo.put(self.allocator, self.memoKey(kind, node), value) catch {};
+    }
 
     // ── AST accessors ─────────────────────────────────────
 
@@ -430,8 +455,12 @@ pub const LintContext = struct {
     fn typeAt(self: *const LintContext, c: *Checker, n: NodeIndex) tymod.TypeId {
         const id = self.handedOut(c.typeOf(n));
         const flag = self.cannot_tell orelse return id;
+        if (flag.*) return id;
+        // Check what the chain under `n` is made of, stopping at a link that
+        // an earlier query already checked.
         var node = n;
-        while (!flag.* and node != .none) {
+        var found = false;
+        while (node != .none) {
             switch (self.ast.nodeTag(node)) {
                 .member_expr,
                 .optional_member_expr,
@@ -444,10 +473,47 @@ pub const LintContext = struct {
                 => {},
                 else => break,
             }
+            if (self.memoGet(.chain_checked, node)) |v| {
+                found = v != 0;
+                if (found) flag.* = true;
+                break;
+            }
+            work_count.step();
             node = self.ast.nodeData(node).lhs;
             if (node != .none) _ = self.handedOut(c.typeOf(node));
+            if (flag.*) {
+                found = true;
+                break;
+            }
+        }
+        var link = n;
+        while (link != node) : (link = self.ast.nodeData(link).lhs) {
+            self.memoPut(.chain_checked, link, @intFromBool(found));
         }
         return id;
+    }
+
+    /// Start noting `cannot_tell` for one part of a rule call, so that the
+    /// part's answer can be kept together with it. Returns what to hand to
+    /// `endCannotTell`.
+    pub fn beginCannotTell(self: *const LintContext) bool {
+        const flag = self.cannot_tell orelse return false;
+        defer flag.* = false;
+        return flag.*;
+    }
+
+    /// Returns whether the part since `beginCannotTell` could not tell.
+    pub fn endCannotTell(self: *const LintContext, before: bool) bool {
+        const flag = self.cannot_tell orelse return false;
+        const part = flag.*;
+        flag.* = part or before;
+        return part;
+    }
+
+    /// Apply what `endCannotTell` returned for a kept answer.
+    pub fn repeatCannotTell(self: *const LintContext, part: bool) void {
+        const flag = self.cannot_tell orelse return;
+        flag.* = flag.* or part;
     }
 
     /// For the queries that search a whole type, object properties included.
