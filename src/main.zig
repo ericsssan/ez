@@ -182,7 +182,10 @@ pub fn main(init: std.process.Init) !void {
                     heap_cfg.* = try eslint_compat.parseEslintConfig(allocator, content);
                     resolved_config = heap_cfg;
                 } else |err| switch (err) {
-                    error.FileNotFound => {},
+                    error.FileNotFound => if (linter_root.config_resolver.isSymlink(io, ".eslintrc.json")) {
+                        std.debug.print("ez: cannot load config '.eslintrc.json': cannot read the file (its link target is missing)\n", .{});
+                        std.process.exit(2);
+                    },
                     else => {
                         std.debug.print("ez: cannot load config '.eslintrc.json': {s}\n", .{@errorName(err)});
                         std.process.exit(2);
@@ -323,6 +326,7 @@ pub fn main(init: std.process.Init) !void {
 
     var resolver = ConfigResolver.init(allocator);
     defer resolver.deinit();
+    resolver.report.lint = false;
     const config = if (no_config) null else if (config_path) |cp|
         resolver.resolveFromPath(io, cp) catch |err| exitOnConfigError(&resolver.report, err)
     else

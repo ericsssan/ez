@@ -44,13 +44,25 @@ pub const ConfigResolver = struct {
     }
 
     /// Resolve the effective configuration for a given file path.
-    /// Walks parent directories looking for `ez.config.json`.
+    /// Walks up from the file's folder, or from `file_path` itself when it is a
+    /// folder, looking for `ez.config.json`.
     /// Caches results by directory so repeated lookups are fast.
     ///
     /// Returns the default config only when there is no config file. A file
     /// that cannot be read or used is an error, described in `report`.
     pub fn resolveForFile(self: *ConfigResolver, io: Io, file_path: []const u8) !*const Config {
-        const dir = directoryOf(file_path);
+        const is_directory = if (Io.Dir.cwd().statFile(io, file_path, .{})) |stat|
+            stat.kind == .directory
+        else |_|
+            false;
+        // Absolute, so that the walk goes above the current folder.
+        const cwd = std.process.currentPathAlloc(io, self.allocator) catch null;
+        defer if (cwd) |path| self.allocator.free(path);
+        const dir = try std.fs.path.resolve(self.allocator, &.{
+            cwd orelse ".",
+            if (is_directory) file_path else directoryOf(file_path),
+        });
+        defer self.allocator.free(dir);
 
         // Check cache first.
         if (self.cache.get(dir)) |cached| {
@@ -58,21 +70,25 @@ pub const ConfigResolver = struct {
         }
 
         // Walk up from `dir` looking for config file.
-        var search_dir = dir;
+        var search_dir: []const u8 = dir;
         while (true) {
             // Build candidate path: search_dir ++ "/" ++ config_filename
             const candidate = try buildConfigPath(self.allocator, search_dir);
             defer self.allocator.free(candidate);
+            const shown = relativeTo(candidate, cwd orelse ".");
 
             // Try to read the config file.
             if (Io.Dir.cwd().readFileAlloc(io, candidate, self.allocator, Io.Limit.limited(max_file_size))) |json_source| {
                 defer self.allocator.free(json_source);
-                return self.load(dir, candidate, json_source);
+                return self.load(dir, shown, json_source);
             } else |err| switch (err) {
                 // File doesn't exist — keep walking up.
-                error.FileNotFound, error.NotDir => {},
+                error.FileNotFound, error.NotDir => if (isSymlink(io, candidate)) {
+                    try self.report.setPath(shown);
+                    return self.report.fail("cannot read the file (its link target is missing)", .{});
+                },
                 else => {
-                    try self.report.setPath(candidate);
+                    try self.report.setPath(shown);
                     return self.report.fail("cannot read the file ({s})", .{@errorName(err)});
                 },
             }
@@ -132,6 +148,20 @@ pub const ConfigResolver = struct {
 };
 
 // ── Path helpers ──────────────────────────────────────────────────
+
+/// Whether `path` is itself a symbolic link. Used on a file that was not found,
+/// where it means the link is broken and must not count as no file.
+pub fn isSymlink(io: Io, path: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
+}
+
+/// `path` without the `dir/` it starts with, if it does.
+fn relativeTo(path: []const u8, dir: []const u8) []const u8 {
+    if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/')
+        return path[dir.len + 1 ..];
+    return path;
+}
 
 /// Extract the directory portion of a file path.
 /// Returns everything up to (but not including) the last '/'.

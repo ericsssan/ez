@@ -17,9 +17,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 ### Changes
 
 - The native CLI exits 2 when a config it finds cannot be read or is not valid,
-  or names a rule, preset or category that does not exist, or has an invalid
-  severity. It warns about ESLint and plugin rules that have no native version
+  or names a rule or category that does not exist or a mistyped preset, or has an
+  invalid severity. It warns about rules and presets that have no native version
   (#21).
+- `--eslint-compat` reads an `.eslintrc.json` with comments or a byte order mark,
+  and severities in any case, and applies `no-constant-binary-expression` as
+  itself.
+- The native CLI also finds `ez.config.json` when given a folder without a
+  trailing slash, and above the current folder when given a relative path.
 - `no-shadow` reports what ESLint reports for switch cases, `declare global`,
   overloads and other signatures without a body, and declarations in and beside
   namespaces, and reports a name declared twice in a scope once. In `.d.ts`

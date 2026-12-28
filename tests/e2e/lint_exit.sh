@@ -209,9 +209,21 @@ check 2 --config="$TMP/found/ez.config.json" "$TMP/found/a.js"
 grep -q "unknown rule 'no-debuger'" "$TMP/output"
 check 2 "$TMP/found/"
 grep -q "unknown rule 'no-debuger'" "$TMP/output"
-actual=0
-run_e2e "$BIN" --dump-ast "$TMP/found/a.js" > "$TMP/output" 2>&1 || actual=$?
-test "$actual" -eq 2
+# The AST dump runs no rules, so it does not check their names.
+run_e2e "$BIN" --dump-ast "$TMP/found/a.js" > "$TMP/output" 2>&1
+# The folder itself is searched, with or without a trailing slash.
+check 2 "$TMP/found"
+grep -q "unknown rule 'no-debuger'" "$TMP/output"
+# A relative path finds a config above the current folder.
+printf '{"rules":{"no-debugger":"error"}}' > "$TMP/found/ez.config.json"
+mkdir "$TMP/found/sub"
+printf 'debugger;\n' > "$TMP/found/sub/b.js"
+(cd "$TMP/found/sub" && check 1 b.js && check 1 .)
+# A broken link is not the same as no config.
+rm "$TMP/found/ez.config.json"
+ln -s missing.json "$TMP/found/ez.config.json"
+check 2 "$TMP/found/a.js"
+grep -q 'link target is missing' "$TMP/output"
 # --no-config and --rule do not read the file.
 check 0 --no-config "$TMP/found/a.js"
 check 0 --rule=no-debugger "$TMP/found/a.js"
@@ -232,5 +244,20 @@ grep -q 'cannot read the file' "$TMP/output"
   printf '{"extends":"airbnb","rules":{"callback-return":"error","no-debugger":"error"}}' > .eslintrc.json
   check 1 --eslint-compat a.js
   grep -q "rule 'callback-return' has no native version" "$TMP/output"
+  printf '{"rules":{"prefer-const":"error"}}' > .eslintrc.json
+  check 0 --eslint-compat a.js
+  grep -q "rule 'prefer-const' has no native version" "$TMP/output"
+  printf '{"extends":"eslint:recomended"}' > .eslintrc.json
+  check 2 --eslint-compat a.js
+  grep -q "unknown preset 'eslint:recomended'" "$TMP/output"
+  printf '\357\273\277// comment\n{"rules":{"no-debugger":"ERROR"}}' > .eslintrc.json
+  check 1 --eslint-compat a.js
+  printf 'export const a = {} === x;\n' > b.js
+  printf '{"rules":{"no-constant-binary-expression":"error"}}' > .eslintrc.json
+  check 1 --eslint-compat b.js
+  grep -q 'error(no-constant-binary-expression)' "$TMP/output"
+  rm .eslintrc.json
+  ln -s missing.json .eslintrc.json
+  check 2 --eslint-compat a.js
 )
 echo 'Native lint exit tests passed'

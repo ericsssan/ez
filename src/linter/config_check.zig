@@ -6,7 +6,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const linter = @import("linter.zig");
 const RuleSeverity = @import("config.zig").RuleSeverity;
-const eslint_rule_map = @import("eslint_compat.zig").eslint_rule_map;
+const eslint_compat = @import("eslint_compat.zig");
+const eslint_rule_map = eslint_compat.eslint_rule_map;
 const upstream = @import("upstream_rules.zig");
 
 pub const Format = enum {
@@ -24,6 +25,9 @@ pub const Report = struct {
     /// Why the config cannot be used.
     failure: ?[]const u8 = null,
     warnings: std.ArrayList([]const u8) = .empty,
+    /// False for the token and AST dumps, which run no rules and so do not
+    /// check the names of rules, presets and categories.
+    lint: bool = true,
 
     pub fn init(allocator: Allocator) Report {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -34,28 +38,57 @@ pub const Report = struct {
     }
 
     pub fn setPath(self: *Report, path: []const u8) !void {
-        self.path = try self.arena.allocator().dupe(u8, path);
+        self.path = try printable(self.arena.allocator(), path);
     }
 
     pub fn fail(self: *Report, comptime fmt: []const u8, args: anytype) error{ InvalidConfig, OutOfMemory } {
-        self.failure = try std.fmt.allocPrint(self.arena.allocator(), fmt, args);
+        const a = self.arena.allocator();
+        self.failure = try printable(a, try std.fmt.allocPrint(a, fmt, args));
         return error.InvalidConfig;
     }
 
     fn warn(self: *Report, comptime fmt: []const u8, args: anytype) !void {
         const a = self.arena.allocator();
-        try self.warnings.append(a, try std.fmt.allocPrint(a, fmt, args));
+        try self.warnings.append(a, try printable(a, try std.fmt.allocPrint(a, fmt, args)));
     }
 };
+
+/// Names from a config are printed to terminals and CI logs, so their control
+/// characters are written out as escapes.
+fn printable(arena: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const byte = text[i];
+        if (byte == '\n') {
+            try out.appendSlice(arena, "\\n");
+        } else if (byte < 0x20 or byte == 0x7f) {
+            try out.print(arena, "\\x{x:0>2}", .{byte});
+        } else if (byte == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) {
+            i += 1;
+            try out.print(arena, "\\u00{x:0>2}", .{text[i]});
+        } else try out.append(arena, byte);
+    }
+    return out.items;
+}
 
 /// Returns `error.InvalidConfig` with `report.failure` set when `source`
 /// cannot be used as a config.
 pub fn check(allocator: Allocator, source: []const u8, format: Format, report: *Report) !void {
-    var scanner = std.json.Scanner.initCompleteInput(allocator, source);
+    const json = if (format == .eslintrc)
+        try eslint_compat.normalizeEslintrc(allocator, source)
+    else
+        source;
+    defer if (format == .eslintrc) allocator.free(json);
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, json);
     defer scanner.deinit();
     var position: std.json.Diagnostics = .{};
     scanner.enableDiagnostics(&position);
-    const parsed = std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{}) catch |err| {
+    const parsed = std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{
+        // ESLint takes the last of two equal keys.
+        .duplicate_field_behavior = if (format == .eslintrc) .use_last else .@"error",
+    }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return report.fail("invalid JSON at line {d}, column {d} ({s})", .{
             position.getLine(), position.getColumn(), @errorName(err),
@@ -66,16 +99,20 @@ pub fn check(allocator: Allocator, source: []const u8, format: Format, report: *
     if (parsed.value != .object) return report.fail("the top level must be an object", .{});
     const root = parsed.value.object;
 
-    if (root.get("rules")) |rules| try checkRules(rules, "rules", format, report);
     for ([_][]const u8{ "settings", "languageOptions" }) |key| {
         if (root.get(key)) |value| {
             if (value != .object) return report.fail("\"{s}\" must be an object", .{key});
         }
     }
-    // The other keys have a different shape in `.eslintrc.json`, or are not read.
-    if (format == .eslintrc) return;
+    if (!report.lint) return;
 
-    if (root.get("extends")) |value| try checkExtends(value, report);
+    if (root.get("rules")) |rules| try checkRules(rules, "rules", format, report);
+    if (root.get("extends")) |value| try checkExtends(value, format, report);
+    // The other keys have a different shape in `.eslintrc.json`, or are not read.
+    if (format == .eslintrc) {
+        if (root.get("overrides") != null) try report.warn("--eslint-compat does not apply \"overrides\"", .{});
+        return;
+    }
     if (root.get("categories")) |value| try checkCategories(value, report);
     for ([_][]const u8{ "include", "exclude" }) |key| {
         if (root.get(key)) |value| try checkStrings(value, key, report);
@@ -99,18 +136,60 @@ fn checkStrings(value: std.json.Value, key: []const u8, report: *Report) !void {
     return report.fail("\"{s}\" must be an array of strings", .{key});
 }
 
-fn checkExtends(value: std.json.Value, report: *Report) !void {
-    try checkStrings(value, "extends", report);
-    for (value.array.items) |item| {
-        const name = item.string;
-        if (std.mem.eql(u8, name, "recommended") or std.mem.eql(u8, name, "all") or
-            std.mem.eql(u8, name, "strict")) continue;
-        if (std.mem.startsWith(u8, name, "eslint:") or std.mem.startsWith(u8, name, "plugin:")) {
-            try report.warn("ez does not apply the ESLint preset '{s}'", .{name});
-            continue;
-        }
-        return report.fail("unknown preset '{s}' in \"extends\"", .{name});
+fn checkExtends(value: std.json.Value, format: Format, report: *Report) !void {
+    if (value == .string) {
+        try checkPreset(value.string, format, report);
+        // `ez.config.json` presets are only read from an array.
+        if (format == .ez and isEzPreset(value.string))
+            try report.warn("\"extends\" is only applied as an array, such as [\"{s}\"]", .{value.string});
+        return;
     }
+    if (value == .array) {
+        for (value.array.items) |item| {
+            if (item != .string) break;
+        } else {
+            for (value.array.items) |item| try checkPreset(item.string, format, report);
+            return;
+        }
+    }
+    return report.fail("\"extends\" must be a string or an array of strings", .{});
+}
+
+fn isEzPreset(name: []const u8) bool {
+    return std.mem.eql(u8, name, "recommended") or std.mem.eql(u8, name, "all") or
+        std.mem.eql(u8, name, "strict");
+}
+
+/// Shareable configs are npm packages with any name, so only a name that is
+/// close to one of ez's presets, or an unknown `eslint:` name, is a typo.
+fn checkPreset(name: []const u8, format: Format, report: *Report) !void {
+    if (format == .ez and isEzPreset(name)) return;
+    const recommended = std.mem.eql(u8, name, "eslint:recommended");
+    if (recommended and format == .eslintrc) return;
+    const mistyped = if (std.mem.startsWith(u8, name, "eslint:"))
+        !recommended and !std.mem.eql(u8, name, "eslint:all")
+    else
+        format == .ez and (isClose(name, "recommended", 2) or isClose(name, "all", 1) or
+            isClose(name, "strict", 1));
+    if (mistyped) return report.fail("unknown preset '{s}' in \"extends\"", .{name});
+    try report.warn("ez does not apply the preset '{s}'", .{name});
+}
+
+/// Whether `name` is at most `limit` single-character edits from `preset`.
+fn isClose(name: []const u8, comptime preset: []const u8, limit: usize) bool {
+    if (name.len > preset.len + limit or name.len + limit < preset.len) return false;
+    var row: [preset.len + 1]usize = undefined;
+    for (&row, 0..) |*cell, i| cell.* = i;
+    for (name, 1..) |char, line| {
+        var diagonal = row[0];
+        row[0] = line;
+        for (preset, 1..) |expected, i| {
+            const above = row[i];
+            row[i] = @min(above + 1, row[i - 1] + 1, diagonal + @intFromBool(char != expected));
+            diagonal = above;
+        }
+    }
+    return row[preset.len] <= limit;
 }
 
 fn checkCategories(value: std.json.Value, report: *Report) !void {
@@ -131,7 +210,10 @@ fn checkRules(value: std.json.Value, key: []const u8, format: Format, report: *R
     var entries = value.object.iterator();
     while (entries.next()) |entry| {
         const name = entry.key_ptr.*;
-        const severity = parseSeverity(entry.value_ptr.*) orelse
+        const severity = (if (format == .eslintrc)
+            eslint_compat.parseSeverityValue(entry.value_ptr.*)
+        else
+            parseSeverity(entry.value_ptr.*)) orelse
             return report.fail("invalid severity for rule '{s}'", .{name});
         try checkRuleName(name, severity != .off, format, report);
     }
@@ -156,8 +238,10 @@ fn isNative(name: []const u8) bool {
 /// A rule that is turned off is not warned about, but must still exist.
 fn checkRuleName(name: []const u8, enabled: bool, format: Format, report: *Report) !void {
     if (format == .eslintrc) {
-        if (eslint_rule_map.has(name)) return;
-        if (isNative(name)) {
+        if (eslint_rule_map.get(name)) |target| {
+            // The map also names rules that ez does not have.
+            if (isNative(target)) return;
+        } else if (isNative(name)) {
             if (enabled) try report.warn("--eslint-compat does not apply the setting for '{s}'", .{name});
             return;
         }
@@ -168,8 +252,8 @@ fn checkRuleName(name: []const u8, enabled: bool, format: Format, report: *Repor
         const plugin = name[0..i];
         const rule = name[i + 1 ..];
         const is_typescript = std.mem.eql(u8, plugin, "@typescript-eslint");
-        // ez has the rules of these two plugins under their bare names.
-        if ((is_typescript or std.mem.eql(u8, plugin, "unicorn")) and isNative(rule)) {
+        // ez has rules of these plugins under their bare names.
+        if ((is_typescript or std.mem.eql(u8, plugin, "unicorn") or std.mem.eql(u8, plugin, "promise")) and isNative(rule)) {
             if (enabled) try report.warn("the setting for '{s}' is not applied; ez calls this rule '{s}'", .{ name, rule });
             return;
         }
@@ -204,7 +288,8 @@ test "broken entries are failures" {
     try expectFailure("{\"rules\":{\"no-debugger\":\"eror\"}}", "invalid severity for rule 'no-debugger'");
     try expectFailure("{\"rules\":{\"no-debugger\":3}}", "invalid severity for rule 'no-debugger'");
     try expectFailure("{\"rules\":{\"no-debugger\":[]}}", "invalid severity for rule 'no-debugger'");
-    try expectFailure("{\"extends\":\"recommended\"}", "\"extends\" must be an array of strings");
+    try expectFailure("{\"extends\":1}", "\"extends\" must be a string or an array of strings");
+    try expectFailure("{\"extends\":[1]}", "\"extends\" must be a string or an array of strings");
     try expectFailure("{\"extends\":[\"recomended\"]}", "unknown preset 'recomended' in \"extends\"");
     try expectFailure("{\"categories\":{\"stlye\":\"off\"}}", "unknown category 'stlye'");
     try expectFailure("{\"categories\":{\"style\":\"of\"}}", "invalid severity for category 'style'");
@@ -234,5 +319,81 @@ test "ESLint entries without a native version are warnings" {
     , .ez, 6);
     try expectWarnings(
         \\{"extends":"airbnb","rules":{"@typescript-eslint/no-explicit-any":"error","indent":2}}
-    , .eslintrc, 1);
+    , .eslintrc, 2);
+}
+
+test "rules of the compat map without a native version are warnings" {
+    try expectWarnings(
+        \\{"rules":{"no-unreachable":2,"no-unused-vars":2,"getter-return":2,"no-dupe-else-if":2,
+        \\  "no-inner-declarations":2,"no-irregular-whitespace":2,"no-mixed-spaces-and-tabs":2,
+        \\  "no-useless-escape":2,"prefer-const":2,"no-else-return":2,"prefer-template":2,
+        \\  "no-unnecessary-type-assertion":2,"prefer-interface":2,
+        \\  "@typescript-eslint/no-unnecessary-type-assertion":2,
+        \\  "@typescript-eslint/prefer-interface":2}}
+    , .eslintrc, 15);
+    try expectWarnings("{\"rules\":{\"prefer-const\":\"off\",\"no-constant-binary-expression\":2}}", .eslintrc, 0);
+}
+
+test "presets of shareable configs are warnings" {
+    for ([_]Format{ .ez, .eslintrc }) |format| {
+        try expectWarnings(
+            \\{"extends":["prettier","airbnb","next/core-web-vitals","standard","xo","alloy",
+            \\  "eslint-config-google","plugin:react/recommended","eslint:all"]}
+        , format, 9);
+        try expectWarnings("{\"extends\":\"prettier\"}", format, 1);
+    }
+    try expectWarnings("{\"extends\":\"recommended\"}", .ez, 1);
+    try expectWarnings("{\"extends\":\"eslint:recommended\"}", .eslintrc, 0);
+}
+
+test "mistyped presets are failures" {
+    for ([_]Format{ .ez, .eslintrc }) |format| {
+        for ([_][]const u8{ "eslint:recomended", "eslint:strict", "eslint:Recommended" }) |name| {
+            var report = Report.init(std.testing.allocator);
+            defer report.deinit();
+            const source = try std.fmt.allocPrint(std.testing.allocator, "{{\"extends\":\"{s}\"}}", .{name});
+            defer std.testing.allocator.free(source);
+            try std.testing.expectError(error.InvalidConfig, check(std.testing.allocator, source, format, &report));
+        }
+    }
+    for ([_][]const u8{ "recomended", "Recommended", "al", "stict" }) |name| {
+        var report = Report.init(std.testing.allocator);
+        defer report.deinit();
+        try std.testing.expectError(error.InvalidConfig, checkPreset(name, .ez, &report));
+    }
+}
+
+test ".eslintrc.json is read as ESLint reads it" {
+    try expectWarnings(
+        "\xef\xbb\xbf// comment\n{ /* block */ \"rules\": {\"no-debugger\": \"ERROR\", \"eqeqeq\": \"Off\",\n" ++
+            "\"no-var\": 2.0, \"no-var\": [\"Warn\"]} } // end",
+        .eslintrc,
+        0,
+    );
+    try expectWarnings("{\"overrides\":[]}", .eslintrc, 1);
+}
+
+test "a dump does not check rule names" {
+    var report = Report.init(std.testing.allocator);
+    defer report.deinit();
+    report.lint = false;
+    try check(std.testing.allocator, "{\"rules\":{\"no-debuger\":2},\"extends\":[\"recomended\"]}", .ez, &report);
+    try std.testing.expectError(error.InvalidConfig, check(std.testing.allocator, "{", .ez, &report));
+}
+
+test "control characters in names are escaped" {
+    try expectFailure(
+        "{\"rules\":{\"\\u001b[2J\\n::error::x\\u009b\":2}}",
+        "unknown rule '\\x1b[2J\\n::error::x\\u009b'",
+    );
+}
+
+test "a plugin rule ez has under its bare name says so" {
+    var report = Report.init(std.testing.allocator);
+    defer report.deinit();
+    try check(std.testing.allocator, "{\"rules\":{\"promise/avoid-new\":2}}", .ez, &report);
+    try std.testing.expectEqualStrings(
+        "the setting for 'promise/avoid-new' is not applied; ez calls this rule 'avoid-new'",
+        report.warnings.items[0],
+    );
 }
