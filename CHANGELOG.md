@@ -16,9 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
-- Native `no-undef` agrees with TypeScript-aware ESLint when a function
-  signature references a type alias declared in its body that shares a name
-  with one of its parameters.
+- Native `no-undef` recognizes a type alias declared in a function body in
+  direct parameter and return type annotations when the alias shares a name
+  with one of the function's parameters.
 - TypeScript parses `async` as a named type reference, including nested generic
   uses such as `Box<async<string>>`.
 - TypeScript AST and lint ranges now end at the closing angle bracket that

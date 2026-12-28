@@ -8884,7 +8884,7 @@ pub const LintContext = struct {
 
     /// TypeScript-ESLint merges a direct body alias and a same-named parameter
     /// into one variable. Its parameter definition makes the alias visible
-    /// to type references in the signature. Keep this exception in no-undef.
+    /// to type references in direct parameter and return annotations.
     fn signatureTypeSharesParameter(self: *const LintContext, scope: scope_mod.ScopeId, node: NodeIndex, name: []const u8) bool {
         const scopes_t = &self.semantic.scopes;
         var function_scope = scope;
@@ -8895,9 +8895,11 @@ pub const LintContext = struct {
             }
         }
         if (function_scope == .none) return false;
-        const body = self.nodeBodyBlock(scopes_t.nodeId(function_scope));
+        const function = scopes_t.nodeId(function_scope);
+        const body = self.nodeBodyBlock(function);
         if (body == .none or self.nodeTag(body) != .block_stmt) return false;
         if (self.ast.nodeMainToken(node) >= self.ast.nodeMainToken(body)) return false;
+        if (!self.isDirectSignatureAnnotation(node, function)) return false;
 
         const decoded = self.identifierForDisplay(name);
         defer if (decoded.storage) |storage| self.allocator.free(storage);
@@ -8919,6 +8921,41 @@ pub const LintContext = struct {
             return false;
         }
         return false;
+    }
+
+    fn isDirectSignatureAnnotation(self: *const LintContext, node: NodeIndex, function: NodeIndex) bool {
+        var annotation: NodeIndex = .none;
+        var ancestor = self.parentOf(node);
+        while (ancestor != .none and ancestor != function) : (ancestor = self.parentOf(ancestor)) {
+            switch (self.nodeTag(ancestor)) {
+                .ts_type_annotation => annotation = ancestor,
+                .ts_function_type, .ts_constructor_type, .ts_call_signature, .ts_construct_signature,
+                .ts_method_signature, .ts_index_signature,
+                .ts_as_expr, .ts_satisfies_expr, .ts_type_assertion => return false,
+                else => {},
+            }
+        }
+        if (ancestor != function or annotation == .none) return false;
+
+        var binding = self.parentOf(annotation);
+        if (binding == function) return true; // Return annotation.
+        if (binding == .none) return false;
+        switch (self.nodeTag(binding)) {
+            .identifier, .rest_element => if (self.nodeData(binding).rhs != annotation) return false,
+            // The parser attaches binding-pattern annotations through parent fixups.
+            .object_pattern, .array_pattern => {},
+            else => return false,
+        }
+        var parent = self.parentOf(binding);
+        while (parent != .none and parent != function) : (parent = self.parentOf(parent)) {
+            switch (self.nodeTag(parent)) {
+                .assignment_pattern, .ts_parameter_property => {},
+                else => return false,
+            }
+            if (self.nodeData(parent).lhs != binding) return false;
+            binding = parent;
+        }
+        return parent == function and std.mem.indexOfScalar(u32, self.functionParams(function), @intFromEnum(binding)) != null;
     }
 
     /// True when the given await_expr sits inside the test/update/body of

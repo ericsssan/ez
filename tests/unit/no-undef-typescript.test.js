@@ -12,8 +12,11 @@ test.each([
   ["undefined superclass object", "function f(B: string) { return class extends MissingBase[B] {}; }", ["MissingBase"]],
   ["body alias sharing a parameter name", "function f(a: number, b: a): a { type a = string; return b }", []],
   ["escaped alias and destructured parameter", String.raw`function f({ a }: { a: number }, b: a) { type \u0061 = string; return b }`, []],
+  ["binding-pattern annotation", "function f(a: number, { b }: a) { type a = { b: string }; return b }", []],
+  ["type literal in direct annotations", "function f(a: number, b: { key: a }): { key: a } { type a = string; return b }", []],
   ["arrow body alias", "const f = (a: number, b: a) => { type a = string; return b };", []],
   ["method body alias", "const o = { f(a: number, b: a) { type a = string; return b } };", []],
+  ["parameter decorator type assertion", "function dec(x: unknown) { return () => {} } class C { constructor(@dec(null as a) a: number, b: a) { type a = string; } }", ["a"]],
   ["parameter without a matching alias", "function f(a: number, b: a) { return b }", ["a"]],
   ["body alias without a matching parameter", "function f(b: a) { type a = string; return b }", ["a"]],
   ["alias in a nested block", "function f(a: number, b: a) { { type a = string } return b }", ["a"]],
@@ -24,17 +27,18 @@ test.each([
   const filename = "fixture.ts";
   const sourceType = "module";
   const rules = { "no-undef": "error" };
-  expect(parseSource(source, { filename, sourceType }).parseError).toBeNull();
+  const parserOptions = { experimentalDecorators: true };
+  expect(parseSource(source, { filename, sourceType, parserOptions }).parseError).toBeNull();
 
   const eslint = new Linter().verify(source, [{
     files: ["**/*.ts"],
-    languageOptions: { parser, sourceType },
+    languageOptions: { parser, sourceType, parserOptions },
     rules,
   }], { filename });
   expect(eslint.every(d => d.ruleId === "no-undef")).toBe(true);
   expect(eslint.map(d => source.slice(d.column - 1, d.endColumn - 1))).toEqual(expected);
 
-  const native = lintSourceNative(source, { filename, sourceType, rules });
+  const native = lintSourceNative(source, { filename, sourceType, parserOptions, rules });
   expect(native.map(d => [d.ruleName, d.line, d.col + 1, d.endCol + 1, d.data.name])).toEqual(
     eslint.map(d => [d.ruleId, d.line, d.column, d.endColumn, source.slice(d.column - 1, d.endColumn - 1)]),
   );
