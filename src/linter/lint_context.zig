@@ -1,5 +1,6 @@
 const std = @import("std");
 const ColumnIndex = @import("../column_index.zig").ColumnIndex;
+const type_refs = @import("../type_refs.zig");
 const work_count = @import("../work_count.zig");
 const parser = @import("es_parser");
 const ast_mod = parser.ast;
@@ -8859,6 +8860,7 @@ pub const LintContext = struct {
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
             if (self.isDefinedGlobal(name)) continue;
+            if (refs.getKind(ref_id) == .type_read and type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
             // CommonJS code runs in a function, which has `arguments`.
             if (self.commonjs and std.mem.eql(u8, name, "arguments")) continue;
             // Skip `typeof X` shapes when default option is in effect.

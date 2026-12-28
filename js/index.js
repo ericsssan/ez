@@ -739,6 +739,9 @@ function lintSourceNative(source, options = {}) {
     const bytesWritten = (filePath && b.lintWithPath)
       ? b.lintWithPath(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf, filePath)
       : b.lint(buf, sourceStart, sourceLen, langWithFlag, _lintOutBuf, configBuf);
+    if (bytesWritten === 0) {
+      throw new Error("ez: native lint could not complete with the allocated scratch buffer");
+    }
     return _parseDiags(bytesWritten, new Uint8Array(buf, sourceStart, sourceLen));
   });
 }

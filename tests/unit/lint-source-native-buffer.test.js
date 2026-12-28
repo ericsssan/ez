@@ -37,6 +37,20 @@ test("every core rule on a one-line file returns", () => {
   expect(lintInChild()).toContain("no-unused-vars");
 }, 40_000);
 
+test("lintSource reports scratch exhaustion for dense split type arguments", () => {
+  const child = `
+    const assert = require("node:assert/strict");
+    const { lintSource } = require(${JSON.stringify(API)});
+    const options = { filename: "scratch.ts", noConfigLookup: true, rules: { "no-debugger": "error" } };
+    (async () => {
+      await assert.rejects(lintSource("f<A<B<C>>>();".repeat(16000) + "debugger;", options), /native lint.*scratch buffer/);
+      assert.deepEqual((await lintSource("f<A<B<C>>>(); debugger;", options)).map(d => d.ruleId), ["no-debugger"]);
+    })().catch(err => { console.error(err); process.exitCode = 1; });
+  `;
+  const r = spawnSync(process.execPath, ["-e", child], { encoding: "utf8", timeout: 30_000 });
+  expect({ status: r.status, signal: r.signal, stderr: r.stderr }).toEqual({ status: 0, signal: null, stderr: "" });
+}, 40_000);
+
 test("parseSourceLean does not clobber a live AstView from parseSource", () => {
   const ez = require(INDEX);
   const src = "var m = 1;\nfunction f(a) { return a; }\n";

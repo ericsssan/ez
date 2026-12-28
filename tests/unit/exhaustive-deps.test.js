@@ -922,6 +922,20 @@ describe("native rules", () => {
   test("a type with the name of a parameter is not the parameter", () => {
     expect(lines("export const f = ({ T = 1 }: { T: T }) => { T; };")).toEqual([["no-undef", 35]]);
   }, TEST_TIMEOUT);
+
+  test("no-undef distinguishes types and values with shared names", () => {
+    const results = inChild(`
+      const options = { noConfigLookup: true, filename: "a.ts", rules: { "no-undef": "error" } };
+      print(await Promise.all(input.map(async source => (await lintSource(source, options)).map(d => d.message))));`, [
+      "const Box = 0; type Box<T> = T; export const x: Box<number> = Box;",
+      "const Record = 1; export type X = Record<string, string>; export const y = Record;",
+      "export type X = Record<string, string>;",
+      "const OnlyValue = 1; export type X = OnlyValue;",
+      "type OnlyType = string; export const x = OnlyType;",
+      "export type X = typeof Record; Record;",
+    ]);
+    expect(results).toEqual([[], [], [], ["'OnlyValue' is not defined."], ["'OnlyType' is not defined."], ["'Record' is not defined.", "'Record' is not defined."]]);
+  }, TEST_TIMEOUT);
 });
 
 test("the function of a shorthand method has its own scope when its code path starts", () => {

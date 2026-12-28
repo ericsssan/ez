@@ -22,8 +22,15 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   angle bracket as its own token. Use `tree.tokens` for AST token indices and
   keep the source and lexer result alive until the AST is released. The Node
   adapter exposes UTF-16 offsets and native AST offsets are bytes. The updated
-  parser also accepts `await` as a name in TypeScript and resolves types
-  declared by `infer` in their conditional type.
+  parser also accepts `await` bindings and object shorthand in TypeScript.
+- `no-undef` recognizes TypeScript library names in type positions, including
+  when a value binding shares the name. A type-only declaration leaves value
+  reads unresolved, and a value-only declaration leaves type references
+  unresolved. The parser resolves names declared by `infer` and matches escaped
+  identifiers by their decoded spelling.
+  `no-use-before-define` can now see a later declaration that shadows an outer
+  binding.
+- `lintSource` throws an error if native lint exhausts its scratch buffer.
 - The native CLI exits 2 when a config it finds cannot be read or is not valid,
   or names a rule or category that does not exist or a mistyped preset, or has an
   invalid severity. It warns about rules and presets that have no native version
@@ -132,10 +139,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   TypeScript files may still use `with` and some other code only strict mode
   forbids, and may use `import` and `export` with any `sourceType` (#95).
 - In TypeScript modules, `delete x`, and `yield`, `let`, `static`, `implements`
-  and `interface` as binding names, fail to parse. So does `await` as a
-  variable, parameter, function or `catch` binding name (`var { await } = o;`,
-  `function await() {}`, `let await = 1;`, `catch (await)`), as do
-  `var o = { await };` and an `await:` label.
+  and `interface` as binding names, fail to parse. An `await:` label also fails
+  to parse in a TypeScript module.
 - The native CLI writes stdout as a stream, so appending with `>>` keeps earlier
   output (#116).
 - The native CLI honours ESLint's comment directives: `eslint-disable`,
@@ -170,8 +175,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   `no-unused-vars`, `no-use-before-define`, `no-func-assign` and others (#106).
 - `node.decorators` lists only the decorators of the node itself, with their
   full range. A class name, a key or a name inside a decorator has none. A class
-  or class member with a decorator like `@d<T>()` or `@a!.b` starts at the
-  decorator. Type arguments that end in `>>` are not supported yet (#106).
+  or class member with a decorator like `@d<A<B>>()` or `@a!.b` starts at the
+  decorator (#106).
 - `node.typeAnnotation` of a pattern without a type, as in
   `for (const { a } of b)`, no longer returns a later one in the file (#106).
 - `@typescript-eslint/no-unused-vars` run through `runPlugins` no longer reports

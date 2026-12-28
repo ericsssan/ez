@@ -223,6 +223,10 @@ fn isTypeofOperand(tree: *const Ast, node: es_parser.ast.NodeIndex) bool {
     return token > 0 and tree.tokens.items(.tag)[token - 1] == .kw_typeof;
 }
 
+pub fn isLibraryTypeReference(tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) bool {
+    return lib_types.has(name) and !isTypeofOperand(tree, node);
+}
+
 /// The second `name` in `name: name`.
 fn isOwnType(tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) bool {
     const token = tree.nodes.items(.main_token)[@backingInt(node)];
