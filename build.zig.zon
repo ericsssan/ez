@@ -3,8 +3,8 @@
     .version = "0.1.0",
     .dependencies = .{
         .es_parser = .{
-            .url = "git+https://github.com/ericsssan/es-parser.git#0c17719785e516b5a9a9f0a8f081a7d742804956",
-            .hash = "es_parser-0.2.15-C15LK7ZiGQCpve7zOpMOgoUx1Cn1HbgfU3lyqwn2hdGL",
+            .url = "git+https://github.com/ericsssan/es-parser.git#5d0891bf0cbb5bd5c373948814ed23a6f03a0f40",
+            .hash = "es_parser-0.2.15-C15LK5nZGQDMA0bNMEH3_egwEp0IYto0ScvreW1KrY52",
         },
         .ez_checker = .{
             .url = "git+https://github.com/ericsssan/ez-checker.git#1b142f202a59e316d412da4dbd8320612ad6c9e8",

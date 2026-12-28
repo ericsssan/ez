@@ -16,6 +16,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- TypeScript AST and lint ranges now end at the closing angle bracket that
+  belongs to the node, including nested type arguments, generic decorators,
+  and annotations immediately followed by `=`. The AST exposes each consumed
+  angle bracket as its own token. Use `tree.tokens` for AST token indices and
+  keep the source and lexer result alive until the AST is released. The Node
+  adapter exposes UTF-16 offsets and native AST offsets are bytes. The updated
+  parser also accepts `await` as a name in TypeScript and resolves types
+  declared by `infer` in their conditional type.
 - The native CLI exits 2 when a config it finds cannot be read or is not valid,
   or names a rule or category that does not exist or a mistyped preset, or has an
   invalid severity. It warns about rules and presets that have no native version

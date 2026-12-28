@@ -82,13 +82,12 @@ pub fn parseToBuffer(
 
     // ── Lex ──
     const lex_result = try Lexer.tokenizeWithOptions(alloc, source, language, is_module);
-    var tokens = lex_result.tokens;
     // es-parser v0.2.0+ no longer produces line_starts in the lexer; build it
     // lazily here (needed for diagnostic line/column mapping + the JS buffer).
     const line_starts = try parser_mod.span.computeLineStarts(alloc, source);
 
     // ── Parse with event emission (needed for scope/symbol resolution) ──
-    var tree = try Parser.parseWithOptions(alloc, source, tokens.slice(), .{
+    var tree = try Parser.parseWithOptions(alloc, source, lex_result.tokens.slice(), .{
         .language = language,
         .is_module = is_module,
         .emit_events = true,
@@ -171,7 +170,8 @@ pub fn parseToBuffer(
     );
 
     // ── Token end positions (UTF-8 byte offsets) ──
-    const tok_slice = tokens.slice();
+    // AST indices use the final token stream, which may be owned by the tree.
+    const tok_slice = tree.tokens;
     const tok_starts = tok_slice.items(.start);
     const tok_lens = tok_slice.items(.len);
     const tok_ends = try alloc.alloc(u32, tok_starts.len);
@@ -259,4 +259,41 @@ pub fn parseToBuffer(
     });
 
     return backing.bytesUsed();
+}
+
+test "serialized spans and token ranges share the expanded AST token stream" {
+    const allocator = std.testing.allocator;
+    const source = "const x: A<B<C>>=value;";
+    const buffer = try allocator.alignedAlloc(u8, .@"8", 256 * 1024);
+    defer allocator.free(buffer);
+    const source_start = buffer.len - source.len;
+    @memcpy(buffer[source_start..], source);
+    var sem_arena = std.heap.ArenaAllocator.init(allocator);
+    defer sem_arena.deinit();
+    _ = try parseToBuffer(buffer.ptr, @intCast(buffer.len), @intCast(source_start), source.len, .ts, true, &sem_arena, null, null);
+
+    const header: *const js_buffer.BufferHeader = @ptrCast(buffer.ptr);
+    try std.testing.expectEqual(0, header.parse_error_count);
+    const starts: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, buffer[header.tok_starts_offset..][0 .. header.token_count * 4]));
+    const ends = std.mem.bytesAsSlice(u32, buffer[header.tok_ends_offset..][0 .. header.token_count * 4]);
+    const split = std.mem.indexOfScalar(u8, source, '>').?;
+    const token = std.mem.indexOfScalar(u32, starts, @intCast(split)).?;
+    for (0..3, ">>=") |i, char| {
+        try std.testing.expectEqualStrings(&.{char}, source[starts[token + i]..ends[token + i]]);
+    }
+
+    const node_starts = std.mem.bytesAsSlice(u32, buffer[header.node_start_pos_offset..][0 .. header.node_count * 4]);
+    const node_ends = std.mem.bytesAsSlice(u32, buffer[header.node_end_pos_offset..][0 .. header.node_count * 4]);
+    const tags = buffer[header.tags_offset..][0..header.node_count];
+    var references: usize = 0;
+    for (tags, node_starts, node_ends) |tag, start, end| {
+        if (tag != @intFromEnum(parser_mod.ast.Node.Tag.ts_type_reference)) continue;
+        switch (source[start]) {
+            'A' => try std.testing.expectEqualStrings("A<B<C>>", source[start..end]),
+            'B' => try std.testing.expectEqualStrings("B<C>", source[start..end]),
+            else => continue,
+        }
+        references += 1;
+    }
+    try std.testing.expectEqual(2, references);
 }

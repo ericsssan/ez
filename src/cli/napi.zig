@@ -491,7 +491,8 @@ fn parseImpl(
     };
     const t_parse_end = if (trace_main) TraceTs.now() else undefined;
 
-    // TSX parsing can rewrite the tokens and change their count.
+    // AST indices address the final token stream, including TS angles and JSX text.
+    // Both borrowed and AST-owned tokens live in the JS buffer's bump region.
     const tokens = tree.tokens;
 
     // Spawn buildTraversal IMMEDIATELY after parse so it overlaps with main's

@@ -1549,8 +1549,13 @@ test "a conditional type read by one rule does not silence a later whole-file ru
     });
     for ([_][]const LintDiagnostic{ all, named }) |diags| {
         try testing.expectEqual(@as(usize, 1), countRule(diags, "no-const-assign"));
-        // `missing`, and the `U` of `infer U`.
-        try testing.expectEqual(@as(usize, 2), countRule(diags, "no-undef"));
+        // The conditional type now declares `U`, leaving `missing` unresolved.
+        try testing.expectEqual(@as(usize, 1), countRule(diags, "no-undef"));
+        for (diags) |diag| {
+            if (std.mem.eql(u8, linter.rule_names[diag.rule_index], "no-undef")) {
+                try testing.expectEqualStrings("missing", source[diag.span.start..diag.span.end]);
+            }
+        }
     }
 }
 

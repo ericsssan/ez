@@ -525,8 +525,38 @@ describe("what the rule reads", () => {
     }
   }, TEST_TIMEOUT);
 
-  // es-parser splits the last token wrongly in `@d<A<B>>()`. Its text is ">(".
-  test.todo("decorators with type arguments that end in >>");
+  test("decorators with type arguments that end in >>", () => {
+    const result = inChild(`
+      const list = (program, sourceCode) => {
+        const cls = program.body[0];
+        const member = cls.body.body[0];
+        return [cls, member].map(node => ({
+          start: node.range[0],
+          decorators: node.decorators.map(d => [d.range, sourceCode.getText(d)]),
+        }));
+      };
+      print(inspectBoth(input, "a.ts", list));`, "@d<A<B>>() class K { @m<A<B<C>>>() f() {} }");
+    expect(result.ez).toEqual(result.eslint);
+    expect(result.ez.map(node => node.decorators[0][1])).toEqual(["@d<A<B>>()", "@m<A<B<C>>>()"]);
+  }, TEST_TIMEOUT);
+
+  test("nested type ranges end before the next closing angle or assignment", () => {
+    const result = inChild(`
+      const inspect = (program, sourceCode) => {
+        const { id, init } = program.body[0].declarations[0];
+        const outer = id.typeAnnotation.typeAnnotation;
+        const inner = outer.typeArguments.params[0];
+        return {
+          ranges: [outer, outer.typeArguments, inner, inner.typeArguments, init].map(node =>
+            [node.range, sourceCode.getText(node)]),
+          tokens: sourceCode.getTokens(program).slice(-5).map(t => [t.value, t.range]),
+        };
+      };
+      print(inspectBoth(input, "a.ts", inspect));`, "/* 🦊 */ const x: A<B<C>>=value;");
+    expect(result.ez).toEqual(result.eslint);
+    expect(result.ez.ranges.map(([, text]) => text)).toEqual(["A<B<C>>", "<B<C>>", "B<C>", "<C>", "value"]);
+    expect(result.ez.tokens.map(([value]) => value)).toEqual([">", ">", "=", "value", ";"]);
+  }, TEST_TIMEOUT);
 
   test("decorators in a file with a syntax error make no parent cycle", () => {
     const { depths, linted } = inChild(`

@@ -22,8 +22,6 @@ const TOK_QUESTION_DOT = 83;
 const TOK_BANG = 97;
 const TOK_LESS = 98;
 const TOK_GREATER = 99;
-const TOK_GREATER2 = 101;        // >>
-const TOK_GREATER3 = 102;        // >>>
 const TOK_AT = 134;
 
 // ── Packed modifier bit constants ────────────────────────────────
@@ -1312,7 +1310,6 @@ const _OPENING_TOKEN = {
   [TOK_R_PAREN]: TOK_L_PAREN, [TOK_R_BRACE]: TOK_L_BRACE, [TOK_R_BRACKET]: TOK_L_BRACKET,
   [TOK_TEMPLATE_TAIL]: TOK_TEMPLATE_HEAD,
 };
-const _ANGLE_DEPTH = { [TOK_LESS]: 1, [TOK_GREATER]: -1, [TOK_GREATER2]: -2, [TOK_GREATER3]: -3 };
 
 const _tokenText = (ast, i) => i < 0 ? "" : ast.source.slice(ast._tokStarts[i], ast._tokEnds[i]);
 
@@ -1427,13 +1424,10 @@ function _typeArgumentsEnd(ast, closing, i) {
   const tags = ast._tokTags;
   for (let depth = 0; i < tags.length; i++) {
     const tag = tags[i];
-    const change = _ANGLE_DEPTH[tag];
-    if (change !== undefined) {
-      // Where es-parser parses type arguments that start with `<<` or end in `>>`,
-      // it leaves one token with a wrong range, and the others are lost.
-      if (ast._tokEnds[i] - ast._tokStarts[i] !== Math.abs(change)) return 0;
-      depth += change;
-      if (depth <= 0) return depth === 0 ? i : 0;
+    // Committed TypeScript angle brackets have one AST token each.
+    if (tag === TOK_LESS) depth++;
+    else if (tag === TOK_GREATER) {
+      if (--depth === 0) return i;
     } else if (closing[i] > 0) i = closing[i];
     else if (tag === TOK_SEMICOLON || tag === TOK_AT || _OPENING_TOKEN[tag] !== undefined) return 0;
   }
