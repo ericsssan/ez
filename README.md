@@ -197,8 +197,18 @@ bad configs, unknown configured rules, and invalid rule severities. Other
 commands retain exit 1 for usage errors. Literal missing paths fail; unmatched
 glob patterns currently select no files and succeed without diagnostics. The native `--lint` CLI exits 0 for clean or warning-only results,
 1 for lint errors, and 2 for invalid input (unknown rules, missing paths,
-unreadable or invalid explicit configs, and missing flag arguments).
+unreadable or invalid configs, and missing flag arguments).
 `--config` cannot be combined with `--rule` or `--no-config`.
+
+The native CLI does not skip a config, or an entry in it, that it cannot use.
+It exits 2, naming the file and the reason, when a config file (`ez.config.json`,
+`.eslintrc.json` with `--eslint-compat`, or the `--config` file) cannot be read
+or is not valid JSON, when a setting that ez reads has the wrong shape or an
+invalid severity, and when a rule, preset or category name is mistyped. A rule
+or preset that ESLint or a plugin has but ez has no native version of is a
+warning, and the run continues without it. ez knows the rule names of ESLint and
+typescript-eslint; it cannot check names from other plugins, so those are only
+warned about.
 
 `bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current
 directory, or uses the file given with `--config`. A config file that fails to

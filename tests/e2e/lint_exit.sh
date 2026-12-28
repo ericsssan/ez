@@ -184,4 +184,53 @@ done
 printf 'export interface A {}\nexport class A {}\n' > "$TMP/exported.module.ts"
 check 1 --rule=no-unsafe-declaration-merging --format=json "$TMP/exported.module.ts"
 test "$(grep -o 'no-unsafe-declaration-merging' "$TMP/output" | wc -l)" -eq 2
+# A config found automatically, or an entry in it, is never silently skipped.
+# Configs are searched for from the folder of the first path.
+mkdir "$TMP/found" "$TMP/compat"
+printf 'debugger;\n' > "$TMP/found/a.js"
+found_config() {
+  local expected=$1 json=$2 message=$3
+  printf '%s' "$json" > "$TMP/found/ez.config.json"
+  check "$expected" "$TMP/found/a.js"
+  if ! grep -Fq "$message" "$TMP/output" || ! grep -Fq 'found/ez.config.json' "$TMP/output"; then
+    cat "$TMP/output"
+    echo "Expected '$message' for config: $json"
+    exit 1
+  fi
+}
+found_config 2 '{ not json' 'invalid JSON at line 1'
+found_config 2 '{"rules":{"no-debuger":"error"}}' "unknown rule 'no-debuger'"
+found_config 2 '{"rules":{"no-debugger":"eror"}}' "invalid severity for rule 'no-debugger'"
+found_config 0 '{"rules":{"callback-return":"error"}}' "rule 'callback-return' has no native version"
+grep -q 'warning(no-debugger)' "$TMP/output"
+# The same checks apply to --config, to a directory and to the AST dump.
+printf '{"rules":{"no-debuger":"error"}}' > "$TMP/found/ez.config.json"
+check 2 --config="$TMP/found/ez.config.json" "$TMP/found/a.js"
+grep -q "unknown rule 'no-debuger'" "$TMP/output"
+check 2 "$TMP/found/"
+grep -q "unknown rule 'no-debuger'" "$TMP/output"
+actual=0
+run_e2e "$BIN" --dump-ast "$TMP/found/a.js" > "$TMP/output" 2>&1 || actual=$?
+test "$actual" -eq 2
+# --no-config and --rule do not read the file.
+check 0 --no-config "$TMP/found/a.js"
+check 0 --rule=no-debugger "$TMP/found/a.js"
+# A config that exists but cannot be read is not skipped either.
+rm "$TMP/found/ez.config.json"
+mkdir "$TMP/found/ez.config.json"
+check 2 "$TMP/found/a.js"
+grep -q 'cannot read the file' "$TMP/output"
+# .eslintrc.json is read from the current folder.
+(
+  cd "$TMP/compat"
+  printf 'debugger;\n' > a.js
+  printf '{ not json' > .eslintrc.json
+  check 2 --eslint-compat a.js
+  printf '{"rules":{"no-debuger":"error"}}' > .eslintrc.json
+  check 2 --eslint-compat a.js
+  grep -q "unknown rule 'no-debuger'" "$TMP/output"
+  printf '{"extends":"airbnb","rules":{"callback-return":"error","no-debugger":"error"}}' > .eslintrc.json
+  check 1 --eslint-compat a.js
+  grep -q "rule 'callback-return' has no native version" "$TMP/output"
+)
 echo 'Native lint exit tests passed'

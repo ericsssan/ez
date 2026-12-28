@@ -153,8 +153,8 @@ pub const eslint_rule_map = std.StaticStringMap([]const u8).initComptime(.{
 ///   - An array whose first element is a string or integer severity
 ///     (extra options are ignored)
 ///
-/// Unknown rule names (no mapping in `eslint_rule_map`) are silently
-/// skipped.
+/// Rule names with no mapping in `eslint_rule_map` are skipped here. The CLI
+/// reports them first, with `config_check.zig`.
 pub fn parseEslintConfig(allocator: std.mem.Allocator, json_source: []const u8) !Config {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_source, .{});
     errdefer parsed.deinit();
