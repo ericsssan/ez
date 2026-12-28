@@ -81,9 +81,9 @@ unless the config sets `languageOptions.sourceType`. TypeScript files may use
 `import` and `export` with any source type. TypeScript modules may also use
 `with` and some other code only strict mode forbids, but `delete x`, and
 `yield`, `let`, `static`, `implements` and `interface` as binding names, fail to
-parse. So does `await` as a variable, parameter, function or `catch` binding
-name (`var { await } = o;`, `function await() {}`, `let await = 1;`,
-`catch (await)`), as do `var o = { await };` and an `await:` label.
+parse. TypeScript accepts `await` as a variable, parameter, function or `catch`
+binding name and in object shorthand. An `await:` label still fails to parse
+in a TypeScript module.
 
 Run `zig-out/bin/ez --help` for all options. Inline disables use
 `// ez-disable-next-line [rule-name]` or ESLint's `eslint-disable` comments.

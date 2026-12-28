@@ -1,9 +1,5 @@
-//! es-parser resolves a type reference to a parameter of the same name, as in
-//! `(T: number): T => 0` (ericsssan/es-parser#150). For typescript-eslint a type
-//! reference never means a parameter, so this moves it to the next symbol of that
-//! name with a type meaning. In the same way it moves a value reference off a
-//! type parameter, as in `<E>(e: E) => E.left(e)`. Run it on a semantic result
-//! before anything reads its references.
+//! Adjust the parser's references for ESLint consumers before building lint
+//! diagnostics or serializing scope data.
 
 const std = @import("std");
 const es_parser = @import("es_parser");
@@ -24,6 +20,7 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
     // Built for the first reference to move.
     var targets: ?Targets = null;
     var left: std.ArrayList(SymbolId) = .empty;
+    var added = false;
 
     for (refs.items(.kind), refs.items(.symbol_id), refs.items(.scope_id), refs.items(.node_id)) |*kind, *symbol_id, scope_id, node_id| {
         if (kind.* != .type_read) {
@@ -40,7 +37,25 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
             if (symbol_id.* != .none) symbols.markRead(symbol_id.*);
             continue;
         }
-        if (symbol_id.* == .none) continue;
+        if (symbol_id.* == .none) {
+            // The parser now resolves type and value namespaces separately.
+            // Keep Ez's fallback when a library type or an unbound signature
+            // type parameter shares the name of a value parameter.
+            if (node_id == .none or isTopLevel(sem, scope_id) or isTypeofOperand(tree, node_id)) continue;
+            const name = tree.nodeName(node_id);
+            if (targets == null) targets = try Targets.init(scratch, tree, sem);
+            if (!lib_types.has(name) and !targets.?.type_params.contains(name)) continue;
+            const fallback = lookup(sem, &targets.?.values, name, scope_id);
+            if (fallback == .none) continue;
+            switch (symbols.getBindingKind(fallback)) {
+                .parameter, .fn_expr_name => {},
+                else => continue,
+            }
+            symbol_id.* = fallback;
+            symbols.markRead(fallback);
+            added = true;
+            continue;
+        }
         const binding = symbols.getBindingKind(symbol_id.*);
         // es-parser declares the type parameters of signatures in the top-level scope.
         const leaked = binding == .type_param and isTopLevel(sem, symbols.getScope(symbol_id.*));
@@ -72,15 +87,17 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
         symbol_id.* = found;
         if (found != .none) symbols.markRead(found);
     }
-    if (left.items.len == 0) return;
-
-    // A parameter that only a type named is not read.
-    const flags = symbols.list.items(.flags);
-    for (left.items) |id| flags[id.toInt()].is_read = false;
-    for (refs.items(.kind), refs.items(.symbol_id)) |kind, id| {
-        if (id != .none and kind.isRead()) symbols.markRead(id);
+    if (left.items.len > 0) {
+        // A parameter that only a type named is not read.
+        const flags = symbols.list.items(.flags);
+        for (left.items) |id| flags[id.toInt()].is_read = false;
+        for (refs.items(.kind), refs.items(.symbol_id)) |kind, id| {
+            if (id != .none and kind.isRead()) symbols.markRead(id);
+        }
     }
-    if (sem.ref_by_sym.len > 0) try sortBySymbol(scratch, symbols, refs.items(.symbol_id), @constCast(sem.ref_by_sym));
+    if ((added or left.items.len > 0) and sem.ref_by_sym.len > 0) {
+        try sortBySymbol(scratch, symbols, refs.items(.symbol_id), @constCast(sem.ref_by_sym));
+    }
 }
 
 /// Symbols by name and then by scope.
@@ -206,6 +223,10 @@ fn isTypeofOperand(tree: *const Ast, node: es_parser.ast.NodeIndex) bool {
     return token > 0 and tree.tokens.items(.tag)[token - 1] == .kw_typeof;
 }
 
+pub fn isLibraryTypeReference(tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) bool {
+    return lib_types.has(name) and !isTypeofOperand(tree, node);
+}
+
 /// The second `name` in `name: name`.
 fn isOwnType(tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) bool {
     const token = tree.nodes.items(.main_token)[@backingInt(node)];
@@ -218,25 +239,15 @@ fn isSuperClass(tree: *const Ast, node: es_parser.ast.NodeIndex) bool {
     const token = tree.nodes.items(.main_token)[@backingInt(node)];
     if (token < 2 or tags[token - 1] != .kw_extends) return false;
     var i = token - 2;
-    const starts = tree.tokens.items(.start);
     var depth: usize = 0;
     while (i > 0) : (i -= 1) {
         switch (tags[i]) {
-            .greater_than => depth += bracketsAt(tree.source, starts[i - 1], starts[i]),
-            .less_than => depth -|= bracketsAt(tree.source, starts[i - 1], starts[i]),
+            .greater_than => depth += 1,
+            .less_than => depth -|= 1,
             else => if (depth == 0) break,
         }
     }
     return tags[i] == .kw_class or (i > 0 and tags[i - 1] == .kw_class);
-}
-
-/// The number of brackets a `<` or `>` token stands for. es-parser splits `>>`
-/// by moving the token past the first bracket. `previous` is where the token
-/// before starts.
-fn bracketsAt(source: []const u8, previous: u32, start: u32) usize {
-    var first = start;
-    while (first - 1 > previous and source[first - 1] == source[start]) first -= 1;
-    return start - first + 1;
 }
 
 /// Lists the references of each symbol again, as es-parser's `buildRefRanges` does.

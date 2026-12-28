@@ -236,14 +236,17 @@ pub fn parseSource(
     errdefer tree.deinit(allocator);
     const is_typescript = options.language.isTs();
     if (is_typescript and options.is_module and tree.errors.len > 0 and !hasStrictLiteralError(tree.errors)) {
-        // The parser rewrites some tokens in place, so restore them first.
-        var lexed = try es_parser.Lexer.tokenizeWithOptions(allocator, source, options.language, options.is_module);
-        defer lexed.deinit(allocator);
-        var restored = tokens;
-        for (0..restored.len) |i| restored.set(i, lexed.tokens.get(i));
+        // Angle splitting leaves the lexer tokens intact. TSX can still rewrite
+        // JSX text in place when the AST borrows those tokens.
+        if (options.language == .tsx and !tree.owns_tokens) {
+            var lexed = try es_parser.Lexer.tokenizeWithOptions(allocator, source, options.language, options.is_module);
+            defer lexed.deinit(allocator);
+            var restored = tokens;
+            for (0..restored.len) |i| restored.set(i, lexed.tokens.get(i));
+        }
         var sloppy = options;
         sloppy.is_strict = false;
-        const reparsed = try es_parser.Parser.parseWithOptions(allocator, source, restored, sloppy);
+        const reparsed = try es_parser.Parser.parseWithOptions(allocator, source, tokens, sloppy);
         tree.deinit(allocator);
         tree = reparsed;
     }

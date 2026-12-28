@@ -56,6 +56,7 @@ test {
     _ = @import("module_cache.zig");
     _ = column_index;
     _ = project_graph;
+    _ = parse_to_buffer;
     _ = @import("linter/root.zig");
     _ = @import("cli/file_discovery.zig");
     _ = @import("cli/parallel.zig");
