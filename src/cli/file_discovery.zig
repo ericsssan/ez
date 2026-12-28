@@ -155,13 +155,22 @@ pub const FileDiscovery = struct {
     }
 
     /// Filter discovered files against config include/exclude patterns.
-    pub fn filterByConfig(self: *FileDiscovery, config: *const Config) void {
+    pub fn filterByConfig(self: *FileDiscovery, io: Io, config: *const Config) !void {
         if (!config.hasPatterns()) return;
+
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = cwd_buf[0..try std.process.currentPath(io, &cwd_buf)];
+        const base = config.pattern_base orelse ".";
+        var relative: std.ArrayList(u8) = .empty;
+        defer relative.deinit(self.allocator);
 
         var i: usize = 0;
         while (i < self.files.items.len) {
             const path = self.files.items[i];
-            if (!config.shouldLintFile(path)) {
+            // Use the rebased path only for matching. Keep the original for IO and diagnostics.
+            relative.clearRetainingCapacity();
+            try std.fs.path.relativeAppendPosix(self.allocator, &relative, cwd, base, path);
+            if (!config.shouldLintFile(relative.items)) {
                 self.allocator.free(path);
                 _ = self.files.swapRemove(i);
             } else {

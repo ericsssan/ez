@@ -59,6 +59,8 @@ pub const Config = struct {
     rule_severities: std.StringHashMapUnmanaged(RuleSeverity),
     include_patterns: []const []const u8,
     exclude_patterns: []const []const u8,
+    /// Owned directory of a discovered config. Null means the working directory.
+    pattern_base: ?[]const u8 = null,
     overrides: []const Override,
     rule_severity_table: [rule_count]RuleSeverity,
     /// Per-rule JSON options value. null = no options configured.
@@ -109,6 +111,7 @@ pub const Config = struct {
         if (self.exclude_patterns.len > 0) {
             self.allocator.free(self.exclude_patterns);
         }
+        if (self.pattern_base) |base| self.allocator.free(base);
 
         // Free overrides.
         if (self.overrides.len > 0) {
