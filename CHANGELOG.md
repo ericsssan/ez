@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- When filtering a directory or a list of files, native lint resolves include
+  and exclude patterns in a discovered `ez.config.json` relative to the config
+  directory. With `--config`, the base is the working directory.
 - In native AST mode, `--format=json` escapes filenames and parser messages
   in the parse diagnostics on stdout and writes human-readable diagnostics to
   stderr (#12).

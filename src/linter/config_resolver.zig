@@ -67,7 +67,7 @@ pub const ConfigResolver = struct {
             // Try to read the config file.
             if (Io.Dir.cwd().readFileAlloc(io, candidate, self.allocator, Io.Limit.limited(max_file_size))) |json_source| {
                 defer self.allocator.free(json_source);
-                return self.load(dir, candidate, json_source);
+                return self.load(dir, candidate, json_source, search_dir);
             } else |err| switch (err) {
                 // File doesn't exist — keep walking up.
                 error.FileNotFound, error.NotDir => if (isSymlink(io, candidate)) {
@@ -111,16 +111,20 @@ pub const ConfigResolver = struct {
         };
         defer self.allocator.free(json_source);
 
-        return self.load(config_path, config_path, json_source);
+        // Explicit config patterns are relative to the working directory.
+        return self.load(config_path, config_path, json_source, null);
     }
 
     /// Check and parse the config read from `path`, and cache it under `key`.
-    fn load(self: *ConfigResolver, key: []const u8, path: []const u8, json_source: []const u8) !*const Config {
+    fn load(self: *ConfigResolver, key: []const u8, path: []const u8, json_source: []const u8, pattern_base: ?[]const u8) !*const Config {
         try self.report.setPath(path);
         try config_check.check(self.allocator, json_source, .ez, &self.report);
 
         var config = try parseConfigJson(self.allocator, json_source);
         errdefer config.deinit();
+        if (config.hasPatterns()) {
+            if (pattern_base) |base| config.pattern_base = try self.allocator.dupe(u8, base);
+        }
 
         const heap_config = try self.allocator.create(Config);
         errdefer self.allocator.destroy(heap_config);

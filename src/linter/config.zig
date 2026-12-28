@@ -59,6 +59,8 @@ pub const Config = struct {
     rule_severities: std.StringHashMapUnmanaged(RuleSeverity),
     include_patterns: []const []const u8,
     exclude_patterns: []const []const u8,
+    /// Owned directory of a discovered config. Null means the working directory.
+    pattern_base: ?[]const u8 = null,
     overrides: []const Override,
     rule_severity_table: [rule_count]RuleSeverity,
     /// Per-rule JSON options value. null = no options configured.
@@ -109,6 +111,7 @@ pub const Config = struct {
         if (self.exclude_patterns.len > 0) {
             self.allocator.free(self.exclude_patterns);
         }
+        if (self.pattern_base) |base| self.allocator.free(base);
 
         // Free overrides.
         if (self.overrides.len > 0) {
@@ -143,9 +146,10 @@ pub const Config = struct {
     ///   - If include_patterns is non-empty, the path must match at least one.
     ///   - If the path matches any exclude_pattern, it is excluded.
     pub fn shouldLintFile(self: *const Config, path: []const u8) bool {
+        // Candidate paths have no leading "./". Treat it as optional in patterns.
         // Check excludes first — an excluded file is always excluded.
         for (self.exclude_patterns) |pat| {
-            if (globMatch(pat, path)) return false;
+            if (globMatch(std.mem.cutPrefix(u8, pat, "./") orelse pat, path)) return false;
         }
 
         // If no include patterns, include everything.
@@ -153,7 +157,7 @@ pub const Config = struct {
 
         // Otherwise, must match at least one include pattern.
         for (self.include_patterns) |pat| {
-            if (globMatch(pat, path)) return true;
+            if (globMatch(std.mem.cutPrefix(u8, pat, "./") orelse pat, path)) return true;
         }
         return false;
     }

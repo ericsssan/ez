@@ -245,7 +245,7 @@ pub fn main(init: std.process.Init) !void {
 
         // Apply config include/exclude filtering.
         if (resolved_config) |cfg| {
-            discovery.filterByConfig(cfg);
+            try discovery.filterByConfig(io, cfg);
         }
 
         discovery.sortFiles();
