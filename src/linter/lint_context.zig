@@ -8860,7 +8860,10 @@ pub const LintContext = struct {
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
             if (self.isDefinedGlobal(name)) continue;
-            if (refs.getKind(ref_id) == .type_read and type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
+            if (refs.getKind(ref_id) == .type_read) {
+                if (type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
+                if (self.signatureTypeSharesParameter(refs.getScope(ref_id), id_node, name)) continue;
+            }
             // CommonJS code runs in a function, which has `arguments`.
             if (self.commonjs and std.mem.eql(u8, name, "arguments")) continue;
             // Skip `typeof X` shapes when default option is in effect.
@@ -8877,6 +8880,82 @@ pub const LintContext = struct {
                 .{ .key = "name", .val = name },
             });
         }
+    }
+
+    /// TypeScript-ESLint merges a direct body alias and a same-named parameter
+    /// into one variable. Its parameter definition makes the alias visible
+    /// to type references in direct parameter and return annotations.
+    fn signatureTypeSharesParameter(self: *const LintContext, scope: scope_mod.ScopeId, node: NodeIndex, name: []const u8) bool {
+        const scopes_t = &self.semantic.scopes;
+        var function_scope = scope;
+        while (function_scope != .none) : (function_scope = scopes_t.parent(function_scope)) {
+            switch (scopes_t.kind(function_scope)) {
+                .function, .arrow_function => break,
+                else => {},
+            }
+        }
+        if (function_scope == .none) return false;
+        const function = scopes_t.nodeId(function_scope);
+        const body = self.nodeBodyBlock(function);
+        if (body == .none or self.nodeTag(body) != .block_stmt) return false;
+        if (self.ast.nodeMainToken(node) >= self.ast.nodeMainToken(body)) return false;
+        if (!self.isDirectSignatureAnnotation(node, function)) return false;
+
+        const decoded = self.identifierForDisplay(name);
+        defer if (decoded.storage) |storage| self.allocator.free(storage);
+        const data = self.nodeData(body);
+        const statements = self.extraSlice(.{ .start = @intFromEnum(data.lhs), .end = @intFromEnum(data.rhs) });
+        for (statements) |index| {
+            const statement = NodeIndex.fromInt(index);
+            if (self.nodeTag(statement) != .ts_type_alias_decl) continue;
+            const alias = self.nodeData(statement).rhs;
+            if (alias == .none) continue;
+            const alias_name = self.identifierForDisplay(self.ast.nodeName(alias));
+            defer if (alias_name.storage) |storage| self.allocator.free(storage);
+            if (!std.mem.eql(u8, alias_name.text, decoded.text)) continue;
+
+            const syms = self.symbols();
+            for (syms.list.items(.scope_id), syms.list.items(.binding_kind), syms.list.items(.name)) |binding_scope, kind, symbol_name| {
+                if (binding_scope == function_scope and kind == .parameter and std.mem.eql(u8, symbol_name, decoded.text)) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    fn isDirectSignatureAnnotation(self: *const LintContext, node: NodeIndex, function: NodeIndex) bool {
+        var annotation: NodeIndex = .none;
+        var ancestor = self.parentOf(node);
+        while (ancestor != .none and ancestor != function) : (ancestor = self.parentOf(ancestor)) {
+            switch (self.nodeTag(ancestor)) {
+                .ts_type_annotation => annotation = ancestor,
+                .ts_function_type, .ts_constructor_type, .ts_call_signature, .ts_construct_signature,
+                .ts_method_signature, .ts_index_signature,
+                .ts_as_expr, .ts_satisfies_expr, .ts_type_assertion => return false,
+                else => {},
+            }
+        }
+        if (ancestor != function or annotation == .none) return false;
+
+        var binding = self.parentOf(annotation);
+        if (binding == function) return true; // Return annotation.
+        if (binding == .none) return false;
+        switch (self.nodeTag(binding)) {
+            .identifier, .rest_element => if (self.nodeData(binding).rhs != annotation) return false,
+            // The parser attaches binding-pattern annotations through parent fixups.
+            .object_pattern, .array_pattern => {},
+            else => return false,
+        }
+        var parent = self.parentOf(binding);
+        while (parent != .none and parent != function) : (parent = self.parentOf(parent)) {
+            switch (self.nodeTag(parent)) {
+                .assignment_pattern, .ts_parameter_property => {},
+                else => return false,
+            }
+            if (self.nodeData(parent).lhs != binding) return false;
+            binding = parent;
+        }
+        return parent == function and std.mem.indexOfScalar(u32, self.functionParams(function), @intFromEnum(binding)) != null;
     }
 
     /// True when the given await_expr sits inside the test/update/body of
