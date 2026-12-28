@@ -47,4 +47,15 @@ printf '%s\n' '{"include":["project/src/**"],"exclude":["project/src/generated/*
   > "$TMP/project/explicit.json"
 check "$TMP" 1 --config=project/explicit.json project/
 check "$TMP" 1 --config="$TMP/project/explicit.json" "$TMP/project/"
+
+# A leading ./ works on both include and exclude patterns.
+printf '%s\n' '{"include":["./src/**"],"exclude":["./src/generated/**"],"rules":{"no-debugger":"error"}}' \
+  > "$TMP/project/ez.config.json"
+check "$TMP/project" 1 ./src/
+check "$TMP" 1 project/
+check "$TMP/project" 1 --config=ez.config.json ./src/
+check "$TMP" 0 --config=project/ez.config.json project/
+printf '%s\n' '{"include":["./project/src/**"],"exclude":["./project/src/generated/**"],"rules":{"no-debugger":"error"}}' \
+  > "$TMP/project/explicit.json"
+check "$TMP" 1 --config=project/explicit.json ./project/
 echo 'Native config pattern tests passed'
