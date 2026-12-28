@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Config = @import("config.zig").Config;
 const parseConfigJson = @import("config.zig").parseConfigJson;
+const config_check = @import("config_check.zig");
 
 const config_filename = "ez.config.json";
 const max_file_size = 1 * 1024 * 1024; // 1 MiB
@@ -13,12 +14,16 @@ pub const ConfigResolver = struct {
     /// Maps directory path -> resolved config for files in that directory.
     cache: std.StringHashMapUnmanaged(*const Config),
     default_config: Config,
+    /// Why the last load failed, or what the loaded config asks for that ez
+    /// does not do.
+    report: config_check.Report,
 
     pub fn init(allocator: std.mem.Allocator) ConfigResolver {
         return .{
             .allocator = allocator,
             .cache = .{},
             .default_config = Config.initDefault(allocator),
+            .report = config_check.Report.init(allocator),
         };
     }
 
@@ -35,12 +40,16 @@ pub const ConfigResolver = struct {
             self.allocator.destroy(config_ptr);
         }
         self.cache.deinit(self.allocator);
+        self.report.deinit();
     }
 
     /// Resolve the effective configuration for a given file path.
     /// Walks parent directories looking for `ez.config.json`.
     /// Caches results by directory so repeated lookups are fast.
-    pub fn resolveForFile(self: *ConfigResolver, io: Io, file_path: []const u8) *const Config {
+    ///
+    /// Returns the default config only when there is no config file. A file
+    /// that cannot be read or used is an error, described in `report`.
+    pub fn resolveForFile(self: *ConfigResolver, io: Io, file_path: []const u8) !*const Config {
         const dir = directoryOf(file_path);
 
         // Check cache first.
@@ -52,40 +61,23 @@ pub const ConfigResolver = struct {
         var search_dir = dir;
         while (true) {
             // Build candidate path: search_dir ++ "/" ++ config_filename
-            const candidate = buildConfigPath(self.allocator, search_dir) catch {
-                return &self.default_config;
-            };
+            const candidate = try buildConfigPath(self.allocator, search_dir);
             defer self.allocator.free(candidate);
 
             // Try to read the config file.
             if (Io.Dir.cwd().readFileAlloc(io, candidate, self.allocator, Io.Limit.limited(max_file_size))) |json_source| {
                 defer self.allocator.free(json_source);
-
-                if (parseConfigJson(self.allocator, json_source)) |config| {
-                    // Heap-allocate the config so we can store a stable pointer.
-                    const heap_config = self.allocator.create(Config) catch {
-                        // On allocation failure, fall back to default.
-                        var tmp = config;
-                        tmp.deinit();
-                        return &self.default_config;
-                    };
-                    heap_config.* = config;
-
-                    // Cache for the original directory we were asked about.
-                    const dir_key = self.allocator.dupe(u8, dir) catch {
-                        return &self.default_config;
-                    };
-                    self.cache.put(self.allocator, dir_key, heap_config) catch {
-                        self.allocator.free(dir_key);
-                        return &self.default_config;
-                    };
-
-                    return heap_config;
-                } else |_| {
-                    // Parse failed — treat as if file doesn't exist, keep walking.
-                }
-            } else |_| {
+                return self.load(dir, candidate, json_source);
+            } else |err| switch (err) {
                 // File doesn't exist — keep walking up.
+                error.FileNotFound, error.NotDir => if (isSymlink(io, candidate)) {
+                    try self.report.setPath(candidate);
+                    return self.report.fail("cannot read the file (its link target is missing)", .{});
+                },
+                else => {
+                    try self.report.setPath(candidate);
+                    return self.report.fail("cannot read the file ({s})", .{@errorName(err)});
+                },
             }
 
             // Move to parent directory.
@@ -97,15 +89,6 @@ pub const ConfigResolver = struct {
             search_dir = parent;
         }
 
-        // No config file found anywhere — cache the default for this directory
-        // so we don't re-walk next time.
-        const dir_key = self.allocator.dupe(u8, dir) catch {
-            return &self.default_config;
-        };
-        // Store a pointer to our own default_config (not heap-allocated separately).
-        // We use a sentinel: null pointer check in deinit distinguishes these.
-        // Actually simpler: just don't cache defaults for now, return directly.
-        self.allocator.free(dir_key);
         return &self.default_config;
     }
 
@@ -122,20 +105,28 @@ pub const ConfigResolver = struct {
             config_path,
             self.allocator,
             Io.Limit.limited(max_file_size),
-        ) catch {
-            return error.ConfigFileNotFound;
+        ) catch |err| {
+            try self.report.setPath(config_path);
+            return self.report.fail("cannot read the file ({s})", .{@errorName(err)});
         };
         defer self.allocator.free(json_source);
 
-        var config = parseConfigJson(self.allocator, json_source) catch {
-            return error.InvalidConfig;
-        };
+        return self.load(config_path, config_path, json_source);
+    }
+
+    /// Check and parse the config read from `path`, and cache it under `key`.
+    fn load(self: *ConfigResolver, key: []const u8, path: []const u8, json_source: []const u8) !*const Config {
+        try self.report.setPath(path);
+        try config_check.check(self.allocator, json_source, .ez, &self.report);
+
+        var config = try parseConfigJson(self.allocator, json_source);
         errdefer config.deinit();
 
         const heap_config = try self.allocator.create(Config);
+        errdefer self.allocator.destroy(heap_config);
         heap_config.* = config;
 
-        const cache_key = try self.allocator.dupe(u8, config_path);
+        const cache_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(cache_key);
 
         try self.cache.put(self.allocator, cache_key, heap_config);
@@ -144,6 +135,13 @@ pub const ConfigResolver = struct {
 };
 
 // ── Path helpers ──────────────────────────────────────────────────
+
+/// Whether `path` is itself a symbolic link. Used on a file that was not found,
+/// where it means the link is broken and must not count as no file.
+pub fn isSymlink(io: Io, path: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
+}
 
 /// Extract the directory portion of a file path.
 /// Returns everything up to (but not including) the last '/'.

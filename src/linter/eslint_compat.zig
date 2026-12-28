@@ -36,6 +36,7 @@ pub const eslint_rule_map = std.StaticStringMap([]const u8).initComptime(.{
     .{ "getter-return", "getter-return" },
     .{ "no-async-promise-executor", "no-async-promise-executor" },
     .{ "no-compare-neg-zero", "no-compare-neg-zero" },
+    .{ "no-constant-binary-expression", "no-constant-binary-expression" },
     .{ "no-dupe-class-members", "no-dupe-class-members" },
     .{ "no-dupe-else-if", "no-dupe-else-if" },
     .{ "no-duplicate-case", "no-duplicate-case" },
@@ -134,9 +135,6 @@ pub const eslint_rule_map = std.StaticStringMap([]const u8).initComptime(.{
     .{ "@typescript-eslint/no-unnecessary-type-assertion", "no-unnecessary-type-assertion" },
     .{ "@typescript-eslint/prefer-interface", "prefer-interface" },
     .{ "@typescript-eslint/no-require-imports", "no-require-imports" },
-
-    // ── Common ESLint aliases ────────────────────────────────────
-    .{ "no-constant-binary-expression", "no-constant-condition" },
 });
 
 // ── ESLint Config Parsing ─────────────────────────────────────────
@@ -153,10 +151,15 @@ pub const eslint_rule_map = std.StaticStringMap([]const u8).initComptime(.{
 ///   - An array whose first element is a string or integer severity
 ///     (extra options are ignored)
 ///
-/// Unknown rule names (no mapping in `eslint_rule_map`) are silently
-/// skipped.
+/// Rule names with no mapping in `eslint_rule_map` are skipped here. The CLI
+/// reports them first, with `config_check.zig`.
 pub fn parseEslintConfig(allocator: std.mem.Allocator, json_source: []const u8) !Config {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_source, .{});
+    const json = try normalizeEslintrc(allocator, json_source);
+    defer allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{
+        .duplicate_field_behavior = .use_last,
+        .allocate = .alloc_always,
+    });
     errdefer parsed.deinit();
 
     const root = parsed.value;
@@ -215,27 +218,54 @@ pub fn parseEslintConfig(allocator: std.mem.Allocator, json_source: []const u8) 
 
 // ── Helpers ───────────────────────────────────────────────────────
 
+/// A copy of an `.eslintrc.json` as plain JSON: ESLint allows a byte order mark
+/// and comments. Comments become spaces, so that error positions do not move.
+pub fn normalizeEslintrc(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+    const bom = "\xef\xbb\xbf";
+    const json = try allocator.dupe(u8, if (std.mem.startsWith(u8, source, bom)) source[bom.len..] else source);
+    var i: usize = 0;
+    var in_string = false;
+    while (i < json.len) : (i += 1) {
+        if (in_string) {
+            if (json[i] == '\\') i += 1 else if (json[i] == '"') in_string = false;
+        } else if (json[i] == '"') {
+            in_string = true;
+        } else if (std.mem.startsWith(u8, json[i..], "//")) {
+            const end = std.mem.indexOfAnyPos(u8, json, i, "\r\n") orelse json.len;
+            @memset(json[i..end], ' ');
+            i = end -| 1;
+        } else if (std.mem.startsWith(u8, json[i..], "/*")) {
+            // An unclosed comment stays, and is a syntax error.
+            const end = (std.mem.indexOfPos(u8, json, i + 2, "*/") orelse break) + 2;
+            for (json[i..end]) |*byte| {
+                if (byte.* != '\n') byte.* = ' ';
+            }
+            i = end - 1;
+        }
+    }
+    return json;
+}
+
 /// Extract a `RuleSeverity` from an ESLint rule value.
 ///
 /// Handles all three ESLint formats:
-///   - String: `"off"` / `"warn"` / `"error"`
-///   - Integer: `0` / `1` / `2`
-///   - Array: first element is a string or integer severity
-fn parseSeverityValue(value: std.json.Value) ?RuleSeverity {
-    switch (value) {
-        .string => |s| return RuleSeverity.fromString(s),
-        .integer => |n| return severityFromInt(n),
-        .array => |arr| {
-            if (arr.items.len == 0) return null;
-            const first = arr.items[0];
-            switch (first) {
-                .string => |s| return RuleSeverity.fromString(s),
-                .integer => |n| return severityFromInt(n),
-                else => return null,
-            }
-        },
-        else => return null,
-    }
+///   - String: `"off"` / `"warn"` / `"error"`, in any case
+///   - Number: `0` / `1` / `2`
+///   - Array: first element is a string or number severity
+pub fn parseSeverityValue(value: std.json.Value) ?RuleSeverity {
+    return switch (value) {
+        .string => |s| severityFromString(s),
+        .integer => |n| severityFromInt(n),
+        .float => |n| if (n == 0 or n == 1 or n == 2) severityFromInt(@intFromFloat(n)) else null,
+        .array => |arr| if (arr.items.len > 0 and arr.items[0] != .array) parseSeverityValue(arr.items[0]) else null,
+        else => null,
+    };
+}
+
+fn severityFromString(s: []const u8) ?RuleSeverity {
+    var buffer: [8]u8 = undefined;
+    if (s.len > buffer.len) return null;
+    return RuleSeverity.fromString(std.ascii.lowerString(&buffer, s));
 }
 
 /// Map an ESLint numeric severity (0/1/2) to a `RuleSeverity`.
@@ -270,10 +300,9 @@ test "eslint rule map" {
         eslint_rule_map.get("@typescript-eslint/no-explicit-any").?,
     );
 
-    // Alias
-    try expect(eslint_rule_map.get("no-constant-binary-expression") != null);
+    // Has its own native rule
     try std.testing.expectEqualStrings(
-        "no-constant-condition",
+        "no-constant-binary-expression",
         eslint_rule_map.get("no-constant-binary-expression").?,
     );
 
@@ -437,4 +466,21 @@ test "parseEslintConfig unknown rules skipped" {
     const debugger_sev = config.rule_severities.get("no-debugger");
     try std.testing.expect(debugger_sev != null);
     try std.testing.expect(debugger_sev.? == .warning);
+}
+
+test "parseEslintConfig comments, casing, numbers and duplicate keys" {
+    const json = "\xef\xbb\xbf// c\n{\"rules\": {/* c */ \"no-debugger\": \"ERROR\", \"eqeqeq\": 2.0,\n" ++
+        "\"no-var\": 2, \"no-var\": \"Off\"}}";
+    var config = try parseEslintConfig(std.testing.allocator, json);
+    defer config.deinit();
+
+    try std.testing.expect(config.rule_severities.get("no-debugger").? == .@"error");
+    try std.testing.expect(config.rule_severities.get("eqeqeq").? == .@"error");
+    try std.testing.expect(config.rule_severities.get("no-var").? == .off);
+}
+
+test "normalizeEslintrc keeps comment markers inside strings" {
+    const json = try normalizeEslintrc(std.testing.allocator, "{\"a\\\"//\":\"/*\"}//x\n/*y\n*/");
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings("{\"a\\\"//\":\"/*\"}   \n   \n  ", json);
 }

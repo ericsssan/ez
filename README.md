@@ -197,8 +197,25 @@ bad configs, unknown configured rules, and invalid rule severities. Other
 commands retain exit 1 for usage errors. Literal missing paths fail; unmatched
 glob patterns currently select no files and succeed without diagnostics. The native `--lint` CLI exits 0 for clean or warning-only results,
 1 for lint errors, and 2 for invalid input (unknown rules, missing paths,
-unreadable or invalid explicit configs, and missing flag arguments).
+unreadable or invalid configs, and missing flag arguments).
 `--config` cannot be combined with `--rule` or `--no-config`.
+
+The native CLI does not skip a config, or a rule or preset in it, that it cannot
+use. It exits 2, naming the file and the reason, when a config file
+(`ez.config.json`, `.eslintrc.json` with `--eslint-compat`, or the `--config`
+file) cannot be read or is not valid JSON, when a setting that ez reads has the
+wrong shape or an invalid severity, and when a rule or category name is mistyped.
+For presets, that means an `eslint:` name other than `eslint:recommended` and
+`eslint:all`, or, in `ez.config.json`, a name close to `recommended` or `strict`,
+or `all` in another case or with one character added. A rule or preset that ez has
+no native version of is a warning, and the run continues without it. ez knows the
+rule names of ESLint, typescript-eslint, unicorn and promise, so any other name
+without a plugin prefix is mistyped. It cannot check names with another plugin's
+prefix, or of shareable configs, so those are only warned about.
+
+`.eslintrc.json` may have comments and a byte order mark, as in ESLint. Only its
+`extends` and `rules` are applied; `overrides` is warned about. The token and AST
+dumps do not check rule, preset or category names.
 
 `bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current
 directory, or uses the file given with `--config`. A config file that fails to

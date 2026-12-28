@@ -169,25 +169,38 @@ pub fn main(init: std.process.Init) !void {
 
         if (!no_config and rule_filter == null) {
             if (config_path) |cp| {
-                resolved_config = config_resolver.resolveFromPath(io, cp) catch |err| {
-                    std.debug.print("ez: cannot load config '{s}': {}\n", .{ cp, err });
-                    std.process.exit(2);
-                };
+                resolved_config = config_resolver.resolveFromPath(io, cp) catch |err|
+                    exitOnConfigError(&config_resolver.report, err);
             } else if (eslint_compat_mode) {
                 if (Io.Dir.cwd().readFileAlloc(io, ".eslintrc.json", allocator, Io.Limit.limited(1 * 1024 * 1024))) |content| {
                     defer allocator.free(content);
-                    if (eslint_compat.parseEslintConfig(allocator, content)) |cfg| {
-                        const heap_cfg = try allocator.create(Config);
-                        heap_cfg.* = cfg;
-                        resolved_config = heap_cfg;
-                    } else |_| {}
-                } else |_| {}
+                    const report = &config_resolver.report;
+                    try report.setPath(".eslintrc.json");
+                    config_check.check(allocator, content, .eslintrc, report) catch |err|
+                        exitOnConfigError(report, err);
+                    const heap_cfg = try allocator.create(Config);
+                    heap_cfg.* = try eslint_compat.parseEslintConfig(allocator, content);
+                    resolved_config = heap_cfg;
+                } else |err| switch (err) {
+                    error.FileNotFound => if (linter_root.config_resolver.isSymlink(io, ".eslintrc.json")) {
+                        std.debug.print("ez: cannot load config '.eslintrc.json': cannot read the file (its link target is missing)\n", .{});
+                        std.process.exit(2);
+                    },
+                    else => {
+                        std.debug.print("ez: cannot load config '.eslintrc.json': {s}\n", .{@errorName(err)});
+                        std.process.exit(2);
+                    },
+                }
             } else {
                 // Auto-detect ez.config.json from first file path
                 const paths_for_resolve = file_paths.items;
                 if (paths_for_resolve.len > 0) {
-                    resolved_config = config_resolver.resolveForFile(io, paths_for_resolve[0]);
+                    resolved_config = config_resolver.resolveForFile(io, paths_for_resolve[0]) catch |err|
+                        exitOnConfigError(&config_resolver.report, err);
                 }
+            }
+            for (config_resolver.report.warnings.items) |warning| {
+                std.debug.print("ez: warning: {s}: {s}\n", .{ config_resolver.report.path, warning });
             }
         }
 
@@ -313,13 +326,11 @@ pub fn main(init: std.process.Init) !void {
 
     var resolver = ConfigResolver.init(allocator);
     defer resolver.deinit();
+    resolver.report.lint = false;
     const config = if (no_config) null else if (config_path) |cp|
-        resolver.resolveFromPath(io, cp) catch |err| {
-            std.debug.print("ez: cannot load config '{s}': {}\n", .{ cp, err });
-            std.process.exit(2);
-        }
+        resolver.resolveFromPath(io, cp) catch |err| exitOnConfigError(&resolver.report, err)
     else
-        resolver.resolveForFile(io, file_path);
+        resolver.resolveForFile(io, file_path) catch |err| exitOnConfigError(&resolver.report, err);
     const parse_options = parseOptionsForFile(file_path, if (config) |cfg| cfg.language_options else null, experimental_decorators);
 
     // ── Dump tokens mode ─────────────────────────────────────
@@ -367,6 +378,13 @@ pub fn main(init: std.process.Init) !void {
         }
         try stdout.flush();
     }
+}
+
+/// A config that cannot be used ends the run, so that it never passes with
+/// rules other than the ones asked for.
+fn exitOnConfigError(report: *const config_check.Report, err: anyerror) noreturn {
+    std.debug.print("ez: cannot load config '{s}': {s}\n", .{ report.path, report.failure orelse @errorName(err) });
+    std.process.exit(2);
 }
 
 // ── Parse-error output ───────────────────────────────────────────
@@ -517,6 +535,7 @@ const Config = linter_root.config.Config;
 const ConfigResolver = linter_root.config_resolver.ConfigResolver;
 const InlineDisables = linter_root.inline_disable.InlineDisables;
 const eslint_compat = linter_root.eslint_compat;
+const config_check = linter_root.config_check;
 
 const usage_text =
     \\Usage: ez [options] <file|directory>...

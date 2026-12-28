@@ -6,6 +6,7 @@ pub const linter = @import("linter.zig");
 pub const rules = @import("native/registry.zig");
 
 pub const config = @import("config.zig");
+pub const config_check = @import("config_check.zig");
 pub const config_resolver = @import("config_resolver.zig");
 pub const eslint_compat = @import("eslint_compat.zig");
 pub const inline_disable = @import("inline_disable.zig");
@@ -16,6 +17,7 @@ test {
     _ = @import("linter.zig");
     _ = @import("native/registry.zig");
     _ = @import("config.zig");
+    _ = @import("config_check.zig");
     _ = @import("config_resolver.zig");
     _ = @import("eslint_compat.zig");
     _ = @import("inline_disable.zig");
