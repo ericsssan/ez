@@ -211,14 +211,6 @@ check 2 "$TMP/found/"
 grep -q "unknown rule 'no-debuger'" "$TMP/output"
 # The AST dump runs no rules, so it does not check their names.
 run_e2e "$BIN" --dump-ast "$TMP/found/a.js" > "$TMP/output" 2>&1
-# The folder itself is searched, with or without a trailing slash.
-check 2 "$TMP/found"
-grep -q "unknown rule 'no-debuger'" "$TMP/output"
-# A relative path finds a config above the current folder.
-printf '{"rules":{"no-debugger":"error"}}' > "$TMP/found/ez.config.json"
-mkdir "$TMP/found/sub"
-printf 'debugger;\n' > "$TMP/found/sub/b.js"
-(cd "$TMP/found/sub" && check 1 b.js && check 1 .)
 # A broken link is not the same as no config.
 rm "$TMP/found/ez.config.json"
 ln -s missing.json "$TMP/found/ez.config.json"
@@ -232,6 +224,13 @@ rm "$TMP/found/ez.config.json"
 mkdir "$TMP/found/ez.config.json"
 check 2 "$TMP/found/a.js"
 grep -q 'cannot read the file' "$TMP/output"
+# A config above the current folder, or in a folder named without a slash, is not
+# searched for, so its include patterns cannot leave a run with nothing to lint.
+mkdir -p "$TMP/proj/src"
+printf '{"include":["src/**"]}' > "$TMP/proj/ez.config.json"
+printf 'interface A {}\nexport type B = A;\n' > "$TMP/proj/src/a.ts"
+(cd "$TMP/proj/src" && check 1 . && grep -q 'error(no-empty-interface)' "$TMP/output")
+(cd "$TMP" && check 1 proj && grep -q 'error(no-empty-interface)' "$TMP/output")
 # .eslintrc.json is read from the current folder.
 (
   cd "$TMP/compat"

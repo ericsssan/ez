@@ -161,7 +161,9 @@ fn isEzPreset(name: []const u8) bool {
 }
 
 /// Shareable configs are npm packages with any name, so only a name that is
-/// close to one of ez's presets, or an unknown `eslint:` name, is a typo.
+/// close to one of ez's presets, or an unknown `eslint:` name, is a typo. `all`
+/// is so short that other names, such as `ali`, are one edit away, so only
+/// another case of it or a longer word counts.
 fn checkPreset(name: []const u8, format: Format, report: *Report) !void {
     if (format == .ez and isEzPreset(name)) return;
     const recommended = std.mem.eql(u8, name, "eslint:recommended");
@@ -169,8 +171,8 @@ fn checkPreset(name: []const u8, format: Format, report: *Report) !void {
     const mistyped = if (std.mem.startsWith(u8, name, "eslint:"))
         !recommended and !std.mem.eql(u8, name, "eslint:all")
     else
-        format == .ez and (isClose(name, "recommended", 2) or isClose(name, "all", 1) or
-            isClose(name, "strict", 1));
+        format == .ez and (isClose(name, "recommended", 2) or isClose(name, "strict", 1) or
+            std.ascii.eqlIgnoreCase(name, "all") or (name.len > "all".len and isClose(name, "all", 1)));
     if (mistyped) return report.fail("unknown preset '{s}' in \"extends\"", .{name});
     try report.warn("ez does not apply the preset '{s}'", .{name});
 }
@@ -259,7 +261,9 @@ fn checkRuleName(name: []const u8, enabled: bool, format: Format, report: *Repor
         }
         // The rules of other plugins are not known, so a typo cannot be told apart.
         if (is_typescript and !upstream.typescript.has(rule)) return report.fail("unknown rule '{s}'", .{name});
-    } else if (!upstream.eslint.has(name) and !upstream.typescript.has(name)) {
+    } else if (!upstream.eslint.has(name) and !upstream.typescript.has(name) and
+        !upstream.unicorn.has(name) and !upstream.promise.has(name))
+    {
         return report.fail("unknown rule '{s}'", .{name});
     }
     if (enabled) try report.warn("rule '{s}' has no native version in ez and does not run", .{name});
@@ -322,6 +326,12 @@ test "ESLint entries without a native version are warnings" {
     , .eslintrc, 2);
 }
 
+test "unicorn and promise rules without a native version are warnings" {
+    for ([_]Format{ .ez, .eslintrc }) |format| {
+        try expectWarnings("{\"rules\":{\"prefer-at\":2,\"always-return\":2,\"regex-shorthand\":2}}", format, 3);
+    }
+}
+
 test "rules of the compat map without a native version are warnings" {
     try expectWarnings(
         \\{"rules":{"no-unreachable":2,"no-unused-vars":2,"getter-return":2,"no-dupe-else-if":2,
@@ -338,8 +348,8 @@ test "presets of shareable configs are warnings" {
     for ([_]Format{ .ez, .eslintrc }) |format| {
         try expectWarnings(
             \\{"extends":["prettier","airbnb","next/core-web-vitals","standard","xo","alloy",
-            \\  "eslint-config-google","plugin:react/recommended","eslint:all"]}
-        , format, 9);
+            \\  "eslint-config-google","plugin:react/recommended","eslint:all","ali","al"]}
+        , format, 11);
         try expectWarnings("{\"extends\":\"prettier\"}", format, 1);
     }
     try expectWarnings("{\"extends\":\"recommended\"}", .ez, 1);
@@ -356,7 +366,7 @@ test "mistyped presets are failures" {
             try std.testing.expectError(error.InvalidConfig, check(std.testing.allocator, source, format, &report));
         }
     }
-    for ([_][]const u8{ "recomended", "Recommended", "al", "stict" }) |name| {
+    for ([_][]const u8{ "recomended", "Recommended", "All", "alll", "stict" }) |name| {
         var report = Report.init(std.testing.allocator);
         defer report.deinit();
         try std.testing.expectError(error.InvalidConfig, checkPreset(name, .ez, &report));

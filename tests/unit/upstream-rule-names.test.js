@@ -1,5 +1,6 @@
 // src/linter/upstream_rules.zig decides whether a config names a real rule or a
-// typo, so every rule of the installed ESLint and typescript-eslint must be in it.
+// typo, so every rule of the installed ESLint and of the plugins it lists must be
+// in it.
 const { test, expect } = require("bun:test");
 const fs = require("fs");
 const path = require("path");
@@ -25,3 +26,13 @@ test("lists every typescript-eslint rule", () => {
   const installed = Object.keys(load("@typescript-eslint/eslint-plugin").rules);
   expect(installed.filter(name => !names.has(name))).toEqual([]);
 });
+
+for (const plugin of ["unicorn", "promise"]) {
+  test(`lists every ${plugin} rule`, () => {
+    const names = listed(plugin);
+    const loaded = load(`eslint-plugin-${plugin}`);
+    const installed = Object.keys((loaded.default ?? loaded).rules);
+    expect(installed.length).toBeGreaterThan(0);
+    expect(installed.filter(name => !names.has(name))).toEqual([]);
+  });
+}

@@ -206,11 +206,12 @@ use. It exits 2, naming the file and the reason, when a config file
 file) cannot be read or is not valid JSON, when a setting that ez reads has the
 wrong shape or an invalid severity, and when a rule or category name is mistyped.
 For presets, that means an `eslint:` name other than `eslint:recommended` and
-`eslint:all`, or, in `ez.config.json`, a name close to `recommended`, `all` or
-`strict`. A rule or preset that ez has no native version of is a warning, and the
-run continues without it. ez knows the rule names of ESLint and
-typescript-eslint; it cannot check names from other plugins or shareable configs,
-so those are only warned about.
+`eslint:all`, or, in `ez.config.json`, a name close to `recommended` or `strict`,
+or `all` in another case or with one character added. A rule or preset that ez has
+no native version of is a warning, and the run continues without it. ez knows the
+rule names of ESLint, typescript-eslint, unicorn and promise, so any other name
+without a plugin prefix is mistyped. It cannot check names with another plugin's
+prefix, or of shareable configs, so those are only warned about.
 
 `.eslintrc.json` may have comments and a byte order mark, as in ESLint. Only its
 `extends` and `rules` are applied; `overrides` is warned about. The token and AST
