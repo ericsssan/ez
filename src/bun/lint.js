@@ -256,6 +256,11 @@ function applyFixIterative(initialSource, initialDiags, file, lintText) {
   };
 }
 
+function reportFileError(file, error) {
+  const message = error?.message || String(error);
+  process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(message)}\n`);
+}
+
 // ── Per-file fix-or-print orchestrator ──────────────────────────
 //
 // Given one file's initial diagnostics, either run the iterative fix
@@ -272,9 +277,15 @@ function processFileResult(file, diags, args, sink, lintText) {
   let fixPasses = 0;
 
   if (args.fix || args.fixDryRun) {
-    const initialSource = fs.readFileSync(file, "utf8");
-    const { fixedSource, finalDiags, totalApplied, passes } =
-      applyFixIterative(initialSource, diags, file, lintText);
+    let result;
+    try {
+      const initialSource = fs.readFileSync(file, "utf8");
+      result = applyFixIterative(initialSource, diags, file, lintText);
+    } catch (e) {
+      reportFileError(file, e);
+      return { totalDiagsPrinted, errorsPrinted: 1, fixedThisFile, fixPasses };
+    }
+    const { fixedSource, finalDiags, totalApplied, passes } = result;
     fixPasses = passes;
     if (fixedSource !== null) {
       if (args.fix) {
@@ -533,7 +544,7 @@ class WorkerPool {
       try {
         diags = lintFile(file);
       } catch (e) {
-        process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(e.message)}\n`);
+        reportFileError(file, e);
         totalErrors++;
         continue;
       }
@@ -604,7 +615,7 @@ class WorkerPool {
       const tReady = performance.now();
       let diags;
       try { diags = lintFile(file); }
-      catch (e) { process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(e.message)}\n`); process.exit(1); }
+      catch (e) { reportFileError(file, e); process.exit(1); }
       const r = processFileResult(file, diags, args, line => process.stdout.write(line + "\n"), lintTextSync);
       totalDiags = r.totalDiagsPrinted;
       totalErrors = r.errorsPrinted;
@@ -639,7 +650,7 @@ class WorkerPool {
       for (const d of r.diagnostics) allDiags.push(d);
     }
     if (workerErr) {
-      process.stderr.write(`ezlint: ${escapeHumanOutput(file)}: ${escapeHumanOutput(workerErr)}\n`);
+      reportFileError(file, workerErr);
       process.exit(1);
     }
     allDiags.sort((a, b) => (a.line - b.line) || (a.column - b.column));
@@ -676,7 +687,7 @@ class WorkerPool {
 
   for (const r of results) {
     if (r.error) {
-      process.stderr.write(`ezlint: ${r.file}: ${r.error}\n`);
+      reportFileError(r.file, r.error);
       totalErrors++;
       continue;
     }
