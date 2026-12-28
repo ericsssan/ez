@@ -61,6 +61,7 @@ bash "$SCRIPT_DIR/lint_exit.sh"
 bash "$SCRIPT_DIR/commonjs_return.sh"
 bash "$SCRIPT_DIR/commonjs_globals.sh"
 bash "$SCRIPT_DIR/source_type.sh"
+bash "$SCRIPT_DIR/async_type_references.sh"
 bash "$SCRIPT_DIR/unused_exports.sh"
 bash "$SCRIPT_DIR/columns.sh"
 
