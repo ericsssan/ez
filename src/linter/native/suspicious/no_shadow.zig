@@ -3,6 +3,7 @@ const ColumnIndex = @import("../../../column_index.zig").ColumnIndex;
 const ast = @import("es_parser").ast;
 const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
+const Span = @import("es_parser").span.Span;
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
 const symbol_mod = @import("es_parser").symbol;
@@ -27,10 +28,11 @@ const Messages = enum {
     noShadowGlobal,
 };
 
-fn isTypeBinding(kind: BindingKind) bool {
+/// Whether a declaration also creates a value, not only a type.
+fn isValueBinding(kind: BindingKind) bool {
     return switch (kind) {
-        .type_import_binding, .type_decl, .interface_decl, .namespace_decl, .type_param => true,
-        else => false,
+        .type_decl, .interface_decl, .type_param => false,
+        else => true,
     };
 }
 
@@ -38,23 +40,167 @@ fn skipKind(kind: BindingKind) bool {
     return kind == .implicit_global;
 }
 
-/// A named class can bind its own name inside the class and in the enclosing scope.
-fn isSameClassBinding(
-    ctx: *const LintContext,
-    inner_decl: NodeIndex,
-    inner_kind: BindingKind,
-    outer_decl: NodeIndex,
-    outer_kind: BindingKind,
-) bool {
-    if (inner_kind != .class_decl and inner_kind != .class_expr_name) return false;
-    if (outer_kind != .class_decl and outer_kind != .class_expr_name) return false;
-    if (outer_decl == .none) return false;
-    const class = ctx.parentOf(inner_decl);
-    if (class == .none or class != ctx.parentOf(outer_decl)) return false;
-    return switch (ctx.ast.nodeTag(class)) {
-        .class_decl, .class_expr => true,
-        else => false,
+/// One name declared in one scope. ESLint checks it once, whatever the number
+/// of declarations.
+const Variable = struct {
+    first: SymbolId,
+    is_value: bool = false,
+    /// A declaration belongs to a signature without a body.
+    is_signature: bool = false,
+    /// A declaration has the `declare` modifier.
+    is_declared: bool = false,
+};
+
+const Key = struct { scope: ScopeId, name: []const u8 };
+
+const KeyContext = struct {
+    pub fn hash(_: KeyContext, key: Key) u64 {
+        return std.hash.Wyhash.hash(@intFromEnum(key.scope), key.name);
+    }
+    pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+        return a.scope == b.scope and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
+const Variables = std.HashMapUnmanaged(Key, Variable, KeyContext, std.hash_map.default_max_load_percentage);
+
+/// True when `block` is the body of `declare global { }` or of a `global { }`
+/// statement. The parser leaves both as a plain block and drops the keywords,
+/// so `global` must be followed by the block and belong to no other code.
+fn isGlobalAugmentationBlock(ctx: *const LintContext, block: NodeIndex) bool {
+    const brace = ctx.ast.nodeMainToken(block);
+    if (brace == 0 or !std.mem.eql(u8, ctx.ast.tokenText(brace - 1), "global")) return false;
+    const keyword = brace - 1;
+    if (keyword > 0 and std.mem.eql(u8, ctx.ast.tokenText(keyword - 1), "declare")) return true;
+
+    // Without `declare`, the block has to be a statement of its own, not the
+    // body of a function or namespace whose header ends in `global`.
+    const parent = ctx.parentOf(block);
+    if (parent == .none) return false;
+    const data = ctx.ast.nodeData(parent);
+    const range: ast.SubRange = switch (ctx.ast.nodeTag(parent)) {
+        .root, .block_stmt, .static_block => .{ .start = @intFromEnum(data.lhs), .end = @intFromEnum(data.rhs) },
+        .switch_case, .switch_default => ctx.ast.extraData(ast.SubRange, @intFromEnum(data.rhs)),
+        else => return false,
     };
+    // Nor may the statement before it end in `global`, as `return global` does.
+    var previous: NodeIndex = .none;
+    for (ctx.ast.extra_data[range.start..range.end]) |raw| {
+        const statement: NodeIndex = @enumFromInt(raw);
+        if (statement == block) break;
+        previous = statement;
+    }
+    return previous == .none or ctx.nodeSpan(previous).end <= ctx.ast.tokenStart(keyword);
+}
+
+fn isInGlobalAugmentation(ctx: *const LintContext, node: NodeIndex) bool {
+    if (!ctx.isTypeScript()) return false;
+    var cur = node;
+    while (cur != .none) : (cur = ctx.parentOf(cur)) {
+        if (ctx.ast.nodeTag(cur) == .block_stmt and isGlobalAugmentationBlock(ctx, cur)) return true;
+    }
+    return false;
+}
+
+/// `Foo` in `namespace Foo.Bar { }`, which declares no variable in ESLint.
+fn isDottedNamespaceName(ctx: *const LintContext, kind: BindingKind, decl: NodeIndex) bool {
+    if (kind != .namespace_decl) return false;
+    const parent = ctx.parentOf(decl);
+    return parent != .none and ctx.ast.nodeTag(parent) == .member_expr;
+}
+
+/// A parameter of, or the name of, a function that has no body.
+fn isSignatureBinding(ctx: *const LintContext, scopes: anytype, kind: BindingKind, scope: ScopeId, decl: NodeIndex) bool {
+    switch (kind) {
+        .parameter => {
+            const node = scopes.nodeId(scope);
+            if (node == .none) return false;
+            return switch (ctx.ast.nodeTag(node)) {
+                .ts_function_type, .ts_constructor_type, .ts_declare_function,
+                .ts_method_signature, .ts_call_signature, .ts_construct_signature,
+                => true,
+                .method_def, .computed_method_def, .constructor_def,
+                .getter_def, .setter_def, .computed_getter_def, .computed_setter_def,
+                => ctx.ast.extraData(ast.MethodData, @intFromEnum(ctx.ast.nodeData(node).rhs)).body == .none,
+                else => false,
+            };
+        },
+        .function_decl, .function_decl_annex_b => {
+            const parent = ctx.parentOf(decl);
+            return parent != .none and ctx.ast.nodeTag(parent) == .ts_declare_function;
+        },
+        else => return false,
+    }
+}
+
+/// Whether the declaration that binds `decl` is written with `declare`.
+fn hasDeclareModifier(ctx: *const LintContext, kind: BindingKind, decl: NodeIndex) bool {
+    switch (kind) {
+        .@"var", .let, .@"const", .class_decl, .enum_decl, .namespace_decl => {},
+        else => return false,
+    }
+    var cur = decl;
+    while (cur != .none) : (cur = ctx.parentOf(cur)) {
+        switch (ctx.ast.nodeTag(cur)) {
+            .var_decl, .let_decl, .const_decl, .class_decl, .ts_enum_decl, .ts_namespace_decl, .ts_module_decl => break,
+            else => {},
+        }
+    }
+    if (cur == .none) return false;
+    var token = ctx.ast.nodeMainToken(cur);
+    while (true) {
+        const text = ctx.ast.tokenText(token);
+        if (std.mem.eql(u8, text, "declare")) return true;
+        if (token == 0) return false;
+        const previous = ctx.ast.tokenText(token - 1);
+        if (!std.mem.eql(u8, previous, "declare") and !std.mem.eql(u8, previous, "const") and
+            !std.mem.eql(u8, previous, "abstract")) return false;
+        token -= 1;
+    }
+}
+
+/// The span of the declared name. An enum's declaration node is the whole enum.
+fn nameSpan(ctx: *const LintContext, decl: NodeIndex) Span {
+    if (ctx.ast.nodeTag(decl) != .ts_enum_decl) return ctx.nodeSpan(decl);
+    const token = ctx.ast.extraData(ast.EnumData, @intFromEnum(ctx.ast.nodeData(decl).lhs)).name;
+    const start = ctx.ast.tokenStart(token);
+    return .{ .start = start, .end = start + @as(u32, @intCast(ctx.ast.tokenText(token).len)) };
+}
+
+/// `import type x from "m"`, `import type * as x from "m"`, `import { type x }`
+/// or `import type x = require("m")`.
+fn isTypeImport(ctx: *const LintContext, kind: BindingKind, decl: NodeIndex) bool {
+    if (kind == .type_import_binding) return true;
+    if (kind != .import_binding) return false;
+    const token = ctx.ast.nodeMainToken(decl);
+    var before = token;
+    if (before >= 2 and std.mem.eql(u8, ctx.ast.tokenText(before - 1), "as") and
+        std.mem.eql(u8, ctx.ast.tokenText(before - 2), "*")) before -= 2;
+    return before >= 2 and std.mem.eql(u8, ctx.ast.tokenText(before - 1), "type") and
+        std.mem.eql(u8, ctx.ast.tokenText(before - 2), "import");
+}
+
+/// ESLint `isExternalDeclarationMerging`: `declare module "m"` may redeclare a
+/// name imported as a type from "m".
+fn isExternalDeclarationMerging(ctx: *const LintContext, outer_kind: BindingKind, outer_decl: NodeIndex, inner_decl: NodeIndex) bool {
+    if (!isTypeImport(ctx, outer_kind, outer_decl)) return false;
+    var import = outer_decl;
+    while (import != .none and ctx.ast.nodeTag(import) != .import_decl) import = ctx.parentOf(import);
+    if (import == .none) return false;
+    var module = ctx.parentOf(inner_decl);
+    while (module != .none) : (module = ctx.parentOf(module)) {
+        const tag = ctx.ast.nodeTag(module);
+        if (tag == .ts_module_decl or tag == .ts_namespace_decl) break;
+    }
+    if (module == .none) return false;
+    const source = ctx.ast.extraData(ast.ImportData, @intFromEnum(ctx.ast.nodeData(import).lhs)).source;
+    const name = ctx.ast.nodeData(module).lhs;
+    if (source == .none or name == .none) return false;
+    return std.mem.eql(
+        u8,
+        std.mem.trim(u8, ctx.ast.tokenText(ctx.ast.nodeMainToken(source)), "\"'"),
+        std.mem.trim(u8, ctx.ast.tokenText(ctx.ast.nodeMainToken(name)), "\"'"),
+    );
 }
 
 /// Returns true when `tag` is a function EXPRESSION node (not a declaration).
@@ -266,39 +412,6 @@ fn isTypeHoisted(kind: BindingKind) bool {
     return kind == .type_decl or kind == .interface_decl;
 }
 
-/// Returns true when `inner_scope` is inside a TS type-level scope:
-/// ts_function_type, ts_constructor_type, ts_declare_function, ts_interface,
-/// ts_method_signature, ts_call_signature, ts_construct_signature.
-/// Used for `ignoreFunctionTypeParameterNameValueShadow`.
-fn isInTypeLevelFunctionScope(ctx: *const LintContext, scopes: anytype, inner_scope: ScopeId) bool {
-    // Walk up scope chain looking for the enclosing function scope node.
-    var s = inner_scope;
-    var limit: u32 = 16;
-    while (s.isValid() and limit > 0) : (limit -= 1) {
-        const k = scopes.kind(s);
-        if (k == .function or k == .arrow_function) {
-            const sn = scopes.nodeId(s);
-            if (sn != .none) {
-                return isTypeLevelFunctionNode(ctx.ast.nodeTag(sn));
-            }
-            return false;
-        }
-        if (k == .module or k == .global) return false;
-        s = scopes.parent(s);
-    }
-    return false;
-}
-
-fn isTypeLevelFunctionNode(tag: Node.Tag) bool {
-    return switch (tag) {
-        .ts_function_type, .ts_constructor_type, .ts_declare_function,
-        .ts_interface_decl, .ts_method_signature, .ts_call_signature,
-        .ts_construct_signature,
-        => true,
-        else => false,
-    };
-}
-
 pub fn runOnSymbols(ctx: *const LintContext) void {
     const syms = ctx.symbols();
     const scopes = ctx.scopes();
@@ -316,6 +429,34 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         std.mem.eql(u8, hoist_str, "functions-and-types");
 
     const sym_count = syms.count();
+
+    // Every declared name by scope. A function expression's name is kept apart:
+    // ESLint puts it in a scope of its own, outside the function's scope.
+    var variables: Variables = .empty;
+    defer variables.deinit(ctx.allocator);
+    var expr_names: Variables = .empty;
+    defer expr_names.deinit(ctx.allocator);
+
+    var id: u32 = 0;
+    while (id < sym_count) : (id += 1) {
+        const symbol = SymbolId.fromInt(id);
+        const kind = syms.getBindingKind(symbol);
+        if (skipKind(kind) or syms.isImplicitGlobal(symbol)) continue;
+        const scope = syms.getScope(symbol);
+        const decl = syms.getDeclNode(symbol);
+        if (!scope.isValid() or decl == .none) continue;
+        if (isDottedNamespaceName(ctx, kind, decl) or isInGlobalAugmentation(ctx, decl)) continue;
+
+        const map = if (kind == .fn_expr_name) &expr_names else &variables;
+        const entry = map.getOrPut(ctx.allocator, .{ .scope = scope, .name = syms.getName(symbol) }) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{ .first = symbol };
+        const variable = entry.value_ptr;
+        if (nameSpan(ctx, decl).start < nameSpan(ctx, syms.getDeclNode(variable.first)).start) variable.first = symbol;
+        variable.is_value = variable.is_value or isValueBinding(kind);
+        variable.is_signature = variable.is_signature or isSignatureBinding(ctx, scopes, kind, scope, decl);
+        variable.is_declared = variable.is_declared or (ctx.language == .dts and hasDeclareModifier(ctx, kind, decl));
+    }
+
     var inner_id: u32 = 0;
     while (inner_id < sym_count) : (inner_id += 1) {
         const inner = SymbolId.fromInt(inner_id);
@@ -328,37 +469,13 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         if (!inner_scope.isValid()) continue;
 
         const inner_scope_kind = scopes.kind(inner_scope);
-        if (inner_scope_kind == .global or inner_scope_kind == .module) {
-            if (!builtin_globals) continue;
-            if (ctx.language == .dts) continue;
-        }
+        if ((inner_scope_kind == .global or inner_scope_kind == .module) and !builtin_globals) continue;
 
-        // Skip declarations inside TS namespace/module bodies.
-        {
-            var ns_scope = inner_scope;
-            var in_ts_ambient_ns = false;
-            while (ns_scope.isValid()) : (ns_scope = scopes.parent(ns_scope)) {
-                const ns_nid = scopes.nodeId(ns_scope);
-                if (ns_nid != .none) {
-                    const ns_tag = ctx.nodeTag(ns_nid);
-                    if (ns_tag == .ts_namespace_decl or ns_tag == .ts_module_decl) {
-                        in_ts_ambient_ns = true;
-                        break;
-                    }
-                    const block_parent = ctx.parentOf(ns_nid);
-                    if (block_parent != .none) {
-                        const bp_tag = ctx.nodeTag(block_parent);
-                        if (bp_tag == .ts_namespace_decl or bp_tag == .ts_module_decl) {
-                            in_ts_ambient_ns = true;
-                            break;
-                        }
-                    }
-                }
-                const sk = scopes.kind(ns_scope);
-                if (sk == .global or sk == .module) break;
-            }
-            if (in_ts_ambient_ns) continue;
-        }
+        // A class declaration's name is bound again inside the class.
+        const inner_scope_node = scopes.nodeId(inner_scope);
+        if (inner_kind == .class_decl and inner_scope_node != .none and
+            ctx.ast.nodeTag(inner_scope_node) == .class_decl and
+            ctx.parentOf(syms.getDeclNode(inner)) == inner_scope_node) continue;
 
         const inner_name = syms.getName(inner);
         if (inner_name.len == 0) continue;
@@ -367,42 +484,37 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
 
         const inner_decl = syms.getDeclNode(inner);
         if (inner_decl == .none) continue;
-        const inner_start = ctx.nodeSpan(inner_decl).start;
 
-        // Walk ancestor scopes looking for a symbol with the same name.
-        var outer_scope_id = scopes.parent(inner_scope);
-        var found_outer: ?SymbolId = null;
-        var outer_is_global = false;
+        const own_map = if (inner_kind == .fn_expr_name) &expr_names else &variables;
+        const inner_variable = own_map.get(.{ .scope = inner_scope, .name = inner_name }) orelse continue;
+        if (inner_variable.first != inner or inner_variable.is_declared) continue;
+        const inner_span = nameSpan(ctx, inner_decl);
+        const inner_start = inner_span.start;
 
-        while (outer_scope_id.isValid()) : (outer_scope_id = scopes.parent(outer_scope_id)) {
-            var j: u32 = 0;
-            while (j < sym_count) : (j += 1) {
-                const candidate = SymbolId.fromInt(j);
-                if (syms.getScope(candidate) != outer_scope_id) continue;
-                if (syms.isImplicitGlobal(candidate)) {
-                    if (!builtin_globals) continue;
-                    if (std.mem.eql(u8, syms.getName(candidate), inner_name)) {
-                        found_outer = candidate;
-                        outer_is_global = true;
-                        break;
-                    }
-                    continue;
-                }
-                const candidate_kind = syms.getBindingKind(candidate);
-                if (candidate_kind == .implicit_global) continue;
-                if (std.mem.eql(u8, syms.getName(candidate), inner_name)) {
-                    found_outer = candidate;
-                    outer_is_global = false;
+        // Walk outwards looking for the same name.
+        var found: ?Variable = null;
+        var scope_id = inner_scope;
+        while (scope_id.isValid()) : (scope_id = scopes.parent(scope_id)) {
+            const key = Key{ .scope = scope_id, .name = inner_name };
+            if (scope_id != inner_scope) {
+                if (variables.get(key)) |variable| {
+                    found = variable;
                     break;
                 }
             }
-            if (found_outer != null) break;
+            if (expr_names.get(key)) |variable| {
+                if (variable.first != inner) {
+                    found = variable;
+                    break;
+                }
+            }
         }
 
-        // For MODULE-scope inner declarations with builtinGlobals:true, also check
-        // implicit globals. Global-scope declarations in script mode do NOT shadow
-        // builtins (they co-exist in the global object), so we only handle module scope.
-        if (found_outer == null and builtin_globals and inner_scope_kind == .module) {
+        var found_outer: ?SymbolId = if (found) |variable| variable.first else null;
+        var outer_is_global = false;
+
+        // A configured or built-in global, which has no declaration.
+        if (found_outer == null and builtin_globals and inner_scope_kind != .global) {
             var j: u32 = 0;
             while (j < sym_count) : (j += 1) {
                 const candidate = SymbolId.fromInt(j);
@@ -420,43 +532,25 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const outer_decl = syms.getDeclNode(outer);
         if (outer_decl == .none and !outer_is_global) continue;
 
-        // A class's inner and outer bindings do not shadow one another.
-        if (isSameClassBinding(ctx, inner_decl, inner_kind, outer_decl, outer_kind)) continue;
-
         // isFunctionNameInitializerException
         if (isFunctionNameInitException(ctx, syms, inner, inner_kind, outer_decl)) continue;
 
         // ignoreTypeValueShadow
         if (ignore_type_value_shadow) {
-            const inner_is_type = isTypeBinding(inner_kind);
-            const outer_is_type = isTypeBinding(outer_kind);
-            if (inner_is_type != outer_is_type) continue;
+            const outer_is_value = if (found) |variable| !isTypeImport(ctx, outer_kind, outer_decl) and variable.is_value else true;
+            if (inner_variable.is_value != outer_is_value) continue;
         }
 
         // ignoreFunctionTypeParameterNameValueShadow
-        // Skip when the inner binding is a parameter in a TS type-level function
-        // signature (TSFunctionType, TSConstructorType, TSDeclareFunction,
-        // TSCallSignatureDeclaration, TSMethodSignature, TSConstructSignatureDeclaration).
-        if (ignore_fn_type_param and inner_kind == .parameter) {
-            if (isInTypeLevelFunctionScope(ctx, scopes, inner_scope)) continue;
-        }
+        if (ignore_fn_type_param and inner_variable.is_signature) continue;
 
-        // External declaration merging does not apply to declarations in blocks.
-        if (inner_scope_kind != .block and (inner_kind == .namespace_decl or inner_kind == .class_decl or
-            inner_kind == .function_decl or inner_kind == .function_decl_annex_b))
-        {
-            const parent_of_inner = scopes.parent(inner_scope);
-            if (parent_of_inner.isValid()) {
-                const parent_kind = scopes.kind(parent_of_inner);
-                if (parent_kind == .module or parent_kind == .global) continue;
-            }
-        }
+        if (isExternalDeclarationMerging(ctx, outer_kind, outer_decl, inner_decl)) continue;
 
-        // hoist / isInTdz
-        if (!hoist_all and outer_decl != .none) {
-            const outer_start = ctx.nodeSpan(outer_decl).start;
-            if (inner_start < outer_start) {
-                const outer_hoisted = (hoist_fn_decls and isFunctionHoisted(outer_kind)) or
+        // hoist / isInTdz. An overload signature is not a function declaration.
+        if (!hoist_all and !outer_is_global) {
+            if (inner_start < nameSpan(ctx, outer_decl).start) {
+                const outer_hoisted = (hoist_fn_decls and isFunctionHoisted(outer_kind) and
+                    !isSignatureBinding(ctx, scopes, outer_kind, syms.getScope(outer), outer_decl)) or
                     (hoist_types_decls and isTypeHoisted(outer_kind));
                 if (!outer_hoisted) continue;
             }
@@ -470,9 +564,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
 
         // Report.
         if (outer_is_global) {
-            ctx.reportWithMessageIdAndData(inner_decl, "noShadowGlobal", &.{.{ .key = "name", .val = inner_name }});
+            ctx.reportSpanWithMessageIdAndData(inner_span, "noShadowGlobal", &.{.{ .key = "name", .val = inner_name }});
         } else {
-            const start = ctx.nodeSpan(outer_decl).start;
+            const start = nameSpan(ctx, outer_decl).start;
             var local = ColumnIndex.init(ctx.allocator, ctx.ast.source, &.{});
             defer local.deinit();
             const position = (ctx.positions orelse &local).locate(start);
@@ -480,7 +574,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             defer ctx.allocator.free(line_text);
             const column_text = std.fmt.allocPrint(ctx.allocator, "{d}", .{position.column + 1}) catch return;
             defer ctx.allocator.free(column_text);
-            ctx.reportWithMessageIdAndData(inner_decl, "noShadow", &.{
+            ctx.reportSpanWithMessageIdAndData(inner_span, "noShadow", &.{
                 .{ .key = "name", .val = inner_name },
                 .{ .key = "shadowedLine", .val = line_text },
                 .{ .key = "shadowedColumn", .val = column_text },
