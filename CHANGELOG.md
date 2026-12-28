@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- In native AST mode, `--format=json` escapes filenames and parser messages
+  in the parse diagnostics on stdout and writes human-readable diagnostics to
+  stderr (#12).
 - Native `no-undef` recognizes a type alias declared in a function body in
   direct parameter and return type annotations when the alias shares a name
   with one of the function's parameters.

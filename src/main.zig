@@ -366,9 +366,13 @@ pub fn main(init: std.process.Init) !void {
         defer positions.deinit();
 
         if (tree.errors.len > 0) {
+            var stderr_buf: [4096]u8 = undefined;
+            var stderr_writer = Io.File.stderr().writerStreaming(io, &stderr_buf);
+            const diagnostic_writer = if (json_format) &stderr_writer.interface else stdout;
             for (tree.errors) |err| {
-                try writeParseError(&err, &positions, file_path, stdout);
+                try writeParseError(&err, &positions, file_path, diagnostic_writer);
             }
+            if (json_format) try diagnostic_writer.flush();
         }
 
         if (!json_format) {
@@ -404,7 +408,7 @@ fn writeParseError(
     });
 }
 
-/// Write parse errors as a JSON array (the `--json` form of the AST dump).
+/// Write parse errors as a JSON array for `--format=json` in AST mode.
 fn writeParseErrorsJson(
     errors: []const Diagnostic,
     positions: *ColumnIndex,
@@ -415,10 +419,14 @@ fn writeParseErrorsJson(
     for (errors, 0..) |err, i| {
         if (i > 0) try writer.writeAll(",");
         const loc = positions.locate(err.span.start);
-        try writer.print(
-            \\{{"severity":"{s}","message":"{s}","file":"{s}","line":{d},"column":{d},"offset":{d}}}
-        , .{
-            @tagName(err.severity), err.message, file_path, loc.line + 1, loc.column + 1, err.span.start,
+        try writer.writeAll("{\"severity\":");
+        try json_diag.writeString(writer, @tagName(err.severity));
+        try writer.writeAll(",\"message\":");
+        try json_diag.writeString(writer, err.message);
+        try writer.writeAll(",\"file\":");
+        try json_diag.writeString(writer, file_path);
+        try writer.print(",\"line\":{d},\"column\":{d},\"offset\":{d}}}", .{
+            loc.line + 1, loc.column + 1, err.span.start,
         });
     }
     try writer.writeAll("]\n");
