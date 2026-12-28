@@ -8860,7 +8860,10 @@ pub const LintContext = struct {
             if (id_node == .none) continue;
             const name = self.tokenText(self.ast.nodeMainToken(id_node));
             if (self.isDefinedGlobal(name)) continue;
-            if (refs.getKind(ref_id) == .type_read and type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
+            if (refs.getKind(ref_id) == .type_read) {
+                if (type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
+                if (self.signatureTypeSharesParameter(refs.getScope(ref_id), id_node, name)) continue;
+            }
             // CommonJS code runs in a function, which has `arguments`.
             if (self.commonjs and std.mem.eql(u8, name, "arguments")) continue;
             // Skip `typeof X` shapes when default option is in effect.
@@ -8877,6 +8880,45 @@ pub const LintContext = struct {
                 .{ .key = "name", .val = name },
             });
         }
+    }
+
+    /// TypeScript-ESLint merges a direct body alias and a same-named parameter
+    /// into one variable. Its parameter definition makes the alias visible
+    /// to type references in the signature. Keep this exception in no-undef.
+    fn signatureTypeSharesParameter(self: *const LintContext, scope: scope_mod.ScopeId, node: NodeIndex, name: []const u8) bool {
+        const scopes_t = &self.semantic.scopes;
+        var function_scope = scope;
+        while (function_scope != .none) : (function_scope = scopes_t.parent(function_scope)) {
+            switch (scopes_t.kind(function_scope)) {
+                .function, .arrow_function => break,
+                else => {},
+            }
+        }
+        if (function_scope == .none) return false;
+        const body = self.nodeBodyBlock(scopes_t.nodeId(function_scope));
+        if (body == .none or self.nodeTag(body) != .block_stmt) return false;
+        if (self.ast.nodeMainToken(node) >= self.ast.nodeMainToken(body)) return false;
+
+        const decoded = self.identifierForDisplay(name);
+        defer if (decoded.storage) |storage| self.allocator.free(storage);
+        const data = self.nodeData(body);
+        const statements = self.extraSlice(.{ .start = @intFromEnum(data.lhs), .end = @intFromEnum(data.rhs) });
+        for (statements) |index| {
+            const statement = NodeIndex.fromInt(index);
+            if (self.nodeTag(statement) != .ts_type_alias_decl) continue;
+            const alias = self.nodeData(statement).rhs;
+            if (alias == .none) continue;
+            const alias_name = self.identifierForDisplay(self.ast.nodeName(alias));
+            defer if (alias_name.storage) |storage| self.allocator.free(storage);
+            if (!std.mem.eql(u8, alias_name.text, decoded.text)) continue;
+
+            const syms = self.symbols();
+            for (syms.list.items(.scope_id), syms.list.items(.binding_kind), syms.list.items(.name)) |binding_scope, kind, symbol_name| {
+                if (binding_scope == function_scope and kind == .parameter and std.mem.eql(u8, symbol_name, decoded.text)) return true;
+            }
+            return false;
+        }
+        return false;
     }
 
     /// True when the given await_expr sits inside the test/update/body of
