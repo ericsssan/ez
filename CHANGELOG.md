@@ -20,6 +20,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   overloads and other signatures without a body, and declarations in and beside
   namespaces, and reports a name declared twice in a scope once. In `.d.ts`
   files it skips only declarations written with `declare` (#94).
+- `no-shadow` now checks classes, functions and namespaces declared in blocks
+  and functions, and treats a function expression's name as an outer scope of
+  its body.
 - The type checker is updated. A missing member or call signature of a
   primitive gives `any`, as in tsc, only where the source spells the primitive
   out: a literal, a cast to a primitive type, or a variable annotated with

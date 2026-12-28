@@ -64,18 +64,49 @@ const KeyContext = struct {
 
 const Variables = std.HashMapUnmanaged(Key, Variable, KeyContext, std.hash_map.default_max_load_percentage);
 
-/// True inside `declare global { }`. The parser leaves the body as a plain
-/// block, so the block is recognised by the `global` keyword before it.
+/// True when `block` is the body of `declare global { }` or of a `global { }`
+/// statement. The parser leaves both as a plain block and drops the keywords,
+/// so `global` must be followed by the block and belong to no other code.
+fn isGlobalAugmentationBlock(ctx: *const LintContext, block: NodeIndex) bool {
+    const brace = ctx.ast.nodeMainToken(block);
+    if (brace == 0 or !std.mem.eql(u8, ctx.ast.tokenText(brace - 1), "global")) return false;
+    const keyword = brace - 1;
+    if (keyword > 0 and std.mem.eql(u8, ctx.ast.tokenText(keyword - 1), "declare")) return true;
+
+    // Without `declare`, the block has to be a statement of its own, not the
+    // body of a function or namespace whose header ends in `global`.
+    const parent = ctx.parentOf(block);
+    if (parent == .none) return false;
+    const data = ctx.ast.nodeData(parent);
+    const range: ast.SubRange = switch (ctx.ast.nodeTag(parent)) {
+        .root, .block_stmt, .static_block => .{ .start = @intFromEnum(data.lhs), .end = @intFromEnum(data.rhs) },
+        .switch_case, .switch_default => ctx.ast.extraData(ast.SubRange, @intFromEnum(data.rhs)),
+        else => return false,
+    };
+    // Nor may the statement before it end in `global`, as `return global` does.
+    var previous: NodeIndex = .none;
+    for (ctx.ast.extra_data[range.start..range.end]) |raw| {
+        const statement: NodeIndex = @enumFromInt(raw);
+        if (statement == block) break;
+        previous = statement;
+    }
+    return previous == .none or ctx.nodeSpan(previous).end <= ctx.ast.tokenStart(keyword);
+}
+
 fn isInGlobalAugmentation(ctx: *const LintContext, node: NodeIndex) bool {
     if (!ctx.isTypeScript()) return false;
     var cur = node;
     while (cur != .none) : (cur = ctx.parentOf(cur)) {
-        if (ctx.ast.nodeTag(cur) != .block_stmt) continue;
-        const brace = ctx.ast.nodeMainToken(cur);
-        if (brace == 0 or !std.mem.eql(u8, ctx.ast.tokenText(brace - 1), "global")) continue;
-        if (brace == 1 or !std.mem.eql(u8, ctx.ast.tokenText(brace - 2), ".")) return true;
+        if (ctx.ast.nodeTag(cur) == .block_stmt and isGlobalAugmentationBlock(ctx, cur)) return true;
     }
     return false;
+}
+
+/// `Foo` in `namespace Foo.Bar { }`, which declares no variable in ESLint.
+fn isDottedNamespaceName(ctx: *const LintContext, kind: BindingKind, decl: NodeIndex) bool {
+    if (kind != .namespace_decl) return false;
+    const parent = ctx.parentOf(decl);
+    return parent != .none and ctx.ast.nodeTag(parent) == .member_expr;
 }
 
 /// A parameter of, or the name of, a function that has no body.
@@ -136,19 +167,23 @@ fn nameSpan(ctx: *const LintContext, decl: NodeIndex) Span {
     return .{ .start = start, .end = start + @as(u32, @intCast(ctx.ast.tokenText(token).len)) };
 }
 
-/// `import type x from "m"`, `import { type x }` or `import type x = require("m")`.
+/// `import type x from "m"`, `import type * as x from "m"`, `import { type x }`
+/// or `import type x = require("m")`.
 fn isTypeImport(ctx: *const LintContext, kind: BindingKind, decl: NodeIndex) bool {
     if (kind == .type_import_binding) return true;
     if (kind != .import_binding) return false;
     const token = ctx.ast.nodeMainToken(decl);
-    return token >= 2 and std.mem.eql(u8, ctx.ast.tokenText(token - 1), "type") and
-        std.mem.eql(u8, ctx.ast.tokenText(token - 2), "import");
+    var before = token;
+    if (before >= 2 and std.mem.eql(u8, ctx.ast.tokenText(before - 1), "as") and
+        std.mem.eql(u8, ctx.ast.tokenText(before - 2), "*")) before -= 2;
+    return before >= 2 and std.mem.eql(u8, ctx.ast.tokenText(before - 1), "type") and
+        std.mem.eql(u8, ctx.ast.tokenText(before - 2), "import");
 }
 
 /// ESLint `isExternalDeclarationMerging`: `declare module "m"` may redeclare a
 /// name imported as a type from "m".
 fn isExternalDeclarationMerging(ctx: *const LintContext, outer_kind: BindingKind, outer_decl: NodeIndex, inner_decl: NodeIndex) bool {
-    if (outer_kind != .type_import_binding) return false;
+    if (!isTypeImport(ctx, outer_kind, outer_decl)) return false;
     var import = outer_decl;
     while (import != .none and ctx.ast.nodeTag(import) != .import_decl) import = ctx.parentOf(import);
     if (import == .none) return false;
@@ -410,7 +445,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const scope = syms.getScope(symbol);
         const decl = syms.getDeclNode(symbol);
         if (!scope.isValid() or decl == .none) continue;
-        if (isInGlobalAugmentation(ctx, decl)) continue;
+        if (isDottedNamespaceName(ctx, kind, decl) or isInGlobalAugmentation(ctx, decl)) continue;
 
         const map = if (kind == .fn_expr_name) &expr_names else &variables;
         const entry = map.getOrPut(ctx.allocator, .{ .scope = scope, .name = syms.getName(symbol) }) catch return;

@@ -43,8 +43,25 @@ const groups = {
     accepted: ["switch (x) { case 1: class K {} K; }", "switch (x) { case 1: let K; break; case 2: { let k; } }"],
   },
   "declare global": {
-    reported: ["function A() {} function f() { let A; }", "let A; declare module \"m\" { const A: number }"],
+    reported: [
+      "let A; function getGlobal(): typeof global { const A = 1; return global; }",
+      "let A; function f(): global { const A = 1 }",
+      "let A; class C { m(): global { const A = 1 } }",
+      "let A; x?.global\n{ const A = 1 }",
+      "let A; y = z as global\n{ const A = 1 }",
+      "let A; function f() { return global\n{ const A = 1 } }",
+      "let A; let v: typeof global\n{ const A = 1 }",
+      "let A; switch (1) { case 1: x = global\n{ const A = 1 } }",
+      "let A; namespace global { const A = 1 }",
+      "let A; declare module global { const A: number }",
+      "function A() {} function f() { let A; }", "let A; declare module \"m\" { const A: number }",
+    ],
     accepted: [
+      "let A; global { const A: number }",
+      "let A; export declare global { const A: number }",
+      "let A; declare module \"m\" { global { const A: number } }",
+      "let A; x = 1\nglobal { const A: number }",
+      "let A; switch (1) { case 1: global { const A = 1 } }",
       "function A() {} declare global { function A(): void }",
       "import { A } from \"a\"; declare global { function A(): void }",
       "let A; declare global { const A: number }",
@@ -68,16 +85,26 @@ const groups = {
   },
   "namespaces": {
     reported: [
+      "const Foo = 1; function f() { namespace Foo.Bar { const Foo = 2 } }",
       "namespace N {} { class N {} }",
       "namespace A {} function f() { let A; }",
       "let A = 1; { namespace A {} }",
       "let A; namespace N { let A; }",
     ],
-    accepted: ["type A = 1; { namespace A {} }", "namespace A {} { type A = 1 }", "namespace N { let a; } let b;"],
+    accepted: [
+      "const Foo = 1; function f() { namespace Foo.Bar {} }",
+      "namespace Foo {} { namespace Foo.Bar.Baz {} }",
+      "type A = 1; { namespace A {} }", "namespace A {} { type A = 1 }", "namespace N { let a; } let b;",
+    ],
   },
   "type imports": {
-    reported: ["import type { X } from \"m\"; declare module \"other\" { interface X {} }"],
+    reported: [
+      "import type * as X from \"m\"; function f() { type X = 1 }",
+      "import type { X } from \"m\"; declare module \"other\" { interface X {} }",
+    ],
     accepted: [
+      "import type * as X from \"m\"; function f() { const X = 1 }",
+      "import type X from \"m\"; declare module \"m\" { interface X {} }",
       "import type { X } from \"m\"; declare module \"m\" { interface X {} }",
       "import type X = require(\"x\"); function f() { let X; }",
     ],
@@ -109,6 +136,12 @@ test("no-shadow matches ESLint: script files and options", () => {
   expect(compare(overload)).toBe(0);
   expect(compare(overload, { options: { hoist: "all" } })).toBe(1);
   expect(compare("let a; declare function f(a: number): void;", { options: { ignoreFunctionTypeParameterNameValueShadow: false } })).toBe(1);
+});
+
+test("no-shadow matches ESLint: type imports with ignoreTypeValueShadow off", () => {
+  const options = { ignoreTypeValueShadow: false };
+  expect(compare("import type * as X from \"m\"; function f() { const X = 1 }", { options })).toBe(1);
+  expect(compare("import type * as X from \"m\"; declare module \"m\" { interface X {} }", { options })).toBe(0);
 });
 
 test("no-shadow matches ESLint: definition files", () => {
