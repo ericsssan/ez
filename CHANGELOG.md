@@ -16,6 +16,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- TypeScript parses `async` as a named type reference, including nested generic
+  uses such as `Box<async<string>>`.
 - TypeScript AST and lint ranges now end at the closing angle bracket that
   belongs to the node, including nested type arguments, generic decorators,
   and annotations immediately followed by `=`. The AST exposes each consumed
