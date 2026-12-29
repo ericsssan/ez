@@ -171,8 +171,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   `eslint-enable`, `eslint-disable-line`, `eslint-disable-next-line` and
   `/* eslint rule: off */`. Rule options in such a comment are ignored, and
   there is no `noInlineConfig` (#117).
-- In `.tsx`, an `ez-disable` directive written as JSX text, as in
-  `<div>/* ez-disable no-debugger */</div>`, has no effect (#132).
+- In `.tsx`, `ez --lint` still reports `no-debugger` after
+  `<div>/* ez-disable no-debugger */</div>` because the directive appears as
+  JSX text (#132).
 - Rules that keep state per file, including plugin rules and code-path rules
   such as `no-unreachable` and `consistent-return`, no longer reuse the first
   file's state on later files in a multi-file run (#96, #17).
