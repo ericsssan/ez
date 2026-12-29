@@ -1,6 +1,6 @@
 const { test, expect } = require("bun:test");
 const { createRequire } = require("node:module");
-const { lintSourceNative, parseSource } = require("../../js/index.js");
+const { buildNativeConfig, lintSourceNative, parseSource } = require("../../js/index.js");
 
 const req = createRequire(require.resolve("../../js/index.js"));
 const { Linter } = req("eslint");
@@ -42,4 +42,49 @@ test.each([
   expect(native.map(d => [d.ruleName, d.line, d.col + 1, d.endCol + 1, d.data.name])).toEqual(
     eslint.map(d => [d.ruleId, d.line, d.column, d.endColumn, source.slice(d.column - 1, d.endColumn - 1)]),
   );
+});
+
+const libraryTypesAndValues = [
+  "type Async = AsyncIterator<number>;",
+  "type Weak = WeakRef<object>;",
+  "type Unknown = MissingType;",
+  "AsyncIterator;",
+  "WeakRef;",
+  "type Constructor = typeof WeakRef;",
+].join("\n");
+
+test.each([
+  [2019, [["no-undef", 5, 1], ["no-undef", 6, 27]]],
+  [2021, []],
+])("no-undef recognizes TypeScript library types with ecmaVersion %s", (ecmaVersion, valueReports) => {
+  const filename = "fixture.ts";
+  const rules = { "no-undef": "error" };
+  const eslint = new Linter().verify(libraryTypesAndValues, [{
+    files: ["**/*.ts"],
+    languageOptions: { parser, ecmaVersion },
+    rules,
+  }], { filename });
+  const eslintReports = eslint.map(d => [d.ruleId, d.line, d.column]);
+  expect(eslintReports).toEqual([
+    ["no-undef", 3, 16],
+    ["no-undef", 4, 1],
+  ]);
+
+  const config = buildNativeConfig({ rules, languageOptions: { ecmaVersion } });
+  const native = lintSourceNative(libraryTypesAndValues, { filename, config });
+  // The reference parser's default TS library also supplies the WeakRef
+  // runtime value. Ez continues to check value uses against ecmaVersion.
+  expect(native.map(d => [d.ruleName, d.line, d.col + 1])).toEqual([...eslintReports, ...valueReports]);
+});
+
+test("no-undef honors an explicitly disabled TypeScript library global", () => {
+  const config = buildNativeConfig({
+    languageOptions: { globals: { WeakRef: "off" } },
+    rules: { "no-undef": "error" },
+  });
+  const diags = lintSourceNative("type Weak = WeakRef<object>;\nWeakRef;", {
+    filename: "fixture.ts",
+    config,
+  });
+  expect(diags.map(d => [d.ruleName, d.line])).toEqual([["no-undef", 1], ["no-undef", 2]]);
 });

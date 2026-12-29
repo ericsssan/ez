@@ -224,7 +224,9 @@ fn isTypeofOperand(tree: *const Ast, node: es_parser.ast.NodeIndex) bool {
 }
 
 pub fn isLibraryTypeReference(tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) bool {
-    return lib_types.has(name) and !isTypeofOperand(tree, node);
+    // The TypeScript library interface is available independently of the
+    // ECMAScript edition that introduces the WeakRef constructor.
+    return (lib_types.has(name) or std.mem.eql(u8, name, "WeakRef")) and !isTypeofOperand(tree, node);
 }
 
 /// The second `name` in `name: name`.
