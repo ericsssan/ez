@@ -10,9 +10,9 @@ const { Linter } = require("../../js/node_modules/eslint");
 const CLI = path.join(__dirname, "../../zig-out/bin/ez");
 
 // Expects the same "line:column" reports from every native entry point.
-async function expectReports(expected, code, rule, { ecmaVersion, globals, sourceType = "script" } = {}) {
+async function expectReports(expected, code, rule, { ecmaVersion, globals, sourceType = "script", extension = "js" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ez-builtins-"));
-  const file = path.join(dir, "a.js");
+  const file = path.join(dir, `a.${extension}`);
   const languageOptions = {
     sourceType,
     ...(ecmaVersion !== undefined && { ecmaVersion }),
@@ -147,6 +147,50 @@ test("the builtins and globals turned off apply to other rules too", async () =>
   await expectReports(["1:8"], "window.eval(\"x\");", "no-eval", { globals: { window: "readonly" } });
   await expectReports(["1:1"], "Object.assign({}, a);", "prefer-object-spread");
   await expectReports([], "Object.assign({}, a);", "prefer-object-spread", { globals: { Object: "off" } });
+});
+
+const tsParser = require(require.resolve("@typescript-eslint/parser", {
+  paths: [path.resolve(__dirname, "../../js")],
+}));
+
+test.each([
+  ["no-obj-calls", "JSON", "JSON();", 3, "1:1", true],
+  ["no-new-native-nonconstructor", "BigInt", "new BigInt();", 5, "1:5", true],
+  ["symbol-description", "Symbol", "Symbol();", 2015, "1:1", false],
+])("%s preserves TypeScript diagnostics and global overrides", async (rule, name, code, oldEdition, position, libIgnoresOff) => {
+  const cases = [
+    [oldEdition, {}, code, [position], [position]],
+    [oldEdition, { [name]: "readonly" }, code, [position], [position]],
+    [2020, {}, code, [position], [position]],
+    [2020, { [name]: "off" }, code, libIgnoresOff ? [position] : [], []],
+    [2020, { [name]: "readonly" }, `function example(${name}: any) { ${code} }`, [], []],
+  ];
+  if (rule === "no-obj-calls") {
+    cases.push(
+      [5, {}, "Reflect();", ["1:1"], []],
+      [5, { Reflect: "readonly" }, "Reflect();", ["1:1"], ["1:1"]],
+      [3, { globalThis: "readonly" }, "globalThis.JSON();", ["1:1"], ["1:1"]],
+      [3, { globalThis: "readonly", JSON: "off" }, "globalThis.JSON();", ["1:1"], []],
+    );
+  }
+  if (rule === "symbol-description") {
+    cases.push(
+      [5, {}, code, [], [position]],
+      [5, { Symbol: "readonly" }, code, [position], [position]],
+    );
+  }
+  for (const [ecmaVersion, globals, source, eslintReports, nativeReports] of cases) {
+    const reports = eslint.verify(source, {
+      files: ["**/*.ts"],
+      languageOptions: { parser: tsParser, sourceType: "script", ecmaVersion, globals },
+      rules: { [rule]: "error" },
+    }, { filename: "a.ts" });
+    expect(reports.every(report => report.ruleId === rule)).toBe(true);
+    expect(reports.map(report => `${report.line}:${report.column}`)).toEqual(eslintReports);
+    // Preserve the base native behavior where ESLint's TypeScript library
+    // provides a different set of names.
+    await expectReports(nativeReports, source, rule, { ecmaVersion, globals, extension: "ts" });
+  }
 });
 
 test("arguments is defined at the top of a CommonJS file", async () => {

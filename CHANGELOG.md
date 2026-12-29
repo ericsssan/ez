@@ -18,7 +18,7 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 - Native `no-obj-calls`, `no-new-native-nonconstructor`, and
   `symbol-description` follow the configured ECMAScript edition and global
-  overrides when checking builtin names (#154, point four).
+  overrides when checking builtin names in JavaScript (#154, point four).
 - Native `no-undef` recognizes the implicit `arguments` binding in scripts
   with `globalReturn`, including inside nested arrows (#154).
 - Native `no-obj-calls`, `prefer-regex-literals`, and

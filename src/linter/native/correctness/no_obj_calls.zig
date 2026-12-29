@@ -29,14 +29,37 @@ fn containsName(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn isDefinedNonCallableGlobal(name: []const u8, ctx: *const LintContext) bool {
+    if (!containsName(&allNonCallableGlobals, name)) return false;
+    if (!ctx.isTypeScript()) return ctx.isDefinedGlobal(name);
+
+    // Preserve the TypeScript rule's existing edition and override behavior.
+    if (ctx.globalIsOff(name)) return false;
+    const since: u16 = if (std.mem.eql(u8, name, "Atomics"))
+        2017
+    else if (containsName(&.{ "Reflect", "Intl" }, name))
+        2015
+    else
+        return true;
+    return ctx.getEcmaVersion() >= since or ctx.globalIsExplicitlyEnabled(name);
+}
+
 /// A property on a defined global object is independent of a same-named
 /// identifier binding. For example, disabling `JSON` leaves `globalThis.JSON`.
 fn nonCallableGlobalPropertyName(member: NodeIndex, ctx: *const LintContext) ?[]const u8 {
     const obj = ctx.nodeData(member).lhs;
     if (obj == .none or ctx.nodeTag(obj) != .identifier) return null;
-    if (!containsName(&globalObjectNames, ctx.tokenText(ctx.nodeMainToken(obj)))) return null;
-    if (!ctx.isKnownImplicitGlobal(obj)) return null;
+    const object_name = ctx.tokenText(ctx.nodeMainToken(obj));
+    if (!containsName(&globalObjectNames, object_name)) return null;
     const name = ctx.tokenText(ctx.nodeMainToken(member));
+    if (ctx.isTypeScript()) {
+        const is_global_object = if (std.mem.eql(u8, object_name, "globalThis"))
+            ctx.isKnownImplicitGlobal(obj)
+        else
+            !ctx.identifierShadowsBindingOrGlobal(obj);
+        return if (is_global_object and isDefinedNonCallableGlobal(name, ctx)) name else null;
+    }
+    if (!ctx.isKnownImplicitGlobal(obj)) return null;
     return if (containsName(&allNonCallableGlobals, name)) name else null;
 }
 
@@ -51,7 +74,8 @@ fn exprIsNonCallableGlobal(expr: NodeIndex, ctx: *const LintContext) bool {
     switch (ctx.nodeTag(n)) {
         .identifier => {
             const name = ctx.tokenText(ctx.nodeMainToken(n));
-            return containsName(&allNonCallableGlobals, name) and ctx.isKnownImplicitGlobal(n);
+            if (!isDefinedNonCallableGlobal(name, ctx)) return false;
+            return ctx.isGlobalReference(n) or (ctx.isTypeScript() and ctx.nodeRefId(n) == .none);
         },
         .member_expr, .optional_member_expr => return nonCallableGlobalPropertyName(n, ctx) != null,
         .conditional => {
@@ -106,7 +130,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
             }
         }
 
-        if (!containsName(&allNonCallableGlobals, name) or !ctx.isDefinedGlobal(name)) continue;
+        if (!isDefinedNonCallableGlobal(name, ctx)) continue;
         const parent = ctx.parentOfSkipGrouping(ref_identifier);
         const pt = ctx.nodeTag(parent);
         const is_call = (pt == .call_expr or pt == .optional_call_expr or pt == .new_expr) and

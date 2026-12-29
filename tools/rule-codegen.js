@@ -1624,9 +1624,12 @@ function emitUnresolvedGlobalRefHandler(handler, ctx) {
   lines.push(`        var __matches = false;`);
   lines.push(`        for (${namesConst}) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }`);
   lines.push(`        if (!__matches) continue;`);
-  // These rules iterate references of an existing, definition-free global.
+  // Match edition-defined globals in JavaScript. Keep the existing TypeScript
+  // behavior because the parser's library globals do not follow ecmaVersion.
   if (ctx.ruleName === "no-new-native-nonconstructor" || ctx.ruleName === "symbol-description") {
-    lines.push(`        if (!ctx.isDefinedGlobal(__name__)) continue;`);
+    lines.push(`        if (ctx.isTypeScript()) {`);
+    lines.push(`            if (ctx.globalIsOff(__name__)) continue;`);
+    lines.push(`        } else if (!ctx.isDefinedGlobal(__name__)) continue;`);
   } else if (ctx.ruleName !== "no-new-object") {
     // no-new-object still reports a global that is turned off.
     lines.push(`        // Respect ESLint globals:"off" (config + inline /* global X:off */)`);
