@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native `no-obj-calls`, `prefer-regex-literals`, and
+  `prefer-exponentiation-operator` recognize an explicitly enabled `globalThis`
+  before ES2020 and respect disabled globals and local bindings (#154).
 - Native `no-undef` recognizes TypeScript `WeakRef` type references under
   ECMAScript versions earlier than ES2021. Value references still follow
   the configured ECMAScript version (#154).

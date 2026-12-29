@@ -88,12 +88,9 @@ fn isRegExpCallee(callee: NodeIndex, ctx: *const LintContext) bool {
             if (base == .none) return false;
             if (ctx.nodeTag(base) != .identifier) return false;
             const bname = ctx.tokenText(ctx.nodeMainToken(base));
-            // Only globalThis, window, self are standard global object names.
-            if (!std.mem.eql(u8, bname, "globalThis") and
-                !std.mem.eql(u8, bname, "window") and
+            if (std.mem.eql(u8, bname, "globalThis")) return ctx.isKnownImplicitGlobal(base);
+            if (!std.mem.eql(u8, bname, "window") and
                 !std.mem.eql(u8, bname, "self")) return false;
-            // globalThis only introduced in ES2020; skip for older targets.
-            if (std.mem.eql(u8, bname, "globalThis") and ctx.getEcmaVersion() < 2020) return false;
             // The base object must itself not be shadowed by a local.
             if (ctx.identifierShadowsBindingOrGlobal(base)) return false;
             if (ctx.globalIsExplicitlyDisabled(bname)) return false;
@@ -112,10 +109,9 @@ fn isRegExpCallee(callee: NodeIndex, ctx: *const LintContext) bool {
             if (base == .none) return false;
             if (ctx.nodeTag(base) != .identifier) return false;
             const bname = ctx.tokenText(ctx.nodeMainToken(base));
-            if (!std.mem.eql(u8, bname, "globalThis") and
-                !std.mem.eql(u8, bname, "window") and
+            if (std.mem.eql(u8, bname, "globalThis")) return ctx.isKnownImplicitGlobal(base);
+            if (!std.mem.eql(u8, bname, "window") and
                 !std.mem.eql(u8, bname, "self")) return false;
-            if (std.mem.eql(u8, bname, "globalThis") and ctx.getEcmaVersion() < 2020) return false;
             if (ctx.identifierShadowsBindingOrGlobal(base)) return false;
             if (ctx.globalIsExplicitlyDisabled(bname)) return false;
             return true;

@@ -33,7 +33,7 @@ fn stripGrouping(ctx: *const LintContext, node: NodeIndex) NodeIndex {
 
 /// True when `node` (after stripping grouping) is the `Math` global identifier.
 /// Also follows `globalThis.Math` (or `globalThis['Math']`) chains when
-/// `globalThis` itself is the configured global.
+/// `globalThis` is available in the current scope.
 fn isMathGlobal(ctx: *const LintContext, node: NodeIndex) bool {
     const n = stripGrouping(ctx, node);
     if (n == .none) return false;
@@ -61,19 +61,14 @@ fn isMathGlobal(ctx: *const LintContext, node: NodeIndex) bool {
     return false;
 }
 
-/// True when `node` is the `globalThis` global identifier.  `globalThis`
-/// was added in ES2020 — earlier ecmaVersions don't recognise it as a
-/// global, so ESLint's ReferenceTracker won't follow it.
+/// True when `node` refers to the built-in or explicitly enabled `globalThis`.
 fn isGlobalThisRef(ctx: *const LintContext, node: NodeIndex) bool {
     const n = stripGrouping(ctx, node);
     if (n == .none) return false;
     if (ctx.ast.nodeTag(n) != .identifier) return false;
     const name = ctx.tokenText(ctx.ast.nodeMainToken(n));
     if (!std.mem.eql(u8, name, "globalThis")) return false;
-    if (ctx.globalIsExplicitlyDisabled("globalThis")) return false;
-    // globalThis is a built-in global only from ES2020 onward.
-    if (ctx.getEcmaVersion() < 2020) return false;
-    return ctx.isGlobalReference(n);
+    return ctx.isKnownImplicitGlobal(n);
 }
 
 /// True when `callee` (after stripping grouping) is `Math.pow` in any of its
