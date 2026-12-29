@@ -16,6 +16,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native lint handles core and TypeScript extension rule names independently
+  in ESLint source directives when both names are configured in comments (#132).
 - When filtering a directory or a list of files, native lint resolves include
   and exclude patterns in a discovered `ez.config.json` relative to the config
   directory. With `--config`, the base is the working directory.
