@@ -8850,6 +8850,12 @@ pub const LintContext = struct {
         // Honor the rule's `typeof: true` option at runtime — when set,
         // typeof's operand also gets flagged.
         const consider_typeof = self.getOptionBool("typeof", consider_typeof_default);
+        // With globalReturn, the parser adds a function scope for the Program
+        // immediately below the global scope.
+        const scopes_t = self.scopes();
+        const program_scope = scope_mod.ScopeId.fromInt(1);
+        const has_wrapper = scopes_t.len() > 1 and
+            scopes_t.kind(program_scope) == .function and scopes_t.nodeId(program_scope) == .root;
         const refs = self.semantic.references;
         var r: u32 = 0;
         const count = refs.count();
@@ -8864,8 +8870,12 @@ pub const LintContext = struct {
                 if (type_refs.isLibraryTypeReference(self.ast, id_node, name) and !self.globalIsOff(name)) continue;
                 if (self.signatureTypeSharesParameter(refs.getScope(ref_id), id_node, name)) continue;
             }
-            // CommonJS code runs in a function, which has `arguments`.
-            if (self.commonjs and std.mem.eql(u8, name, "arguments")) continue;
+            // The wrapper supplies `arguments`, including inside nested arrows.
+            if (self.commonjs or has_wrapper) {
+                const decoded = self.identifierForDisplay(name);
+                defer if (decoded.storage) |storage| self.allocator.free(storage);
+                if (std.mem.eql(u8, decoded.text, "arguments")) continue;
+            }
             // Skip `typeof X` shapes when default option is in effect.
             // Walk up through grouping_expr wrappers so `typeof (a)` still
             // hits the typeof_expr.

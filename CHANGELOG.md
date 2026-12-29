@@ -16,6 +16,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native `no-undef` recognizes the implicit `arguments` binding in scripts
+  with `globalReturn`, including inside nested arrows (#154).
 - Native `no-obj-calls`, `prefer-regex-literals`, and
   `prefer-exponentiation-operator` recognize an explicitly enabled `globalThis`
   before ES2020 and respect disabled globals and local bindings (#154).
