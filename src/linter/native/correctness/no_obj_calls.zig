@@ -47,16 +47,11 @@ fn isNonCallableGlobal(name: []const u8, ctx: *const LintContext) bool {
 }
 
 /// True for `globalThis`, `window`, `self`, `global` identifiers that are the
-/// global object (not locally shadowed). `globalThis` requires ES2020+.
+/// global object (not locally shadowed).
 fn isGlobalObjectRef(node: NodeIndex, ctx: *const LintContext) bool {
     if (ctx.nodeTag(node) != .identifier) return false;
     const name = ctx.tokenText(ctx.nodeMainToken(node));
-    if (std.mem.eql(u8, name, "globalThis")) {
-        if (ctx.getEcmaVersion() < 2020) return false;
-        if (ctx.identifierShadowsBindingOrGlobal(node)) return false;
-        if (ctx.globalIsExplicitlyDisabled("globalThis")) return false;
-        return true;
-    }
+    if (std.mem.eql(u8, name, "globalThis")) return ctx.isKnownImplicitGlobal(node);
     if (!std.mem.eql(u8, name, "window") and
         !std.mem.eql(u8, name, "self") and
         !std.mem.eql(u8, name, "global")) return false;

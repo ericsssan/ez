@@ -84,6 +84,20 @@ test("globalThis is a global from ES2020 in every entry point", async () => {
   await expectReports([], "globalThis.alert(1);", "no-alert", { ecmaVersion: 2019 });
 });
 
+test.each([
+  ["no-obj-calls", "globalThis.JSON();", ["1:1"]],
+  ["prefer-regex-literals", 'new globalThis.RegExp("a");\nnew globalThis["RegExp"]("a");', ["1:1", "2:1"]],
+  ["prefer-exponentiation-operator", 'globalThis.Math.pow(2, 3);\nglobalThis["Math"].pow(2, 3);', ["1:1", "2:1"]],
+])("%s follows globalThis availability and lexical scope", async (rule, code, reports) => {
+  const configured = { ecmaVersion: 2019, globals: { globalThis: "readonly" } };
+  await expectReports([], code, rule, { ecmaVersion: 2019 });
+  await expectReports(reports, code, rule, configured);
+  await expectReports(reports, code, rule, { ecmaVersion: 2020 });
+  await expectReports([], code, rule, { ecmaVersion: 2020, globals: { globalThis: "off" } });
+  await expectReports([], `function example(globalThis) {\n${code}\n}`, rule, configured);
+  await expectReports([], `let globalThis;\n${code}`, rule, { ecmaVersion: 2020 });
+});
+
 test("the builtins and globals turned off apply to other rules too", async () => {
   await expectReports(["1:12"], "globalThis.eval(\"x\");", "no-eval");
   await expectReports([], "window.eval(\"x\");", "no-eval");
