@@ -700,9 +700,10 @@ pub fn filterByInlineDisables(
 
     for (diagnostics) |diag| {
         const rn = if (diag.rule_index < rule_names.len) rule_names[diag.rule_index] else "";
-        if (!disables.isSuppressed(diag.span.start, rn)) {
+        const override = disables.severityAt(diag.span.start, rn);
+        if (override != .off) {
             var kept = diag;
-            if (disables.configuredSeverity(rn)) |severity| {
+            if (override) |severity| {
                 kept.severity = if (severity == .warn) .warning else .@"error";
             }
             try filtered.append(allocator, kept);

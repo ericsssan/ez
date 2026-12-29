@@ -1,5 +1,6 @@
 const std = @import("std");
 const Ast = @import("es_parser").ast.Ast;
+const upstream_rules = @import("upstream_rules.zig");
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -18,9 +19,10 @@ pub const DisableDirective = struct {
     pub const Kind = enum {
         ez_disable, // ez-disable — from the start of its line onward
         ez_enable,
+        ez_line,
         eslint_disable, // /* eslint-disable */ — from the comment onward
         eslint_enable,
-        lines, // the one line named by a *-next-line or eslint-disable-line comment
+        eslint_line,
         config, // /* eslint rule: off */ — the whole file
     };
 };
@@ -182,6 +184,43 @@ pub const InlineDisables = struct {
 
     /// Whether a diagnostic starting at byte `offset` for `rule_name` is suppressed.
     pub fn isSuppressed(self: *const InlineDisables, offset: u32, rule_name: []const u8) bool {
+        return self.severityAt(offset, rule_name) == .off;
+    }
+
+    /// The severity after source directives. Null keeps the diagnostic's
+    /// original severity. The first configuration comment for each ID wins.
+    pub fn severityAt(self: *const InlineDisables, offset: u32, rule_name: []const u8) ?Severity {
+        var first: ?Severity = null;
+        var core: ?Severity = null;
+        var plugin: ?DisableDirective = null;
+        for (self.directives) |d| {
+            if (d.kind != .config) continue;
+            const id = d.rule_name.?;
+            const bare = std.mem.eql(u8, id, rule_name);
+            if (!bare and !matchesAlias(id, rule_name)) continue;
+            if (first == null) first = d.severity;
+            if (bare) {
+                if (core == null) core = d.severity;
+            } else if (plugin == null) {
+                plugin = d;
+            }
+        }
+
+        // Both upstream IDs can configure the same native rule. Evaluate
+        // ESLint disables against each ID and keep the strongest surviving
+        // severity on the native diagnostic.
+        if (core != null and plugin != null and upstream_rules.eslint.has(rule_name)) {
+            const extension = plugin.?;
+            const base = if (self.isDisabled(offset, rule_name, rule_name)) .off else core.?;
+            const extended = if (self.isDisabled(offset, rule_name, extension.rule_name)) .off else extension.severity;
+            return if (@backingInt(base) >= @backingInt(extended)) base else extended;
+        }
+
+        if (self.isDisabled(offset, rule_name, null)) return .off;
+        return first;
+    }
+
+    fn isDisabled(self: *const InlineDisables, offset: u32, rule_name: []const u8, eslint_id: ?[]const u8) bool {
         // The ez and ESLint ranges are separate: `ez-enable` does not undo
         // `eslint-disable`, nor the other way round.
         var ez = false;
@@ -189,28 +228,26 @@ pub const InlineDisables = struct {
         var lines = false;
         for (self.directives) |d| {
             if (d.kind == .config or d.from > offset) continue;
-            if (d.rule_name) |id| if (!matchesRule(id, rule_name)) continue;
+            if (d.rule_name) |id| {
+                const exact = switch (d.kind) {
+                    .eslint_disable, .eslint_enable, .eslint_line => eslint_id,
+                    else => null,
+                };
+                if (exact) |name| {
+                    if (!std.mem.eql(u8, id, name)) continue;
+                } else if (!std.mem.eql(u8, id, rule_name) and !matchesAlias(id, rule_name)) continue;
+            }
 
             switch (d.kind) {
                 .ez_disable => ez = true,
                 .ez_enable => ez = false,
                 .eslint_disable => eslint = true,
                 .eslint_enable => eslint = false,
-                .lines => lines = lines or offset <= d.to,
+                .ez_line, .eslint_line => lines = lines or offset <= d.to,
                 .config => unreachable,
             }
         }
-        if (ez or eslint or lines) return true;
-        return self.configuredSeverity(rule_name) == .off;
-    }
-
-    /// The severity set for `rule_name` by an `eslint` comment. As in ESLint,
-    /// only the first comment that configures a rule counts.
-    pub fn configuredSeverity(self: *const InlineDisables, rule_name: []const u8) ?Severity {
-        for (self.directives) |d| {
-            if (d.kind == .config and matchesRule(d.rule_name.?, rule_name)) return d.severity;
-        }
-        return null;
+        return ez or eslint or lines;
     }
 };
 
@@ -363,8 +400,7 @@ const plugin_rules = std.StaticStringMap([]const u8).initComptime(blk: {
     break :blk entries;
 });
 
-fn matchesRule(id: []const u8, rule_name: []const u8) bool {
-    if (std.mem.eql(u8, id, rule_name)) return true;
+fn matchesAlias(id: []const u8, rule_name: []const u8) bool {
     if (!std.mem.endsWith(u8, id, rule_name) or id.len <= rule_name.len) return false;
     const plugin = plugin_rules.get(rule_name) orelse return false;
     return id[id.len - rule_name.len - 1] == '/' and
@@ -461,7 +497,7 @@ fn addComment(
         if (after == source.len) return;
         const from = after + terminatorLen(source[after..]);
         try addRules(allocator, directives, rest, .{
-            .kind = .lines,
+            .kind = .eslint_line,
             .rule_name = null,
             .from = @intCast(from),
             .to = @intCast(lines.target.at(source, from).end),
@@ -470,7 +506,7 @@ fn addComment(
         const line = lines.comment.at(source, start);
         if (line.end < end) return; // ESLint rejects one that spans lines
         try addRules(allocator, directives, rest, .{
-            .kind = .lines,
+            .kind = .eslint_line,
             .rule_name = null,
             .from = @intCast(line.start),
             .to = @intCast(line.end),
@@ -802,7 +838,7 @@ fn addEzDirective(
     }
     try directives.append(allocator, .{
         .kind = switch (which) {
-            0 => .lines,
+            0 => .ez_line,
             1 => .ez_disable,
             else => .ez_enable,
         },
@@ -1010,7 +1046,7 @@ test "parse disable-next-line" {
     defer disables.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), disables.directives.len);
-    try std.testing.expectEqual(DisableDirective.Kind.lines, disables.directives[0].kind);
+    try std.testing.expectEqual(DisableDirective.Kind.ez_line, disables.directives[0].kind);
     try std.testing.expectEqualStrings("no-unused-vars", disables.directives[0].rule_name.?);
     try std.testing.expectEqual(at(source, 2), disables.directives[0].from);
 }
