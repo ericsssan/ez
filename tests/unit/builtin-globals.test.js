@@ -6,6 +6,7 @@ const os = require("os");
 const path = require("path");
 const ez = require(path.join(__dirname, "../../js/index.js"));
 const api = require(path.join(__dirname, "../../js/api.js"));
+const { Linter } = require("../../js/node_modules/eslint");
 const CLI = path.join(__dirname, "../../zig-out/bin/ez");
 
 // Expects the same "line:column" reports from every native entry point.
@@ -23,19 +24,21 @@ async function expectReports(expected, code, rule, { ecmaVersion, globals, sourc
   fs.writeFileSync(path.join(dir, "ez.json"), JSON.stringify({ rules, languageOptions }));
   const native = diags => diags.map(d => `${d.line}:${d.col + 1}`);
   const js = diags => diags.map(d => `${d.line}:${d.column}`);
+  const byPosition = (a, b) => a.localeCompare(b, "en", { numeric: true });
   try {
     const cli = spawnSync(CLI, ["--lint", `--config=${path.join(dir, "ez.json")}`, file], { encoding: "utf8" });
     const apiConfig = { rules, languageOptions, noConfigLookup: true };
     const linted = await api.lint(file, apiConfig);
     const actual = {
       cli: [...`${cli.stdout}${cli.stderr}`.matchAll(/:(\d+:\d+): \w+\((.+)\)$/gm)]
-        .filter(m => m[2] === rule).map(m => m[1]).sort((a, b) => parseInt(a) - parseInt(b)),
+        .filter(m => m[2] === rule).map(m => m[1]),
       lintSourceNative: native(ez.lintSourceNative(code, options)),
       parseAndLintSource: native(ez.parseAndLintSource(code, options).diags),
       parseAndLintNative: native(ez.parseAndLintNative(file, options).diags),
       lintSource: js(await api.lintSource(code, { ...apiConfig, filename: file })),
       lint: js(linted.flatMap(r => r.diagnostics)),
     };
+    for (const reports of Object.values(actual)) reports.sort(byPosition);
     expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map(k => [k, expected])));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -96,6 +99,46 @@ test.each([
   await expectReports([], code, rule, { ecmaVersion: 2020, globals: { globalThis: "off" } });
   await expectReports([], `function example(globalThis) {\n${code}\n}`, rule, configured);
   await expectReports([], `let globalThis;\n${code}`, rule, { ecmaVersion: 2020 });
+});
+
+const eslint = new Linter();
+
+test.each([
+  [
+    "no-obj-calls",
+    ["Math();", "JSON();", "Intl();", "Reflect();", "Atomics();", "globalThis.JSON();", "window.Math();"].join("\n"),
+    ["Math", "JSON", "Intl", "Reflect", "Atomics", "globalThis", "window"],
+  ],
+  ["no-new-native-nonconstructor", "new Symbol();\nnew BigInt();", ["Symbol", "BigInt"]],
+  ["symbol-description", 'Symbol();\nSymbol("name");', ["Symbol"]],
+])("%s matches ESLint's global availability", async (rule, source, names) => {
+  const globalsWith = setting => Object.fromEntries(names.map(name => [name, setting]));
+  const enabled = globalsWith("readonly");
+  const cases = [
+    [3, {}, source],
+    [5, {}, source],
+    [2015, {}, source],
+    [2020, {}, source],
+    [3, enabled, source],
+    [2020, globalsWith("off"), source],
+    [2020, enabled, `function example(${names.join(", ")}) {\n${source}\n}`],
+  ];
+  if (rule === "no-obj-calls") {
+    cases.push(
+      [3, { globalThis: "readonly", window: "readonly" }, source],
+      [2020, { JSON: "off" }, source],
+      [2015, {}, "const alias = JSON;\nalias();"],
+      [2015, { JSON: "off" }, "const alias = JSON;\nalias();"],
+    );
+  }
+  for (const [ecmaVersion, globals, code] of cases) {
+    const reports = eslint.verify(code, {
+      languageOptions: { sourceType: "script", ecmaVersion, globals },
+      rules: { [rule]: "error" },
+    });
+    expect(reports.every(report => report.ruleId === rule)).toBe(true);
+    await expectReports(reports.map(report => `${report.line}:${report.column}`), code, rule, { ecmaVersion, globals });
+  }
 });
 
 test("the builtins and globals turned off apply to other rules too", async () => {
