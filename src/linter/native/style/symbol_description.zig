@@ -59,8 +59,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         var __matches = false;
         for (__Symbol_names__) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }
         if (!__matches) continue;
-        // Respect ESLint globals:"off" (config + inline /* global X:off */)
-        if (ctx.globalIsOff(__name__)) continue;
+        if (ctx.isTypeScript()) {
+            if (ctx.globalIsOff(__name__)) continue;
+        } else if (!ctx.isDefinedGlobal(__name__)) continue;
         if ((blk: { const __t = ctx.nodeTag(ctx.parentOf(__ref_identifier__)); break :blk (__t == .call_expr or __t == .optional_call_expr); } and (ctx.nodeData(ctx.parentOf(__ref_identifier__)).lhs == __ref_identifier__))) {
             if (nodeArgsLenZero(ctx, ctx.parentOf(__ref_identifier__))) {
                 ctx.reportWithMessageId(ctx.parentOf(__ref_identifier__), "expected");

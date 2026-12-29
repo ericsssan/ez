@@ -51,8 +51,9 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         var __matches = false;
         for (nonConstructorGlobalFunctionNames) |__n| { if (std.mem.eql(u8, __name__, __n)) { __matches = true; break; } }
         if (!__matches) continue;
-        // Respect ESLint globals:"off" (config + inline /* global X:off */)
-        if (ctx.globalIsOff(__name__)) continue;
+        if (ctx.isTypeScript()) {
+            if (ctx.globalIsOff(__name__)) continue;
+        } else if (!ctx.isDefinedGlobal(__name__)) continue;
         if (((ctx.nodeTag(ctx.parentOf(__ref_identifier__)) == .new_expr) and (ctx.nodeData(ctx.parentOf(__ref_identifier__)).lhs == __ref_identifier__))) {
             ctx.reportWithMessageIdAndData(__ref_identifier__, "noNewNonconstructor", &[_]@import("../../lint_context.zig").MessageDataEntry{ .{ .key = "name", .val = __name__ } });
         }
