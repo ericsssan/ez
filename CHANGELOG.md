@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native `no-undef` recognizes TypeScript `WeakRef` type references under
+  ECMAScript versions earlier than ES2021. Value references still follow
+  the configured ECMAScript version (#154).
 - Native lint handles core and TypeScript extension rule names independently
   in ESLint source directives when both names are configured in comments (#132).
 - When filtering a directory or a list of files, native lint resolves include

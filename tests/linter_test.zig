@@ -1559,6 +1559,32 @@ test "a conditional type read by one rule does not silence a later whole-file ru
     }
 }
 
+test "no-undef accepts WeakRef types in ES2019 and reports value references" {
+    const types =
+        \\type Weak = WeakRef<object>;
+        \\type Async = AsyncIterator<number>;
+    ;
+    const source = types ++ "\nWeakRef;\ntype Constructor = typeof WeakRef;";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var lex = try Lexer.tokenizeWithLanguage(allocator, source, .ts);
+    var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
+    var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
+    const config = try ez.config.parseConfigJson(allocator,
+        \\{"languageOptions":{"ecmaVersion":2019},"rules":{"no-undef":"error"}}
+    );
+
+    const diags = try linter.lint(allocator, &tree, &sem, &config, .ts);
+    try testing.expectEqual(@as(usize, 2), diags.len);
+    for (diags, [_]usize{ types.len + 1, source.len - "WeakRef;".len }) |diag, offset| {
+        try testing.expectEqualStrings("no-undef", linter.rule_names[diag.rule_index]);
+        try testing.expectEqual(offset, diag.span.start);
+        try testing.expectEqualStrings("WeakRef", source[diag.span.start..diag.span.end]);
+    }
+}
+
 test "type member lists stay valid while a rule asks for more types" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
