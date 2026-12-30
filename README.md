@@ -105,10 +105,15 @@ noted:
 `ez-enable` does not undo `eslint-disable`, and `eslint-enable` does not undo
 `ez-disable`.
 
-The Node.js CLI treats reports from built-in rules the same way. Its reports
-from JavaScript plugin rules go through a simpler filter, which reads only
-`eslint-disable*` comments: a block comment has to open and close on one line,
-a `-- reason` after a rule name stops the name from matching, and
+The Node.js CLI reads both sets for reports from built-in rules, but finds the
+comments with a separate source scanner, so results can differ from native
+lint. The reports that `--ts-project` adds for `no-floating-promises` honor only
+`ez-` comments written on one line.
+
+Reports from JavaScript plugin rules go through a simpler filter, which reads
+only `eslint-disable*` and `eslint-enable` comments. A block comment has to open
+and close on one line, a `-- reason` is read as part of the rule list, so a
+comment with one rule name or none stops matching, and
 `/* eslint rule: off */` is not applied.
 
 `zig-out/bin/ez --lint --format=json src/` prints one JSON array with an object
