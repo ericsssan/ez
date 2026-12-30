@@ -1,5 +1,6 @@
 const std = @import("std");
 const Ast = @import("es_parser").ast.Ast;
+const Span = @import("es_parser").span.Span;
 const upstream_rules = @import("upstream_rules.zig");
 
 // ── Types ────────────────────────────────────────────────────
@@ -546,13 +547,18 @@ fn addRules(
 
 // ── `/* eslint ... */` ───────────────────────────────────────
 
-/// Rule name to severity, null when the severity is invalid. A repeated name
-/// keeps its last value.
-const RuleConfig = std.StringArrayHashMapUnmanaged(?Severity);
+const RuleSetting = struct {
+    /// Null when it is invalid.
+    severity: ?Severity,
+    options: []const std.json.Value = &.{},
+};
+
+/// The settings by rule name. A repeated name keeps its last one.
+const RuleConfig = std.StringArrayHashMapUnmanaged(RuleSetting);
 
 /// `rule: off, other: [error, "always"]`, read the way ESLint reads it: as
 /// `levn` does, and failing that as JSON with the quotes and commas left out.
-/// Options are ignored.
+/// `ruleOptions` reads the options.
 fn addConfig(
     allocator: std.mem.Allocator,
     directives: *std.ArrayList(DisableDirective),
@@ -569,14 +575,38 @@ fn addConfig(
     var it = std.mem.tokenizeAny(u8, text, " \t\r\n\"',:[]{}()");
     while (it.next()) |word| try words.put(arena, word, word);
 
-    for (config.keys(), config.values()) |name, severity| {
+    for (config.keys(), config.values()) |name, setting| {
         try directives.append(allocator, .{
             .kind = .config,
             .rule_name = words.get(name) orelse continue,
             .from = 0,
-            .severity = severity orelse continue,
+            .severity = setting.severity orelse continue,
         });
     }
+}
+
+/// The options that the first `eslint` comment to configure `rule` gives it.
+/// Null when it gives none.
+pub fn ruleOptions(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    comments: Comments,
+    tree: *const Ast,
+    rule: []const u8,
+) !?[]const std.json.Value {
+    var jsx_text: ?[]const Range = null;
+    const n = @min(@min(comments.starts.len, comments.ends.len), comments.kinds.len);
+    for (comments.starts[0..n], comments.ends[0..n], comments.kinds[0..n]) |start, end, kind| {
+        const text, const label = blockDirective(source, start, end, kind) orelse continue;
+        if (!std.mem.eql(u8, label, "eslint")) continue;
+        if (jsx_text == null) jsx_text = try jsxTextRanges(arena, tree);
+        if (inRanges(jsx_text.?, start)) continue;
+        const list = text[label.len..];
+        const config = try parseLevn(arena, list) orelse try parseLoose(arena, list) orelse continue;
+        const setting = config.get(rule) orelse continue;
+        return if (setting.options.len > 0) setting.options else null;
+    }
+    return null;
 }
 
 /// `levn.parse("Object", text)`. Null when it throws or a severity is invalid.
@@ -590,15 +620,18 @@ fn parseLevn(arena: std.mem.Allocator, text: []const u8) !?RuleConfig {
         // A key runs to the next `:`, commas and all.
         const key = try levn.value(":");
         if (!levn.consume(":")) return null;
-        const severity = try levn.element(if (braces) ",}" else ",") orelse return null;
-        try written.put(arena, key, severity.severity);
+        const setting = try levn.element(if (braces) ",}" else ",") orelse return null;
+        try written.put(arena, key, .{ .severity = setting.severity, .options = switch (setting.value) {
+            .array => |array| if (array.items.len > 0) array.items[1..] else &.{},
+            else => &.{},
+        } });
         _ = levn.consume(",");
     }
     if (braces and !levn.consume("}")) return null;
     if (levn.peek() != null) return null;
     var config: RuleConfig = .empty;
-    for (written.keys(), written.values()) |key, severity| try config.put(arena, unquote(key), severity);
-    for (config.values()) |severity| if (severity == null) return null;
+    for (written.keys(), written.values()) |key, setting| try config.put(arena, unquote(key), setting);
+    for (config.values()) |setting| if (setting.severity == null) return null;
     return config;
 }
 
@@ -609,7 +642,7 @@ const Levn = struct {
     /// How many brackets are open.
     depth: u32 = 0,
 
-    const Element = struct { severity: ?Severity };
+    const Element = struct { severity: ?Severity, value: std.json.Value };
 
     fn peek(self: *const Levn) ?[]const u8 {
         return if (self.i < self.tokens.len) self.tokens[self.i] else null;
@@ -643,6 +676,7 @@ const Levn = struct {
             if (!self.consume(pair[0])) continue;
             const inner_until = if (pair[1][0] == ']') ",]" else ",)";
             var first: ?Severity = null;
+            var items: std.json.Array = .init(self.arena);
             var is_first = true;
             while (self.peek()) |next| {
                 if (std.mem.eql(u8, next, pair[1])) break;
@@ -650,23 +684,27 @@ const Levn = struct {
                 const item = try self.element(inner_until) orelse return null;
                 if (is_first and !nested) first = item.severity;
                 is_first = false;
+                try items.append(item.value);
                 _ = self.consume(",");
             }
             if (!self.consume(pair[1])) return null;
-            return .{ .severity = first };
+            return .{ .severity = first, .value = .{ .array = items } };
         }
         if (self.consume("{")) {
+            var object: std.json.ObjectMap = .empty;
             while (self.peek()) |next| {
                 if (std.mem.eql(u8, next, "}")) break;
-                _ = try self.value(":");
+                const key = try self.value(":");
                 if (!self.consume(":")) return null;
-                _ = try self.element(",}") orelse return null;
+                const item = try self.element(",}") orelse return null;
+                try object.put(self.arena, try unescape(self.arena, key), item.value);
                 _ = self.consume(",");
             }
             if (!self.consume("}")) return null;
-            return .{ .severity = null };
+            return .{ .severity = null, .value = .{ .object = object } };
         }
-        return .{ .severity = castSeverity(try self.value(until)) };
+        const text = try self.value(until);
+        return .{ .severity = castSeverity(text), .value = try castValue(self.arena, text) };
     }
 };
 
@@ -717,6 +755,52 @@ fn tokenize(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
 
 fn isPunctuator(c: u8) bool {
     return std.mem.indexOfScalar(u8, "[](){}:,", c) != null;
+}
+
+/// The value `levn` makes of an unquoted or quoted one.
+fn castValue(arena: std.mem.Allocator, value: []const u8) !std.json.Value {
+    if (std.mem.eql(u8, value, "true")) return .{ .bool = true };
+    if (std.mem.eql(u8, value, "false")) return .{ .bool = false };
+    if (std.mem.eql(u8, value, "null") or std.mem.eql(u8, value, "undefined")) return .null;
+    if (value.len > 0 and std.mem.indexOfScalar(u8, "+-.0123456789", value[0]) != null) {
+        if (std.fmt.parseFloat(f64, value)) |number| return .{ .float = number } else |_| {}
+    }
+    return .{ .string = try unescape(arena, value) };
+}
+
+/// The text of a string without its quotes, with the escapes of `levn`.
+fn unescape(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
+    const text = unquote(value);
+    if (text.len == value.len or std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+    var result: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '\\' or i + 1 == text.len) {
+            try result.append(arena, text[i]);
+            continue;
+        }
+        i += 1;
+        try result.append(arena, switch (text[i]) {
+            'b' => 0x08,
+            'f' => 0x0c,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => {
+                const unit = if (i + 5 <= text.len) std.fmt.parseInt(u16, text[i + 1 ..][0..4], 16) catch null else null;
+                var buffer: [3]u8 = undefined;
+                const len = std.unicode.wtf8Encode(unit orelse {
+                    try result.appendSlice(arena, "\\u");
+                    continue;
+                }, &buffer) catch unreachable;
+                try result.appendSlice(arena, buffer[0..len]);
+                i += 4;
+                continue;
+            },
+            else => |c| c,
+        });
+    }
+    return result.items;
 }
 
 /// The severity `levn` and ESLint make of an unquoted or quoted value.
@@ -784,8 +868,12 @@ fn parseLoose(arena: std.mem.Allocator, text: []const u8) !?RuleConfig {
     var config: RuleConfig = .empty;
     for (parsed.object.keys(), parsed.object.values()) |name, entry| {
         var value = entry;
-        if (value == .array and value.array.items.len > 0) value = value.array.items[0];
-        try config.put(arena, name, switch (value) {
+        var options: []const std.json.Value = &.{};
+        if (value == .array and value.array.items.len > 0) {
+            options = value.array.items[1..];
+            value = value.array.items[0];
+        }
+        try config.put(arena, name, .{ .options = options, .severity = switch (value) {
             .integer => |int| severityOfNumber(@floatFromInt(int)),
             .float => |float| severityOfNumber(float),
             .string => |string| if (std.mem.eql(u8, string, "off"))
@@ -797,7 +885,7 @@ fn parseLoose(arena: std.mem.Allocator, text: []const u8) !?RuleConfig {
             else
                 null,
             else => null,
-        });
+        } });
     }
     return config;
 }
@@ -966,6 +1054,17 @@ pub fn globalSetting(value: ?[]const u8) ?GlobalSetting {
     return values.get(text);
 }
 
+/// The text of a block comment without its justification, and the word it starts
+/// with. Null for other comments and for an unterminated one, which has no `*/`.
+fn blockDirective(source: []const u8, start: u32, end: u32, kind: u8) ?struct { []const u8, []const u8 } {
+    if (kind != 1 or start + 4 > end or end > source.len or source[start] != '/') return null;
+    const value = source[start + 2 .. end - 2];
+    const text = trim(value[0..justificationStart(value)]);
+    var label_end: usize = 0;
+    while (label_end < text.len and spaceLen(text[label_end..]) == 0) label_end += 1;
+    return .{ text, text[0..label_end] };
+}
+
 /// The globals named by `/* global */` and `/* globals */` comments. The last
 /// valid setting of a name wins.
 pub fn parseGlobals(
@@ -982,19 +1081,92 @@ pub fn parseGlobals(
 
     const n = @min(@min(comments.starts.len, comments.ends.len), comments.kinds.len);
     for (comments.starts[0..n], comments.ends[0..n], comments.kinds[0..n]) |start, end, kind| {
-        // Block comments only; an unterminated one has no `*/`.
-        if (kind != 1 or start + 4 > end or end > source.len or source[start] != '/') continue;
-        const value = source[start + 2 .. end - 2];
-        const text = trim(value[0..justificationStart(value)]);
-        var label_end: usize = 0;
-        while (label_end < text.len and spaceLen(text[label_end..]) == 0) label_end += 1;
-        const label = text[0..label_end];
+        const text, const label = blockDirective(source, start, end, kind) orelse continue;
         if (!std.mem.eql(u8, label, "global") and !std.mem.eql(u8, label, "globals")) continue;
         if (jsx_text == null) jsx_text = try jsxTextRanges(allocator, tree);
         if (inRanges(jsx_text.?, start)) continue;
-        try addGlobals(allocator, &globals, text[label_end..]);
+        try addGlobals(allocator, &globals, text[label.len..]);
     }
     return globals;
+}
+
+/// A variable that a `global` comment declares.
+pub const DeclaredGlobal = struct {
+    setting: GlobalSetting,
+    /// Where the first comment that declares it has its name.
+    name_span: Span,
+};
+
+pub const VariableDirectives = struct {
+    /// The names in `/* exported */` comments.
+    exported: std.StringArrayHashMapUnmanaged(void) = .empty,
+    globals: std.StringArrayHashMapUnmanaged(DeclaredGlobal) = .empty,
+};
+
+/// The comments that name variables. The keys borrow from the source.
+pub fn variableDirectives(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    comments: Comments,
+    tree: *const Ast,
+) !VariableDirectives {
+    var result: VariableDirectives = .{};
+    var jsx_text: ?[]const Range = null;
+    const n = @min(@min(comments.starts.len, comments.ends.len), comments.kinds.len);
+    for (comments.starts[0..n], comments.ends[0..n], comments.kinds[0..n]) |start, end, kind| {
+        const text, const label = blockDirective(source, start, end, kind) orelse continue;
+        const is_exported = std.mem.eql(u8, label, "exported");
+        if (!is_exported and !std.mem.eql(u8, label, "global") and !std.mem.eql(u8, label, "globals")) continue;
+        if (jsx_text == null) jsx_text = try jsxTextRanges(arena, tree);
+        if (inRanges(jsx_text.?, start)) continue;
+        const list = text[label.len..];
+        if (is_exported) {
+            var names = std.mem.splitScalar(u8, list, ',');
+            while (names.next()) |entry| {
+                var name = trim(entry);
+                if (name.len >= 2 and (name[0] == '"' or name[0] == '\'') and name[name.len - 1] == name[0]) name = name[1 .. name.len - 1];
+                if (name.len > 0) try result.exported.put(arena, name, {});
+            }
+            continue;
+        }
+        var globals: InlineGlobals = .empty;
+        try addGlobals(arena, &globals, list);
+        const names = try namesInComment(arena, source, start, end);
+        var iterator = globals.iterator();
+        while (iterator.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const found = try result.globals.getOrPut(arena, name);
+            if (!found.found_existing) found.value_ptr.name_span = names.get(name) orelse .{ .start = start + 2, .end = start + 3 };
+            found.value_ptr.setting = entry.value_ptr.*;
+        }
+    }
+    return result;
+}
+
+/// Where ESLint reports the names of a `global` comment: their first
+/// occurrences, by name.
+fn namesInComment(arena: std.mem.Allocator, source: []const u8, start: u32, end: u32) !std.StringHashMapUnmanaged(Span) {
+    var names: std.StringHashMapUnmanaged(Span) = .empty;
+    const value = source[start + 2 .. end - 2];
+    var i = (std.mem.indexOf(u8, value, "global") orelse 0) + "global".len;
+    var follows_colon = true;
+    while (i < value.len) {
+        const space = spaceLen(value[i..]);
+        if (space > 0 or value[i] == ',' or value[i] == ':') {
+            follows_colon = value[i] == ':';
+            i += @max(space, 1);
+            continue;
+        }
+        const from = i;
+        while (i < value.len and value[i] != ',' and value[i] != ':' and spaceLen(value[i..]) == 0) i += 1;
+        if (follows_colon) continue;
+        const found = try names.getOrPut(arena, value[from..i]);
+        if (!found.found_existing) found.value_ptr.* = .{
+            .start = start + 2 + @as(u32, @intCast(from)),
+            .end = start + 2 + @as(u32, @intCast(i)),
+        };
+    }
+    return names;
 }
 
 /// Reads `name`, `name:value` entries separated by commas or white space, with

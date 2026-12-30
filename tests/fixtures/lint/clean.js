@@ -11,3 +11,5 @@ const doubled = arr.map((item) => item * 2);
 
 const hasItems = doubled.length > 0;
 const both = positive && hasItems;
+
+export { both };

@@ -16,6 +16,11 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The `ez` binary has a native `no-unused-vars` with the reports, messages and
+  options of ESLint 10.16.0. A config with an option it cannot use, such as an
+  ignore pattern with `\p{…}`, ends the run with a message. It has no
+  suggestions, so the Node.js API and `bin/ez.js` still run the JavaScript
+  version (#122).
 - Native `no-undef` reports the undefined type `T` in
   `export const g = (T: T) => 1;` when the file also has an unrelated type
   parameter `T`, as in `type F = <T>(x: T) => void;` (#130).

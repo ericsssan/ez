@@ -12,7 +12,7 @@ const no_sparse_arrays = @import("correctness/no_sparse_arrays.zig");  // IR-gen
 const no_unsafe_negation = @import("correctness/no_unsafe_negation.zig");  // IR-generated via isParenthesised + operator-marker re-lift
 const use_isnan = @import("correctness/use_isnan.zig");  // IR-generated via use-isnan-binary-check handler
 const valid_typeof = @import("correctness/valid_typeof.zig");  // IR-generated via valid-typeof-check handler
-// const no_unused_vars = @import("correctness/no_unused_vars.zig");  // hand-written Ã¢ÂÂ disabled per IR-only constraint
+const no_unused_vars = @import("correctness/no_unused_vars.zig");
 const no_undef = @import("correctness/no_undef.zig");
 const no_constant_condition = @import("correctness/no_constant_condition.zig");
 const no_func_assign = @import("correctness/no_func_assign.zig");
@@ -421,7 +421,7 @@ pub const all_rules = .{
     //   until the corresponding handler kinds land.  Native diags carry
     //   `suggestions:[{messageId,fix}]` end-to-end via the new wire format.
     valid_typeof,
-    // no_unused_vars, // runner >> native (runner 436, native 297, gap 139, 51 FP); fall back to JS runner
+    no_unused_vars,
     no_undef,
     no_constant_condition,
     no_use_before_define,

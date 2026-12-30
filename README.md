@@ -100,7 +100,8 @@ noted:
   `eslint-disable` and `eslint-enable` in `/* */` only. These take a
   comma-separated list of rules and an optional `-- reason`.
 - ESLint's `/* eslint rule: off */` (or `warn`, `error`) sets the severity of an
-  enabled rule for the whole file. Rule options in the comment are ignored.
+  enabled rule for the whole file. Rule options in the comment are ignored,
+  except those of `no-unused-vars`.
 
 `ez-enable` does not undo `eslint-disable`, and `eslint-enable` does not undo
 `ez-disable`.
@@ -232,7 +233,9 @@ The native CLI does not skip a config, or a rule or preset in it, that it cannot
 use. It exits 2, naming the file and the reason, when a config file
 (`ez.config.json`, `.eslintrc.json` with `--eslint-compat`, or the `--config`
 file) cannot be read or is not valid JSON, when a setting that ez reads has the
-wrong shape or an invalid severity, and when a rule or category name is mistyped.
+wrong shape or an invalid severity, when a rule or category name is mistyped,
+and when `no-unused-vars` has an option that ESLint rejects or ez does not
+support.
 For presets, that means an `eslint:` name other than `eslint:recommended` and
 `eslint:all`, or, in `ez.config.json`, a name close to `recommended` or `strict`,
 or `all` in another case or with one character added. A rule or preset that ez has
@@ -242,7 +245,8 @@ without a plugin prefix is mistyped. It cannot check names with another plugin's
 prefix, or of shareable configs, so those are only warned about.
 
 `.eslintrc.json` may have comments and a byte order mark, as in ESLint. Only its
-`extends` and `rules` are applied; `overrides` is warned about. The token and AST
+`extends` and `rules` are applied; `overrides` and the options of
+`no-unused-vars` are warned about. The token and AST
 dumps do not check rule, preset or category names.
 
 `bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current

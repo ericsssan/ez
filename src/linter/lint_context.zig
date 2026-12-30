@@ -220,6 +220,8 @@ pub const LintContext = struct {
     /// The names set by `/* global */` comments.
     /// Populated once by the linter before rules run; empty when no directives exist.
     inline_globals: InlineGlobals = .empty,
+    /// The lexer's comments, for directives that only one rule reads.
+    comments: inline_disable.Comments = .{},
     /// The file was parsed as CommonJS.
     commonjs: bool = false,
     /// Lazily-built TS type checker storage.  Pointer to a slot owned by
@@ -9786,23 +9788,11 @@ pub const LintContext = struct {
     /// match (test) succeeds iff seeding all start positions reaches any end.
     /// Returns false on parse error or unsupported huge input.
     pub fn regexPatternMatches(self: *const LintContext, pattern: []const u8, flags: []const u8, input: []const u8) bool {
-        if (input.len > RE_MAX_POS) return false;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
         const flag_set = regex_parser.Flags.fromString(flags);
-        const pat = regex_parser.parse(arena, pattern, .{ .flags = flag_set }) catch return false;
-        const m = ReMatcher{
-            .input = input,
-            .ignore_case = flag_set.ignore_case,
-            .multiline = flag_set.multiline,
-            .dot_all = flag_set.dot_all,
-        };
-        var seed: ReBits = .{};
-        var s: usize = 0;
-        while (s <= input.len) : (s += 1) seed.set(s);
-        var ends = m.matchAlts(pat.alternatives, &seed);
-        return !ends.isEmpty();
+        const pat = regex_parser.parse(arena_state.allocator(), pattern, .{ .flags = flag_set }) catch return false;
+        return testPattern(&pat, input, std.math.maxInt(u32)) orelse false;
     }
 
     /// dot-notation: a computed member `a["b"]` reducible to `a.b` (useDot),
@@ -14632,6 +14622,135 @@ fn isValidModifierGroup(body: []const u8, off: usize) bool {
     return pre_count + post_count > 0;
 }
 
+/// `RegExp.prototype.test`, or null when `input` is too long for the matcher or
+/// needs more than `max_steps` steps.
+fn testPattern(pattern: *const regex_parser.Pattern, input: []const u8, max_steps: u32) ?bool {
+    if (input.len > RE_MAX_POS) return null;
+    var steps_left = max_steps;
+    const m = ReMatcher{
+        .input = input,
+        .ignore_case = pattern.flags.ignore_case,
+        .multiline = pattern.flags.multiline,
+        .dot_all = pattern.flags.dot_all,
+        .steps_left = &steps_left,
+    };
+    var seed: ReBits = .{};
+    for (0..input.len + 1) |i| seed.set(i);
+    const ends = m.matchAlts(pattern.alternatives, &seed);
+    return if (steps_left == 0) null else !ends.isEmpty();
+}
+
+/// A regular expression from a rule's options, as `new RegExp(source, "u")`.
+pub const OptionPattern = struct {
+    source: []const u8,
+    pattern: regex_parser.Pattern,
+
+    /// Why ez cannot use `source`, or null when it can.
+    pub fn problem(source: []const u8) ?[]const u8 {
+        if (regexPatternHasSyntaxError(source, true, "u")) return "is not a valid regular expression";
+        var i: usize = 0;
+        while (i + 1 < source.len) : (i += 1) {
+            if (source[i] == '\\') {
+                i += 1;
+                switch (source[i]) {
+                    '1'...'9', 'k' => return "uses a backreference, which ez does not support",
+                    'p', 'P' => return "uses a Unicode property escape, which ez does not support",
+                    '0', 'c', 'f', 'n', 'r', 't', 'v' => return "uses a control character escape, which ez does not support",
+                    else => {},
+                }
+            } else if (std.mem.startsWith(u8, source[i..], "(?") and i + 2 < source.len and
+                std.mem.indexOfScalar(u8, ":=!<", source[i + 2]) == null)
+            {
+                return "uses inline flags, which ez does not support";
+            }
+        }
+        return null;
+    }
+
+    /// `arena` must outlive the pattern.
+    pub fn init(arena: std.mem.Allocator, source: []const u8) !OptionPattern {
+        return .{ .source = source, .pattern = try regex_parser.parse(arena, source, .{ .flags = .{ .unicode = true } }) };
+    }
+
+    /// Each lookaround inside another multiplies the steps for a long name.
+    const max_steps = 20_000;
+
+    /// Null when `input` is too long or takes too many steps to test.
+    pub fn matches(self: *const OptionPattern, input: []const u8) ?bool {
+        return testPattern(&self.pattern, input, max_steps);
+    }
+
+    /// `RegExp.prototype.toString`, which escapes `/` outside a class and line
+    /// terminators.
+    pub fn display(self: *const OptionPattern, arena: std.mem.Allocator) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(arena, '/');
+        var in_class = false;
+        var i: usize = 0;
+        while (i < self.source.len) : (i += 1) {
+            const c = self.source[i];
+            switch (c) {
+                '\\' => if (i + 1 < self.source.len and self.source[i + 1] != '\n' and self.source[i + 1] != '\r') {
+                    try out.append(arena, c);
+                    i += 1;
+                    try out.append(arena, self.source[i]);
+                    continue;
+                },
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '/' => if (!in_class) try out.append(arena, '\\'),
+                '\n' => {
+                    try out.appendSlice(arena, "\\n");
+                    continue;
+                },
+                '\r' => {
+                    try out.appendSlice(arena, "\\r");
+                    continue;
+                },
+                else => {},
+            }
+            if (c != '\\') try out.append(arena, c);
+        }
+        try out.appendSlice(arena, "/u");
+        return out.items;
+    }
+};
+
+test "OptionPattern matches like RegExp.prototype.test" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "^_", "_a", true },           .{ "^_", "a_", false },
+        .{ "_{2}", "a__b", true },       .{ "_{2}", "a_b", false },
+        .{ "[a-z]{3,}$", "Aabc", true }, .{ "[a-z]{3,}$", "Aab", false },
+        .{ "(?:ab){2}", "xabab", true }, .{ "(?:ab){2}", "xabb", false },
+        .{ "(?<=a)b", "ab", true },      .{ "(?<=a)b", "cb", false },
+        .{ "(?<!a)b", "ab", false },     .{ "(?<!a)b", "cb", true },
+        .{ "^(?!keep)", "keepA", false }, .{ "^(?!keep)", "a", true },
+        .{ "^.$", "\u{e9}", true },      .{ "(?:){3}a", "a", true },
+        .{ "^(?:a|_a){4}$", "a_aaa", true }, .{ "^(?:a|_a){4}$", "a_aa", false },
+    };
+    for (cases) |case| {
+        const pattern = try OptionPattern.init(arena_state.allocator(), case[0]);
+        try std.testing.expectEqual(case[2], pattern.matches(case[1]).?);
+    }
+    const long: [RE_MAX_POS + 1]u8 = @splat('a');
+    try std.testing.expectEqual(null, (try OptionPattern.init(arena_state.allocator(), "a")).matches(&long));
+}
+
+test "OptionPattern names what it cannot use and prints its source as JavaScript does" {
+    for ([_][]const u8{ "(", "\\p{Lu}", "(a)\\1", "\\n", "(?i:a)" }) |source|
+        try std.testing.expect(OptionPattern.problem(source) != null);
+    for ([_][]const u8{ "^_", "a|b", "(?<name>a)", "[\\w$]+", "\\u{61}" }) |source|
+        try std.testing.expectEqual(null, OptionPattern.problem(source));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_][2][]const u8{ .{ "^_", "/^_/u" }, .{ "a/b[/]\\/", "/a\\/b[/]\\//u" } }) |case| {
+        const pattern = try OptionPattern.init(arena_state.allocator(), case[0]);
+        try std.testing.expectEqualStrings(case[1], try pattern.display(arena_state.allocator()));
+    }
+}
+
 // ── Regex matcher (powerset-NFA over regex_parser AST) ──────────────────────
 // Implements RegExp.prototype.test for the regex subset used by rule OPTIONS:
 // anchors, char classes, groups, alternation, quantifiers, common escapes.
@@ -14639,8 +14758,8 @@ fn isValidModifierGroup(body: []const u8, off: usize) bool {
 // the O(pattern * input^2) powerset closure are comfortably fast. Each AST
 // helper maps a SET of reachable positions to the set after matching a node,
 // so a single seeded-everywhere call covers all start offsets (test semantics).
-// Unsupported (rare in option patterns): backrefs (→ no match), lookbehind
-// (→ pass-through zero-width), \p{...} unicode properties (→ no match).
+// Unsupported (rare in option patterns): backrefs and \p{...} unicode
+// properties (→ no match).
 const RE_MAX_POS: usize = 1024;
 const RE_WORDS: usize = RE_MAX_POS / 64 + 1;
 
@@ -14674,6 +14793,8 @@ const ReMatcher = struct {
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
+    /// Counts down one for each pass over the input. At zero nothing matches.
+    steps_left: *u32,
 
     fn matchAlts(self: *const ReMatcher, alts: []regex_parser.Alternative, from: *const ReBits) ReBits {
         var out: ReBits = .{};
@@ -14697,11 +14818,18 @@ const ReMatcher = struct {
         const qmin: u32 = if (term.quantifier) |q| q.min else 1;
         const qmax: u32 = if (term.quantifier) |q| q.max else 1;
         var out: ReBits = .{};
-        if (qmin == 0) out.orWith(from);
-        var cur: ReBits = from.*;
-        var visited: ReBits = from.*;
         const cap: u32 = @intCast(self.input.len + 2);
-        var rep: u32 = 1;
+        // The required repetitions count each step, so a position may be
+        // reached again. After `cap` steps every path holds an empty match and
+        // more steps reach nothing new.
+        var cur: ReBits = from.*;
+        for (1..@max(1, @min(qmin, cap))) |_| {
+            cur = self.matchAtomSet(&term.atom, &cur);
+            if (cur.isEmpty()) return out;
+        }
+        if (qmin == 0) out.orWith(from);
+        var visited: ReBits = if (qmin <= 1) from.* else .{};
+        var rep: u32 = @max(1, qmin);
         while (rep <= qmax) : (rep += 1) {
             const nxt = self.matchAtomSet(&term.atom, &cur);
             if (nxt.isEmpty()) break;
@@ -14713,13 +14841,15 @@ const ReMatcher = struct {
             if (fresh.isEmpty()) break;
             visited.orWith(&fresh);
             cur = fresh;
-            if (rep >= cap) break;
+            if (rep -| qmin >= cap) break;
         }
         return out;
     }
 
     fn matchAtomSet(self: *const ReMatcher, atom: *const regex_parser.Atom, from: *const ReBits) ReBits {
         var out: ReBits = .{};
+        if (self.steps_left.* == 0) return out;
+        self.steps_left.* -= 1;
         switch (atom.*) {
             .character, .char_set, .char_class => {
                 var p: usize = 0;
@@ -14752,8 +14882,14 @@ const ReMatcher = struct {
                         }
                     },
                     .lookbehind, .neg_lookbehind => {
-                        // Unsupported precisely — treat as zero-width pass-through.
-                        out.orWith(from);
+                        // Matches when some earlier start reaches `p`.
+                        var before: ReBits = .{};
+                        for (0..self.input.len + 1) |p| {
+                            before.set(p);
+                            if (!from.isSet(p)) continue;
+                            const inner = self.matchAlts(g.alternatives, &before);
+                            if (inner.isSet(p) == (g.kind == .lookbehind)) out.set(p);
+                        }
                     },
                     else => {
                         out = self.matchAlts(g.alternatives, from);
