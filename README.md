@@ -85,8 +85,36 @@ parse. TypeScript accepts `await` as a variable, parameter, function or `catch`
 binding name and in object shorthand. An `await:` label still fails to parse
 in a TypeScript module.
 
-Run `zig-out/bin/ez --help` for all options. Inline disables use
-`// ez-disable-next-line [rule-name]` or ESLint's `eslint-disable` comments.
+Run `zig-out/bin/ez --help` for all options.
+
+### Inline disables
+
+Native lint reads two sets of comments, written as `//` or `/* */` except where
+noted:
+
+- `ez-disable` and `ez-enable` apply from the start of their own line.
+  `ez-disable-next-line` covers the line after the one the comment ends on. Each
+  takes one rule name, or none for all rules. A comma-separated list or a
+  `-- reason` does not work, and there is no `ez-disable-line`.
+- ESLint's `eslint-disable-line` and `eslint-disable-next-line`, and
+  `eslint-disable` and `eslint-enable` in `/* */` only. These take a
+  comma-separated list of rules and an optional `-- reason`.
+- ESLint's `/* eslint rule: off */` (or `warn`, `error`) sets the severity of an
+  enabled rule for the whole file. Rule options in the comment are ignored.
+
+`ez-enable` does not undo `eslint-disable`, and `eslint-enable` does not undo
+`ez-disable`.
+
+The Node.js CLI reads both sets for reports from built-in rules, but finds the
+comments with a separate source scanner, so results can differ from native
+lint. The reports that `--ts-project` adds for `no-floating-promises` honor only
+`ez-` comments written on one line.
+
+Reports from JavaScript plugin rules go through a simpler filter, which reads
+only `eslint-disable*` and `eslint-enable` comments. A block comment has to open
+and close on one line, a `-- reason` is read as part of the rule list, so a
+comment with one rule name or none stops matching, and
+`/* eslint rule: off */` is not applied.
 
 `zig-out/bin/ez --lint --format=json src/` prints one JSON array with an object
 per diagnostic, and no summary line:
