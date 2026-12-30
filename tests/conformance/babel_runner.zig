@@ -109,11 +109,12 @@ pub fn main(init: std.process.Init) !void {
             // Run lint rules for must-reject tests to catch early errors via lint rules
             if (is_error_test) {
                 const lint_diags = ez.linter.lint(file_alloc, &tree, &sem, null, lang) catch break :blk ParseResult{ .has_error = false, .first_error = "" };
-                if (lint_diags.len > 0) {
-                    file_alloc.free(lint_diags);
+                defer file_alloc.free(lint_diags);
+                for (lint_diags) |diag| {
+                    // An unused variable is no early error.
+                    if (std.mem.eql(u8, ez.linter.rule_names[diag.rule_index], "no-unused-vars")) continue;
                     break :blk ParseResult{ .has_error = true, .first_error = "lint error" };
                 }
-                file_alloc.free(lint_diags);
             }
 
             break :blk ParseResult{ .has_error = false, .first_error = "" };

@@ -14647,6 +14647,7 @@ pub const OptionPattern = struct {
 
     /// Why ez cannot use `source`, or null when it can.
     pub fn problem(source: []const u8) ?[]const u8 {
+        if (tooLarge(source)) |text| return text;
         if (regexPatternHasSyntaxError(source, true, "u")) return "is not a valid regular expression";
         var i: usize = 0;
         while (i + 1 < source.len) : (i += 1) {
@@ -14662,6 +14663,35 @@ pub const OptionPattern = struct {
                 std.mem.indexOfScalar(u8, ":=!<", source[i + 2]) == null)
             {
                 return "uses inline flags, which ez does not support";
+            }
+        }
+        return null;
+    }
+
+    /// The parser and matcher recurse into groups and count repeats in a `u32`,
+    /// and the pattern can come from a comment in the linted file.
+    fn tooLarge(source: []const u8) ?[]const u8 {
+        if (source.len > 1000) return "is longer than 1000 bytes, which ez does not support";
+        var depth: u32 = 0;
+        var in_class = false;
+        var digits: u32 = 0;
+        var i: usize = 0;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            digits = if (std.ascii.isDigit(c)) digits + 1 else 0;
+            if (digits > 6) return "has a number of more than six digits, which ez does not support";
+            switch (c) {
+                '\\' => i += 1,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '(' => if (!in_class) {
+                    depth += 1;
+                    if (depth > 32) return "nests more than 32 groups, which ez does not support";
+                },
+                ')' => if (!in_class) {
+                    depth -|= 1;
+                },
+                else => {},
             }
         }
         return null;
@@ -14738,6 +14768,19 @@ test "OptionPattern matches like RegExp.prototype.test" {
     try std.testing.expectEqual(null, (try OptionPattern.init(arena_state.allocator(), "a")).matches(&long));
 }
 
+test "OptionPattern rejects patterns too large for the parser or the matcher" {
+    const deep = @as([33]u8, @splat('(')) ++ "a" ++ @as([33]u8, @splat(')'));
+    for ([_][]const u8{ deep, "(a*){4294967295}", "a{99999999999}", &@as([1001]u8, @splat('|')) }) |source| {
+        try std.testing.expect(OptionPattern.problem(source) != null);
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ deep[1 .. deep.len - 1], "(a*){999999}", "(){999999}b", "[((]{2}()()" }) |source| {
+        try std.testing.expectEqual(null, OptionPattern.problem(source));
+        _ = (try OptionPattern.init(arena_state.allocator(), source)).matches(&@as([100]u8, @splat('a')));
+    }
+}
+
 test "OptionPattern names what it cannot use and prints its source as JavaScript does" {
     for ([_][]const u8{ "(", "\\p{Lu}", "(a)\\1", "\\n", "(?i:a)" }) |source|
         try std.testing.expect(OptionPattern.problem(source) != null);
@@ -14793,12 +14836,15 @@ const ReMatcher = struct {
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
-    /// Counts down one for each pass over the input. At zero nothing matches.
+    /// Counts down one for each alternative and each pass over the input. At zero
+    /// nothing matches.
     steps_left: *u32,
 
     fn matchAlts(self: *const ReMatcher, alts: []regex_parser.Alternative, from: *const ReBits) ReBits {
         var out: ReBits = .{};
         for (alts) |alt| {
+            if (self.steps_left.* == 0) break;
+            self.steps_left.* -= 1;
             var r = self.matchAlt(alt.terms, from);
             out.orWith(&r);
         }
