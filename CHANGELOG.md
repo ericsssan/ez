@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native `no-undef` reports an undefined type on a parameter of the same name,
+  as in `(T: T) => 1`, when only an unrelated declaration has a type parameter
+  `T` (#130).
 - Native `no-obj-calls`, `no-new-native-nonconstructor`, and
   `symbol-description` follow the configured ECMAScript edition and global
   overrides when checking builtin names in JavaScript (#154, point four).

@@ -44,7 +44,7 @@ pub fn rebind(allocator: std.mem.Allocator, tree: *const Ast, sem: *SemanticResu
             if (node_id == .none or isTopLevel(sem, scope_id) or isTypeofOperand(tree, node_id)) continue;
             const name = tree.nodeName(node_id);
             if (targets == null) targets = try Targets.init(scratch, tree, sem);
-            if (!lib_types.has(name) and !targets.?.type_params.contains(name)) continue;
+            if (!lib_types.has(name) and !try targets.?.isOwnTypeParameter(scratch, tree, node_id, name)) continue;
             const fallback = lookup(sem, &targets.?.values, name, scope_id);
             if (fallback == .none) continue;
             switch (symbols.getBindingKind(fallback)) {
@@ -125,14 +125,38 @@ fn lookup(sem: *const SemanticResult, names: *const Names, name: []const u8, fro
 const Targets = struct {
     /// The symbols with a type meaning.
     by_name: Names = .empty,
-    /// The names of all type parameters. es-parser declares no symbol for those
-    /// of methods and of most signatures.
-    type_params: std.StringHashMapUnmanaged(void) = .empty,
+    /// The names of all type parameters, each with the nodes that declare one
+    /// once `parents` is built. es-parser declares no symbol for those of
+    /// methods and of most signatures.
+    type_params: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty,
+
+    /// Parent of each node, built for the first reference that needs it.
+    parents: ?[]const u32 = null,
 
     /// The parameters, for the type parameters of signatures.
     parameters: Names = .empty,
     /// The symbols with a value meaning.
     values: Names = .empty,
+
+    /// Whether a declaration around `node` has a type parameter of that name.
+    fn isOwnTypeParameter(self: *Targets, scratch: std.mem.Allocator, tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) !bool {
+        if (!self.type_params.contains(name)) return false;
+        if (self.parents == null) {
+            const parents = try es_parser.parent_builder.buildParentsOnly(tree, scratch);
+            for (tree.nodes.items(.tag), tree.nodes.items(.main_token), parents) |tag, token, owner| {
+                if (tag != .ts_type_parameter) continue;
+                try self.type_params.getPtr(tree.tokenText(token)).?.put(scratch, owner, {});
+            }
+            self.parents = parents;
+        }
+        const owners = self.type_params.get(name).?;
+        const parents = self.parents.?;
+        var ancestor = parents[@backingInt(node)];
+        while (ancestor != es_parser.parent_builder.NONE) : (ancestor = parents[ancestor]) {
+            if (owners.contains(ancestor)) return true;
+        }
+        return false;
+    }
 
     fn init(scratch: std.mem.Allocator, tree: *const Ast, sem: *const SemanticResult) !Targets {
         const symbols = &sem.symbols;
@@ -152,7 +176,7 @@ const Targets = struct {
             try add(scratch, names, symbols, id);
         }
         for (tree.nodes.items(.tag), tree.nodes.items(.main_token)) |tag, token| {
-            if (tag == .ts_type_parameter) try targets.type_params.put(scratch, tree.tokenText(token), {});
+            if (tag == .ts_type_parameter) try targets.type_params.put(scratch, tree.tokenText(token), .empty);
         }
         return targets;
     }

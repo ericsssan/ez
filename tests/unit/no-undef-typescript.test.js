@@ -23,6 +23,10 @@ test.each([
   ["undefined value in a parameter default", "function f(a: number, b: a = missing) { type a = string; return b }", ["missing"]],
   ["infer sharing a parameter name", "function f(R: number): string extends infer R ? R : never { throw R }", []],
   ["infer outside the true branch", "function f(R: number): string extends infer R ? R : R { throw R }", ["R"]],
+  ["parameter named like another function type's type parameter", "export type F = <T>(x: T) => void; export const g = (T: T) => 1;", ["T"]],
+  ["parameter named like a constructor type's type parameter", "type F = new <T>(T: T) => T; export const g = (T: T) => T;", ["T"]],
+  ["parameter named like another method's type parameter", "class C { m<T>(T: T): T { return T } } export const g = (T: T) => T;", ["T"]],
+  ["function nested in a generic method", "class C { m<T>() { return function (T: T) { return T } } }", []],
 ])("native no-undef matches TypeScript-aware ESLint for %s", (_name, source, expected) => {
   const filename = "fixture.ts";
   const sourceType = "module";
