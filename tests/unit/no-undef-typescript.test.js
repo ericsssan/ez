@@ -23,6 +23,10 @@ test.each([
   ["undefined value in a parameter default", "function f(a: number, b: a = missing) { type a = string; return b }", ["missing"]],
   ["infer sharing a parameter name", "function f(R: number): string extends infer R ? R : never { throw R }", []],
   ["infer outside the true branch", "function f(R: number): string extends infer R ? R : R { throw R }", ["R"]],
+  ["parameter named like another function type's type parameter", "export type F = <T>(x: T) => void; export const g = (T: T) => 1;", ["T"]],
+  ["parameter named like a constructor type's type parameter", "type F = new <T>(T: T) => T; export const g = (T: T) => T;", ["T"]],
+  ["parameter named like another method's type parameter", "class C { m<T>(T: T): T { return T } } export const g = (T: T) => T;", ["T"]],
+  ["function nested in a generic method", "class C { m<T>() { return function (T: T) { return T } } }", []],
 ])("native no-undef matches TypeScript-aware ESLint for %s", (_name, source, expected) => {
   const filename = "fixture.ts";
   const sourceType = "module";
@@ -42,6 +46,35 @@ test.each([
   expect(native.map(d => [d.ruleName, d.line, d.col + 1, d.endCol + 1, d.data.name])).toEqual(
     eslint.map(d => [d.ruleId, d.line, d.column, d.endColumn, source.slice(d.column - 1, d.endColumn - 1)]),
   );
+});
+
+// es-parser leaves some of these type positions without a parent node.
+test.each([
+  ["object pattern annotation", "const { a }: T = T as any;"],
+  ["array pattern annotation", "const [q]: T[] = T as any;"],
+  ["nested pattern annotation", "const { a: { b } }: T = T as any;"],
+  ["pattern with a default", "let { a = 1 }: T = T as any;"],
+  ["import type arguments", 'let a: import("./x").Y<T>;'],
+  ["typeof import type arguments", 'let a: typeof import("x").Y<T>;'],
+  ["class expression implements", "return class implements I<T> {};"],
+  ["class implements", "class D implements I<T> {}"],
+  ["class decorator", "let dec: any; @dec<T>() class D {}"],
+  ["member decorator", "let dec: any; class D { @dec<T>() m() {} }"],
+  ["object getter return type", "return { get x(): T { return T } };"],
+  ["JSX type arguments", "return <Foo<T> />;", "fixture.tsx"],
+])("native no-undef keeps a method's type parameter in %s", (_name, body, filename = "fixture.ts") => {
+  const source = `class C { m<T>(T: T) { ${body} } }`;
+  const rules = { "no-undef": "error" };
+  const sourceType = "module";
+  expect(parseSource(source, { filename, sourceType }).parseError).toBeNull();
+
+  const eslint = new Linter().verify(source, [{
+    files: ["**/*.ts", "**/*.tsx"],
+    languageOptions: { parser, sourceType },
+    rules,
+  }], { filename });
+  const native = lintSourceNative(source, { filename, sourceType, rules });
+  expect(native.map(d => [d.ruleName, d.col + 1])).toEqual(eslint.map(d => [d.ruleId, d.column]));
 });
 
 const libraryTypesAndValues = [

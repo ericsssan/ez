@@ -16,6 +16,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- Native `no-undef` reports the undefined type `T` in
+  `export const g = (T: T) => 1;` when the file also has an unrelated type
+  parameter `T`, as in `type F = <T>(x: T) => void;` (#130).
 - Native `no-obj-calls`, `no-new-native-nonconstructor`, and
   `symbol-description` follow the configured ECMAScript edition and global
   overrides when checking builtin names in JavaScript (#154, point four).
