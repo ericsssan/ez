@@ -27,6 +27,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - Native `no-undef` recognizes TypeScript `WeakRef` type references under
   ECMAScript versions earlier than ES2021. Value references still follow
   the configured ECMAScript version (#154).
+- A `/* ez-disable-next-line */` comment that closes on a later line now covers
+  the line after the closing `*/`, as ESLint does for
+  `eslint-disable-next-line` (#132).
 - Native lint handles core and TypeScript extension rule names independently
   in ESLint source directives when both names are configured in comments (#132).
 - When filtering a directory or a list of files, native lint resolves include

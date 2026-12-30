@@ -483,7 +483,7 @@ fn addComment(
     if (body_end <= start + 2) return;
     const value = source[start + 2 .. body_end];
 
-    if (try addEzDirective(allocator, directives, lines, source, start, value)) return;
+    if (try addEzDirective(allocator, directives, lines, source, start, end, value)) return;
 
     // ESLint: `label value -- justification`.
     const text = trim(value[0..justificationStart(value)]);
@@ -812,6 +812,7 @@ fn addEzDirective(
     lines: *Lines,
     source: []const u8,
     start: usize,
+    end: usize,
     value: []const u8,
 ) !bool {
     const trimmed = std.mem.trimStart(u8, value, " \t");
@@ -831,7 +832,8 @@ fn addEzDirective(
     var from = line.start;
     var to: usize = 0;
     if (which == 0) {
-        const after = line.end;
+        // As in ESLint, the next line is the one after the comment ends.
+        const after = lines.comment.at(source, end).end;
         if (after == source.len) return true;
         from = after + terminatorLen(source[after..]);
         to = lines.target.at(source, from).end;
@@ -1094,6 +1096,18 @@ test "isSuppressed next line" {
     try std.testing.expect(disables.isSuppressed(at(source, 1), "no-unused-vars"));
     try std.testing.expect(!disables.isSuppressed(at(source, 2), "no-unused-vars"));
     try std.testing.expect(!disables.isSuppressed(at(source, 1), "no-console"));
+}
+
+test "ez-disable-next-line counts from the line the comment ends on" {
+    const source = "/* ez-disable-next-line no-debugger\n*/ X\nY\n";
+    try expectSuppressed(false, source, "no-debugger");
+    try expectSuppressed(true, "/* ez-disable-next-line no-debugger\n*/\nX", "no-debugger");
+    try expectSuppressed(true, "/* ez-disable-next-line no-debugger\r\n*/\r\nX", "no-debugger");
+
+    var disables = try InlineDisables.parse(std.testing.allocator, source);
+    defer disables.deinit();
+    const y: u32 = @intCast(std.mem.indexOfScalar(u8, source, 'Y').?);
+    try std.testing.expect(disables.isSuppressed(y, "no-debugger"));
 }
 
 test "isSuppressed range" {
