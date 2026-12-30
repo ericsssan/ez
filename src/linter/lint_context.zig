@@ -14766,6 +14766,8 @@ test "OptionPattern matches like RegExp.prototype.test" {
     }
     const long: [RE_MAX_POS + 1]u8 = @splat('a');
     try std.testing.expectEqual(null, (try OptionPattern.init(arena_state.allocator(), "a")).matches(&long));
+    const nested = try OptionPattern.init(arena_state.allocator(), "(?=.*(?=.*(?=.*c)))");
+    try std.testing.expectEqual(null, nested.matches(&@as([1000]u8, @splat('a'))));
 }
 
 test "OptionPattern rejects patterns too large for the parser or the matcher" {
