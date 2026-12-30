@@ -125,10 +125,11 @@ fn lookup(sem: *const SemanticResult, names: *const Names, name: []const u8, fro
 const Targets = struct {
     /// The symbols with a type meaning.
     by_name: Names = .empty,
-    /// The names of all type parameters, each with the nodes that declare one
-    /// once `parents` is built. es-parser declares no symbol for those of
-    /// methods and of most signatures.
-    type_params: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, void)) = .empty,
+    /// The names of all type parameters. es-parser declares no symbol for those
+    /// of methods and of most signatures. Once `parents` is built, each name has
+    /// whether a node is in a declaration with that type parameter, true for the
+    /// declarations themselves.
+    type_params: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u32, bool)) = .empty,
 
     /// Parent of each node, built for the first reference that needs it.
     parents: ?[]const u32 = null,
@@ -140,22 +141,32 @@ const Targets = struct {
 
     /// Whether a declaration around `node` has a type parameter of that name.
     fn isOwnTypeParameter(self: *Targets, scratch: std.mem.Allocator, tree: *const Ast, node: es_parser.ast.NodeIndex, name: []const u8) !bool {
+        const none = es_parser.parent_builder.NONE;
         if (!self.type_params.contains(name)) return false;
         if (self.parents == null) {
             const parents = try es_parser.parent_builder.buildParentsOnly(tree, scratch);
             for (tree.nodes.items(.tag), tree.nodes.items(.main_token), parents) |tag, token, owner| {
                 if (tag != .ts_type_parameter) continue;
-                try self.type_params.getPtr(tree.tokenText(token)).?.put(scratch, owner, {});
+                try self.type_params.getPtr(tree.tokenText(token)).?.put(scratch, owner, true);
             }
             self.parents = parents;
         }
-        const owners = self.type_params.get(name).?;
+        const answers = self.type_params.getPtr(name).?;
         const parents = self.parents.?;
-        var ancestor = parents[@backingInt(node)];
-        while (ancestor != es_parser.parent_builder.NONE) : (ancestor = parents[ancestor]) {
-            if (owners.contains(ancestor)) return true;
+        // es-parser leaves some type nodes without a parent. What is around them
+        // is unknown then, so any type parameter of that name counts.
+        if (answers.contains(none)) return true;
+        var end: u32 = @backingInt(node);
+        const answer = while (parents[end] != none) {
+            end = parents[end];
+            if (answers.get(end)) |known| break known;
+        } else end != @backingInt(es_parser.ast.NodeIndex.root);
+        // Keep the answer for the nodes passed, so that a deep tree is walked once.
+        var passed = parents[@backingInt(node)];
+        while (passed != none and passed != end) : (passed = parents[passed]) {
+            try answers.put(scratch, passed, answer);
         }
-        return false;
+        return answer;
     }
 
     fn init(scratch: std.mem.Allocator, tree: *const Ast, sem: *const SemanticResult) !Targets {

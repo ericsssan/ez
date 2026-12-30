@@ -48,6 +48,35 @@ test.each([
   );
 });
 
+// es-parser leaves some of these type positions without a parent node.
+test.each([
+  ["object pattern annotation", "const { a }: T = T as any;"],
+  ["array pattern annotation", "const [q]: T[] = T as any;"],
+  ["nested pattern annotation", "const { a: { b } }: T = T as any;"],
+  ["pattern with a default", "let { a = 1 }: T = T as any;"],
+  ["import type arguments", 'let a: import("./x").Y<T>;'],
+  ["typeof import type arguments", 'let a: typeof import("x").Y<T>;'],
+  ["class expression implements", "return class implements I<T> {};"],
+  ["class implements", "class D implements I<T> {}"],
+  ["class decorator", "let dec: any; @dec<T>() class D {}"],
+  ["member decorator", "let dec: any; class D { @dec<T>() m() {} }"],
+  ["object getter return type", "return { get x(): T { return T } };"],
+  ["JSX type arguments", "return <Foo<T> />;", "fixture.tsx"],
+])("native no-undef keeps a method's type parameter in %s", (_name, body, filename = "fixture.ts") => {
+  const source = `class C { m<T>(T: T) { ${body} } }`;
+  const rules = { "no-undef": "error" };
+  const sourceType = "module";
+  expect(parseSource(source, { filename, sourceType }).parseError).toBeNull();
+
+  const eslint = new Linter().verify(source, [{
+    files: ["**/*.ts", "**/*.tsx"],
+    languageOptions: { parser, sourceType },
+    rules,
+  }], { filename });
+  const native = lintSourceNative(source, { filename, sourceType, rules });
+  expect(native.map(d => [d.ruleName, d.col + 1])).toEqual(eslint.map(d => [d.ruleId, d.column]));
+});
+
 const libraryTypesAndValues = [
   "type Async = AsyncIterator<number>;",
   "type Weak = WeakRef<object>;",
