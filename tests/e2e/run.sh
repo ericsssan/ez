@@ -66,6 +66,7 @@ bash "$SCRIPT_DIR/async_type_references.sh"
 run_e2e node "$SCRIPT_DIR/json_diagnostics.cjs" "$BIN"
 bash "$SCRIPT_DIR/unused_exports.sh"
 bash "$SCRIPT_DIR/columns.sh"
+bash "$SCRIPT_DIR/no_unused_vars.sh"
 
 echo "E2E CLI tests"
 echo ""

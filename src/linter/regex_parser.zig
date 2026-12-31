@@ -492,7 +492,7 @@ const Parser = struct {
             var n: u32 = 0;
             while (self.peek()) |d| {
                 if (d < '0' or d > '9') break;
-                n = n * 10 + (d - '0');
+                n = n *| 10 +| (d - '0');
                 self.pos += 1;
             }
             const br = try self.arena.create(Backreference);
@@ -717,7 +717,7 @@ fn readUInt(p: *Parser, out: *u32) bool {
     var any = false;
     while (p.peek()) |c| {
         if (c < '0' or c > '9') break;
-        v = v * 10 + (c - '0');
+        v = v *| 10 +| (c - '0');
         p.pos += 1;
         any = true;
     }

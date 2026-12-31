@@ -203,7 +203,9 @@ async function _resolveConfigImpl(config = {}) {
   }
 
   // Split into native vs JS-only
-  const nativeRules = getNativeRules();
+  const nativeRules = new Map(getNativeRules());
+  // The JavaScript version also has suggestions and takes every pattern.
+  if (allPluginDescs.some(d => d.meta?.name === "no-unused-vars" && d.create)) nativeRules.delete("no-unused-vars");
   const knownRules = new Set([...nativeRules.keys(), ...allPluginDescs.map(d => d.meta?.name)]);
   for (const name of Object.keys(rules)) {
     if (!knownRules.has(name)) throw new Error(`Unknown rule: ${name}`);

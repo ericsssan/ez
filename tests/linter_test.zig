@@ -1467,7 +1467,7 @@ test "clean code produces no diagnostics" {
     const diags = try lintSource(
         \\const add = (a, b) => a + b;
         \\const sum = add(1, 2);
-        \\const ok = sum > 0;
+        \\export const ok = sum > 0;
     );
     defer linter.freeDiagnostics(testing.allocator, diags);
     try testing.expectEqual(@as(usize, 0), diags.len);
@@ -1573,7 +1573,7 @@ test "no-undef accepts WeakRef types in ES2019 and reports value references" {
     var tree = try Parser.parseWithLanguage(allocator, source, lex.tokens.slice(), .ts, false);
     var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{ .build_parents = true });
     const config = try ez.config.parseConfigJson(allocator,
-        \\{"languageOptions":{"ecmaVersion":2019},"rules":{"no-undef":"error"}}
+        \\{"languageOptions":{"ecmaVersion":2019},"rules":{"no-undef":"error","no-unused-vars":"off"}}
     );
 
     const diags = try linter.lint(allocator, &tree, &sem, &config, .ts);
@@ -1853,4 +1853,26 @@ test "no-unsafe rules: an empty new Map() fills a typed Map" {
     try expectReports("no-unsafe-argument", null, 0, "declare function f(m: Map<string, string>): void; f(new Map());");
     try expectReports("no-unsafe-argument", null, 1, "declare function f(m: Map<string, string>): void; f(new Map<any, any>());");
     try expectReports("no-unsafe-return", null, 0, "function f(): Map<string, string> { return new Map(); }");
+}
+
+test "no-unused-vars reads the exported comments of a file" {
+    const diags = try lintSource("/* exported a */ let a, b; let c = 0; c = c + 1;");
+    defer linter.freeDiagnostics(testing.allocator, diags);
+    try testing.expectEqual(@as(usize, 2), countRule(diags, "no-unused-vars"));
+}
+
+test "no-unused-vars" {
+    try RuleTester.run(.{
+        .rule = "no-unused-vars",
+        .valid = &.{
+            "const f = (a, b) => b; f();",
+            "let timer; timer = setTimeout(() => clearTimeout(timer));",
+            "try { f(); } catch (e) { f(e); }",
+        },
+        .invalid = &.{
+            .{ .code = "let a = 1; a = a + 1;" },
+            .{ .code = "function f() { f(); }" },
+            .{ .code = "export function f(a, b) { return a; }" },
+        },
+    });
 }

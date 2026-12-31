@@ -9,6 +9,7 @@ const RuleSeverity = @import("config.zig").RuleSeverity;
 const eslint_compat = @import("eslint_compat.zig");
 const eslint_rule_map = eslint_compat.eslint_rule_map;
 const upstream = @import("upstream_rules.zig");
+const no_unused_vars = @import("native/correctness/no_unused_vars.zig");
 
 pub const Format = enum {
     /// `ez.config.json`
@@ -218,7 +219,18 @@ fn checkRules(value: std.json.Value, key: []const u8, format: Format, report: *R
             parseSeverity(entry.value_ptr.*)) orelse
             return report.fail("invalid severity for rule '{s}'", .{name});
         try checkRuleName(name, severity != .off, format, report);
+        if (std.mem.eql(u8, name, no_unused_vars.meta.name)) try checkUnusedVarsOptions(entry.value_ptr.*, format, report);
     }
+}
+
+/// As in ESLint, the options are checked even when the rule is off.
+fn checkUnusedVarsOptions(value: std.json.Value, format: Format, report: *Report) !void {
+    if (value != .array or value.array.items.len < 2) return;
+    const name = no_unused_vars.meta.name;
+    if (format == .eslintrc) return report.warn("--eslint-compat does not apply the options of '{s}'", .{name});
+    const problem = no_unused_vars.optionProblem(value.array.items[1..]) orelse return;
+    if (problem.option.len == 0) return report.fail("rule '{s}' {s}", .{ name, problem.text });
+    return report.fail("option '{s}' of rule '{s}' {s}", .{ problem.option, name, problem.text });
 }
 
 fn parseSeverity(value: std.json.Value) ?RuleSeverity {
@@ -254,8 +266,10 @@ fn checkRuleName(name: []const u8, enabled: bool, format: Format, report: *Repor
         const plugin = name[0..i];
         const rule = name[i + 1 ..];
         const is_typescript = std.mem.eql(u8, plugin, "@typescript-eslint");
-        // ez has rules of these plugins under their bare names.
-        if ((is_typescript or std.mem.eql(u8, plugin, "unicorn") or std.mem.eql(u8, plugin, "promise")) and isNative(rule)) {
+        // ez has rules of these plugins under their bare names. Its
+        // `no-unused-vars` is the one of ESLint, which reports other variables.
+        const is_other_rule = is_typescript and std.mem.eql(u8, rule, no_unused_vars.meta.name);
+        if (!is_other_rule and (is_typescript or std.mem.eql(u8, plugin, "unicorn") or std.mem.eql(u8, plugin, "promise")) and isNative(rule)) {
             if (enabled) try report.warn("the setting for '{s}' is not applied; ez calls this rule '{s}'", .{ name, rule });
             return;
         }
@@ -334,13 +348,13 @@ test "unicorn and promise rules without a native version are warnings" {
 
 test "rules of the compat map without a native version are warnings" {
     try expectWarnings(
-        \\{"rules":{"no-unreachable":2,"no-unused-vars":2,"getter-return":2,"no-dupe-else-if":2,
+        \\{"rules":{"no-unreachable":2,"getter-return":2,"no-dupe-else-if":2,
         \\  "no-inner-declarations":2,"no-irregular-whitespace":2,"no-mixed-spaces-and-tabs":2,
         \\  "no-useless-escape":2,"prefer-const":2,"no-else-return":2,"prefer-template":2,
         \\  "no-unnecessary-type-assertion":2,"prefer-interface":2,
         \\  "@typescript-eslint/no-unnecessary-type-assertion":2,
         \\  "@typescript-eslint/prefer-interface":2}}
-    , .eslintrc, 15);
+    , .eslintrc, 14);
     try expectWarnings("{\"rules\":{\"prefer-const\":\"off\",\"no-constant-binary-expression\":2}}", .eslintrc, 0);
 }
 
@@ -406,4 +420,39 @@ test "a plugin rule ez has under its bare name says so" {
         "the setting for 'promise/avoid-new' is not applied; ez calls this rule 'avoid-new'",
         report.warnings.items[0],
     );
+}
+
+test "the options of no-unused-vars" {
+    for ([_][]const u8{
+        "\"error\"",
+        "[\"error\"]",
+        "[\"error\",\"local\"]",
+        "[\"error\",{}]",
+        \\["warn",{"vars":"all","args":"none","caughtErrors":"none","ignoreRestSiblings":true,
+        \\  "varsIgnorePattern":"^_","argsIgnorePattern":"^(?!used)","caughtErrorsIgnorePattern":"",
+        \\  "destructuredArrayIgnorePattern":"^_","ignoreClassWithStaticInitBlock":true,
+        \\  "ignoreUsingDeclarations":true,"reportUsedIgnorePattern":true}]
+        ,
+    }) |entry| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "{{\"rules\":{{\"no-unused-vars\":{s}}}}}", .{entry});
+        defer std.testing.allocator.free(source);
+        try expectWarnings(source, .ez, 0);
+    }
+    try expectFailure("{\"rules\":{\"no-unused-vars\":[2,\"some\"]}}", "rule 'no-unused-vars' takes \"all\", \"local\" or an object");
+    try expectFailure("{\"rules\":{\"no-unused-vars\":[2,{\"arg\":\"all\"}]}}", "option 'arg' of rule 'no-unused-vars' is not an option of this rule");
+    try expectFailure("{\"rules\":{\"no-unused-vars\":[0,{\"args\":\"some\"}]}}", "option 'args' of rule 'no-unused-vars' has an unknown value");
+    try expectFailure("{\"rules\":{\"no-unused-vars\":[2,{\"ignoreRestSiblings\":1}]}}", "option 'ignoreRestSiblings' of rule 'no-unused-vars' must be true or false");
+    try expectWarnings("{\"rules\":{\"no-unused-vars\":[2,{\"args\":\"all\"}]}}", .eslintrc, 1);
+}
+
+test "the no-unused-vars of typescript-eslint has no native version" {
+    for ([_]Format{ .ez, .eslintrc }) |format| {
+        var report = Report.init(std.testing.allocator);
+        defer report.deinit();
+        try check(std.testing.allocator, "{\"rules\":{\"@typescript-eslint/no-unused-vars\":2}}", format, &report);
+        try std.testing.expectEqualStrings(
+            "rule '@typescript-eslint/no-unused-vars' has no native version in ez and does not run",
+            report.warnings.items[0],
+        );
+    }
 }

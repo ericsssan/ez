@@ -220,6 +220,8 @@ pub const LintContext = struct {
     /// The names set by `/* global */` comments.
     /// Populated once by the linter before rules run; empty when no directives exist.
     inline_globals: InlineGlobals = .empty,
+    /// The lexer's comments, for directives that only one rule reads.
+    comments: inline_disable.Comments = .{},
     /// The file was parsed as CommonJS.
     commonjs: bool = false,
     /// Lazily-built TS type checker storage.  Pointer to a slot owned by
@@ -9786,23 +9788,11 @@ pub const LintContext = struct {
     /// match (test) succeeds iff seeding all start positions reaches any end.
     /// Returns false on parse error or unsupported huge input.
     pub fn regexPatternMatches(self: *const LintContext, pattern: []const u8, flags: []const u8, input: []const u8) bool {
-        if (input.len > RE_MAX_POS) return false;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
         const flag_set = regex_parser.Flags.fromString(flags);
-        const pat = regex_parser.parse(arena, pattern, .{ .flags = flag_set }) catch return false;
-        const m = ReMatcher{
-            .input = input,
-            .ignore_case = flag_set.ignore_case,
-            .multiline = flag_set.multiline,
-            .dot_all = flag_set.dot_all,
-        };
-        var seed: ReBits = .{};
-        var s: usize = 0;
-        while (s <= input.len) : (s += 1) seed.set(s);
-        var ends = m.matchAlts(pat.alternatives, &seed);
-        return !ends.isEmpty();
+        const pat = regex_parser.parse(arena_state.allocator(), pattern, .{ .flags = flag_set }) catch return false;
+        return testPattern(&pat, input, config_pattern_steps) orelse false;
     }
 
     /// dot-notation: a computed member `a["b"]` reducible to `a.b` (useDot),
@@ -14632,6 +14622,405 @@ fn isValidModifierGroup(body: []const u8, off: usize) bool {
     return pre_count + post_count > 0;
 }
 
+/// For the patterns of a config. Nested lookarounds or repeats can need more, and
+/// then do not match.
+const config_pattern_steps = 4_000_000;
+
+/// `RegExp.prototype.test`, or null when `input` is too long for the matcher or
+/// needs more than `max_steps` steps.
+fn testPattern(pattern: *const regex_parser.Pattern, input: []const u8, max_steps: u32) ?bool {
+    if (input.len > RE_MAX_POS) return null;
+    var steps_left = max_steps;
+    const m = ReMatcher{
+        .input = input,
+        .ignore_case = pattern.flags.ignore_case,
+        .multiline = pattern.flags.multiline,
+        .dot_all = pattern.flags.dot_all,
+        .steps_left = &steps_left,
+    };
+    var seed: ReBits = .{};
+    for (0..input.len + 1) |i| seed.set(i);
+    const ends = m.matchAlts(pattern.alternatives, &seed);
+    return if (steps_left == 0) null else !ends.isEmpty();
+}
+
+/// Checks a pattern by the grammar of the `u` flag, which has none of the
+/// leniencies for old patterns. Recurses into groups.
+const UnicodeSyntax = struct {
+    source: []const u8,
+    i: usize = 0,
+    /// What the matcher lacks.
+    unsupported: ?[]const u8 = null,
+
+    const Error = error{Invalid};
+    /// A code point can be the end of a range in a class.
+    const Escape = union(enum) { assertion, set, code_point: u32 };
+
+    fn check(self: *UnicodeSyntax) Error!void {
+        try self.alternatives();
+        if (self.i < self.source.len) return error.Invalid;
+    }
+
+    fn peek(self: *const UnicodeSyntax) ?u8 {
+        return if (self.i < self.source.len) self.source[self.i] else null;
+    }
+
+    fn eat(self: *UnicodeSyntax, text: []const u8) bool {
+        if (!std.mem.startsWith(u8, self.source[self.i..], text)) return false;
+        self.i += text.len;
+        return true;
+    }
+
+    fn alternatives(self: *UnicodeSyntax) Error!void {
+        while (self.peek()) |c| {
+            if (c == ')') return;
+            if (c == '|') {
+                self.i += 1;
+                continue;
+            }
+            if (try self.atom()) try self.quantifier();
+        }
+    }
+
+    /// Returns whether a quantifier may follow.
+    fn atom(self: *UnicodeSyntax) Error!bool {
+        switch (self.source[self.i]) {
+            '^', '$' => {
+                self.i += 1;
+                return false;
+            },
+            '(' => return self.group(),
+            '[' => try self.class(),
+            '\\' => return try self.escape(false) != .assertion,
+            '*', '+', '?', '{', '}', ']' => return error.Invalid,
+            else => self.i += 1,
+        }
+        return true;
+    }
+
+    fn quantifier(self: *UnicodeSyntax) Error!void {
+        if (self.eat("{")) {
+            const min = try self.number();
+            if (self.eat(",") and self.peek() != '}' and try self.number() < min) return error.Invalid;
+            if (!self.eat("}")) return error.Invalid;
+        } else if (!self.eat("*") and !self.eat("+") and !self.eat("?")) return;
+        _ = self.eat("?");
+    }
+
+    fn number(self: *UnicodeSyntax) Error!u32 {
+        const start = self.i;
+        while (self.peek()) |c| : (self.i += 1) if (!std.ascii.isDigit(c)) break;
+        return std.fmt.parseInt(u32, self.source[start..self.i], 10) catch error.Invalid;
+    }
+
+    fn group(self: *UnicodeSyntax) Error!bool {
+        self.i += 1;
+        var is_lookaround = false;
+        if (self.eat("?")) {
+            if (self.eat("=") or self.eat("!") or self.eat("<=") or self.eat("<!")) {
+                is_lookaround = true;
+            } else if (self.eat("<")) {
+                const end = std.mem.indexOfScalarPos(u8, self.source, self.i, '>') orelse return error.Invalid;
+                const name = self.source[self.i..end];
+                if (name.len == 0 or std.ascii.isDigit(name[0])) return error.Invalid;
+                // Valid only in different alternatives, and not in every engine.
+                const opening = self.source[self.i - "(?<".len .. end + 1];
+                if (std.mem.indexOf(u8, self.source[0 .. self.i - "(?<".len], opening) != null)
+                    self.unsupported = "uses a group name twice, which ez does not support";
+                for (name) |c| switch (c) {
+                    'a'...'z', 'A'...'Z', '0'...'9', '_', '$', 0x80...0xff => {},
+                    '\\' => self.unsupported = "has an escape in a group name, which ez does not support",
+                    '{', '}' => if (self.unsupported == null) return error.Invalid,
+                    else => return error.Invalid,
+                };
+                self.i = end + 1;
+            } else if (!self.eat(":")) {
+                if (!isValidModifierGroup(self.source, self.i)) return error.Invalid;
+                self.unsupported = "uses inline flags, which ez does not support";
+                self.i = std.mem.indexOfScalarPos(u8, self.source, self.i, ':').? + 1;
+            }
+        }
+        try self.alternatives();
+        if (!self.eat(")")) return error.Invalid;
+        return !is_lookaround;
+    }
+
+    fn class(self: *UnicodeSyntax) Error!void {
+        self.i += 1;
+        _ = self.eat("^");
+        while (!self.eat("]")) {
+            const first = try self.classAtom();
+            if (self.i + 1 >= self.source.len or self.source[self.i] != '-' or self.source[self.i + 1] == ']') continue;
+            self.i += 1;
+            const last = try self.classAtom();
+            if (first != .code_point or last != .code_point or first.code_point > last.code_point) return error.Invalid;
+        }
+    }
+
+    fn classAtom(self: *UnicodeSyntax) Error!Escape {
+        const c = self.peek() orelse return error.Invalid;
+        if (c == '\\') return self.escape(true);
+        const len = std.unicode.utf8ByteSequenceLength(c) catch return error.Invalid;
+        if (self.i + len > self.source.len) return error.Invalid;
+        const code_point = std.unicode.utf8Decode(self.source[self.i..][0..len]) catch return error.Invalid;
+        self.i += len;
+        return .{ .code_point = code_point };
+    }
+
+    fn escape(self: *UnicodeSyntax, in_class: bool) Error!Escape {
+        self.i += 1;
+        const c = self.peek() orelse return error.Invalid;
+        self.i += 1;
+        switch (c) {
+            'd', 'D', 's', 'S', 'w', 'W' => return .set,
+            'p', 'P' => {
+                const end = std.mem.indexOfScalarPos(u8, self.source, self.i, '}') orelse return error.Invalid;
+                if (!self.eat("{")) return error.Invalid;
+                self.i = end + 1;
+                self.unsupported = "uses a Unicode property escape, which ez does not support";
+                return .set;
+            },
+            'b' => if (!in_class) return .assertion,
+            'B' => return if (in_class) error.Invalid else .assertion,
+            '1'...'9', 'k' => {
+                if (in_class) return error.Invalid;
+                self.unsupported = "uses a backreference, which ez does not support";
+                return .set;
+            },
+            '0' => if (self.peek()) |next| if (std.ascii.isDigit(next)) return error.Invalid,
+            'c' => {
+                const letter = self.peek() orelse return error.Invalid;
+                if (!std.ascii.isAlphabetic(letter)) return error.Invalid;
+                self.i += 1;
+                self.unsupported = control_character;
+                return .{ .code_point = letter & 0x1f };
+            },
+            'f', 'n', 'r', 't', 'v' => {},
+            'x' => return .{ .code_point = try self.hex(2) },
+            'u' => {
+                if (self.eat("{")) {
+                    const end = std.mem.indexOfScalarPos(u8, self.source, self.i, '}') orelse return error.Invalid;
+                    const code_point = try self.hex(end - self.i);
+                    self.i = end + 1;
+                    return if (code_point > 0x10ffff) error.Invalid else .{ .code_point = code_point };
+                }
+                const unit = try self.hex(4);
+                if (unit & 0xfc00 != 0xd800 or !std.mem.startsWith(u8, self.source[self.i..], "\\u")) return .{ .code_point = unit };
+                const before = self.i;
+                self.i += 2;
+                const low = self.hex(4) catch 0;
+                if (low & 0xfc00 == 0xdc00) return .{ .code_point = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00) };
+                self.i = before;
+                return .{ .code_point = unit };
+            },
+            '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/' => return .{ .code_point = c },
+            '-' => return if (in_class) .{ .code_point = c } else error.Invalid,
+            else => return error.Invalid,
+        }
+        self.unsupported = control_character;
+        return .{ .code_point = switch (c) {
+            'b' => 0x08,
+            't' => '\t',
+            'n' => '\n',
+            'v' => 0x0b,
+            'f' => 0x0c,
+            'r' => '\r',
+            else => 0,
+        } };
+    }
+
+    const control_character = "uses a control character escape, which ez does not support";
+
+    fn hex(self: *UnicodeSyntax, len: usize) Error!u32 {
+        if (self.i + len > self.source.len) return error.Invalid;
+        const digits = self.source[self.i..][0..len];
+        for (digits) |c| if (!std.ascii.isHex(c)) return error.Invalid;
+        self.i += len;
+        return std.fmt.parseInt(u32, digits, 16) catch error.Invalid;
+    }
+};
+
+/// A regular expression from a rule's options, as `new RegExp(source, "u")`.
+pub const OptionPattern = struct {
+    source: []const u8,
+    pattern: regex_parser.Pattern,
+
+    /// Why ez cannot use `source`, or null when it can.
+    pub fn problem(source: []const u8) ?[]const u8 {
+        if (tooLarge(source)) |text| return text;
+        var syntax: UnicodeSyntax = .{ .source = source };
+        syntax.check() catch return "is not a valid regular expression";
+        return syntax.unsupported;
+    }
+
+    /// The parser and matcher recurse into groups and count repeats in a `u32`,
+    /// and the pattern can come from a comment in the linted file.
+    fn tooLarge(source: []const u8) ?[]const u8 {
+        if (source.len > 1000) return "is longer than 1000 bytes, which ez does not support";
+        var depth: u32 = 0;
+        var in_class = false;
+        var digits: u32 = 0;
+        var i: usize = 0;
+        while (i < source.len) : (i += 1) {
+            const c = source[i];
+            digits = if (std.ascii.isDigit(c)) digits + 1 else 0;
+            if (digits > 6) return "has a number of more than six digits, which ez does not support";
+            switch (c) {
+                '\\' => i += 1,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '(' => if (!in_class) {
+                    depth += 1;
+                    if (depth > 32) return "nests more than 32 groups, which ez does not support";
+                },
+                ')' => if (!in_class) {
+                    depth -|= 1;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// `arena` must outlive the pattern.
+    pub fn init(arena: std.mem.Allocator, source: []const u8) !OptionPattern {
+        return .{ .source = source, .pattern = try regex_parser.parse(arena, source, .{ .flags = .{ .unicode = true } }) };
+    }
+
+    /// Each lookaround inside another multiplies the steps for a long name.
+    const max_steps = 200_000;
+
+    /// Null when `input` is too long or takes too many steps to test.
+    pub fn matches(self: *const OptionPattern, input: []const u8) ?bool {
+        return testPattern(&self.pattern, input, max_steps);
+    }
+
+    /// `RegExp.prototype.toString`, which escapes `/` outside a class and line
+    /// terminators.
+    pub fn display(self: *const OptionPattern, arena: std.mem.Allocator) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(arena, '/');
+        var in_class = false;
+        var i: usize = 0;
+        while (i < self.source.len) : (i += 1) {
+            const c = self.source[i];
+            switch (c) {
+                '\\' => if (i + 1 < self.source.len and self.source[i + 1] != '\n' and self.source[i + 1] != '\r') {
+                    try out.append(arena, c);
+                    i += 1;
+                    try out.append(arena, self.source[i]);
+                    continue;
+                },
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '/' => if (!in_class) try out.append(arena, '\\'),
+                '\n' => {
+                    try out.appendSlice(arena, "\\n");
+                    continue;
+                },
+                '\r' => {
+                    try out.appendSlice(arena, "\\r");
+                    continue;
+                },
+                else => {},
+            }
+            if (c != '\\') try out.append(arena, c);
+        }
+        try out.appendSlice(arena, "/u");
+        return out.items;
+    }
+};
+
+test "OptionPattern matches like RegExp.prototype.test" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "^_", "_a", true },           .{ "^_", "a_", false },
+        .{ "_{2}", "a__b", true },       .{ "_{2}", "a_b", false },
+        .{ "[a-z]{3,}$", "Aabc", true }, .{ "[a-z]{3,}$", "Aab", false },
+        .{ "(?:ab){2}", "xabab", true }, .{ "(?:ab){2}", "xabb", false },
+        .{ "(?<=a)b", "ab", true },      .{ "(?<=a)b", "cb", false },
+        .{ "(?<!a)b", "ab", false },     .{ "(?<!a)b", "cb", true },
+        .{ "^(?!keep)", "keepA", false }, .{ "^(?!keep)", "a", true },
+        .{ "^.$", "\u{e9}", true },      .{ "(?:){3}a", "a", true },
+        .{ "^(?:a|_a){4}$", "a_aaa", true }, .{ "^(?:a|_a){4}$", "a_aa", false },
+    };
+    for (cases) |case| {
+        const pattern = try OptionPattern.init(arena_state.allocator(), case[0]);
+        try std.testing.expectEqual(case[2], pattern.matches(case[1]).?);
+    }
+    const long: [RE_MAX_POS + 1]u8 = @splat('a');
+    try std.testing.expectEqual(null, (try OptionPattern.init(arena_state.allocator(), "a")).matches(&long));
+    const nested = try OptionPattern.init(arena_state.allocator(), "(?=.*(?=.*(?=.*c)))");
+    try std.testing.expectEqual(null, nested.matches(&@as([1000]u8, @splat('a'))));
+}
+
+test "OptionPattern rejects patterns too large for the parser or the matcher" {
+    const deep = @as([33]u8, @splat('(')) ++ "a" ++ @as([33]u8, @splat(')'));
+    for ([_][]const u8{ deep, "(a*){4294967295}", "a{99999999999}", &@as([1001]u8, @splat('|')) }) |source| {
+        try std.testing.expect(OptionPattern.problem(source) != null);
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ deep[1 .. deep.len - 1], "(a*){999999}", "(){999999}b", "[((]{2}()()" }) |source| {
+        try std.testing.expectEqual(null, OptionPattern.problem(source));
+        _ = (try OptionPattern.init(arena_state.allocator(), source)).matches(&@as([100]u8, @splat('a')));
+    }
+}
+
+test "OptionPattern rejects what is invalid under the u flag" {
+    for ([_][]const u8{
+        "a*{2}", "x{2,1}", "[z-a]", "]", "}", "a{", "{1}", "\\-", "\\a", "\\_", "a**", "^*", "(?=a)*", "(?<=a)?", "\\b+",
+        "[\\w-a]", "[a-\\d]", "[\\B]", "[a", "(a", "a)", "\\", "\\x6", "\\u006", "\\u{110000}", "\\u{}", "[\\u{62}-a]", "\\00",
+        "(?<>a)", "(?<1>a)", "(?a)", "\\pL",
+    }) |source| try std.testing.expectEqualStrings("is not a valid regular expression", OptionPattern.problem(source) orelse source);
+    for ([_][]const u8{
+        "a*?", "x{1,2}?", "x{2,2}", "x{1,}", "[a-z-]", "[-a]", "[\\-]", "[a\\-z]", "[]", "[^]", "[(?{*]", "(?:a)+", "a||b", "\\/", "\\x61",
+        "[\\w-]", "[\\ud83d\\ude00-\\ud83d\\ude01]", "(?<é>a)", "(?<$a>b)", "\\u0061{2}", "",
+    }) |source| try std.testing.expectEqualStrings("", OptionPattern.problem(source) orelse "");
+}
+
+test "the steps of a pattern count the size of its character classes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const name: [1000]u8 = @splat('a');
+    const pattern = try OptionPattern.init(arena_state.allocator(), "(?:[" ++ @as([880]u8, @splat('b')) ++ "]|a)*c");
+    try std.testing.expectEqual(null, pattern.matches(&name));
+    for ([_][]const u8{ "^[a-zA-Z_$][\\w$]*$", "^(?!.*b)a", "[a-c]{3,}$" }) |source|
+        try std.testing.expect((try OptionPattern.init(arena_state.allocator(), source)).matches(&name).?);
+}
+
+test "patterns of a config with huge or nested repeats" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const name: [1000]u8 = @splat('a');
+    for ([_]struct { []const u8, ?bool }{
+        .{ "(){4294967295}", true },
+        .{ "a{99999999999999}", false },
+        .{ "a{0,99999999999999}$", true },
+        .{ "\\99999999999999", false },
+        .{ "(((a{999}){999}){999}){999}", false },
+        .{ "((((){999}){999}){999}){999}b", null },
+        .{ "(?<=(?<=(?<=a*b)a*b)a*b)c", null },
+    }) |case| {
+        const pattern = try regex_parser.parse(arena_state.allocator(), case[0], .{ .flags = .{ .unicode = true } });
+        try std.testing.expectEqual(case[1], testPattern(&pattern, &name, config_pattern_steps));
+    }
+}
+
+test "OptionPattern names what it cannot use and prints its source as JavaScript does" {
+    for ([_][]const u8{ "(", "\\p{Lu}", "(a)\\1", "\\n", "(?i:a)" }) |source|
+        try std.testing.expect(OptionPattern.problem(source) != null);
+    for ([_][]const u8{ "^_", "a|b", "(?<name>a)", "[\\w$]+", "\\u{61}" }) |source|
+        try std.testing.expectEqual(null, OptionPattern.problem(source));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_][2][]const u8{ .{ "^_", "/^_/u" }, .{ "a/b[/]\\/", "/a\\/b[/]\\//u" } }) |case| {
+        const pattern = try OptionPattern.init(arena_state.allocator(), case[0]);
+        try std.testing.expectEqualStrings(case[1], try pattern.display(arena_state.allocator()));
+    }
+}
+
 // ── Regex matcher (powerset-NFA over regex_parser AST) ──────────────────────
 // Implements RegExp.prototype.test for the regex subset used by rule OPTIONS:
 // anchors, char classes, groups, alternation, quantifiers, common escapes.
@@ -14639,8 +15028,8 @@ fn isValidModifierGroup(body: []const u8, off: usize) bool {
 // the O(pattern * input^2) powerset closure are comfortably fast. Each AST
 // helper maps a SET of reachable positions to the set after matching a node,
 // so a single seeded-everywhere call covers all start offsets (test semantics).
-// Unsupported (rare in option patterns): backrefs (→ no match), lookbehind
-// (→ pass-through zero-width), \p{...} unicode properties (→ no match).
+// Unsupported (rare in option patterns): backrefs and \p{...} unicode
+// properties (→ no match).
 const RE_MAX_POS: usize = 1024;
 const RE_WORDS: usize = RE_MAX_POS / 64 + 1;
 
@@ -14669,15 +15058,47 @@ const ReBits = struct {
     }
 };
 
+/// The positions in a set. Do not add to the set meanwhile.
+const ReIterator = struct {
+    set: *const ReBits,
+    index: usize = 0,
+    word: u64,
+
+    fn init(set: *const ReBits) ReIterator {
+        return .{ .set = set, .word = set.words[0] };
+    }
+    fn next(self: *ReIterator) ?usize {
+        while (self.word == 0) {
+            self.index += 1;
+            if (self.index == RE_WORDS) return null;
+            self.word = self.set.words[self.index];
+        }
+        defer self.word &= self.word - 1;
+        return self.index * 64 + @ctz(self.word);
+    }
+};
+
 const ReMatcher = struct {
     input: []const u8,
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
+    /// Counts down by the work done, where one step is about one comparison of a
+    /// character. At zero nothing matches.
+    steps_left: *u32,
+
+    /// What handling a few position sets costs, whatever is in them.
+    const set_steps = 16;
+
+    fn spend(self: *const ReMatcher, steps: usize) bool {
+        self.steps_left.* -|= @intCast(@min(steps, std.math.maxInt(u32)));
+        return self.steps_left.* > 0;
+    }
 
     fn matchAlts(self: *const ReMatcher, alts: []regex_parser.Alternative, from: *const ReBits) ReBits {
         var out: ReBits = .{};
         for (alts) |alt| {
+            if (!self.spend(set_steps)) break;
             var r = self.matchAlt(alt.terms, from);
             out.orWith(&r);
         }
@@ -14697,11 +15118,18 @@ const ReMatcher = struct {
         const qmin: u32 = if (term.quantifier) |q| q.min else 1;
         const qmax: u32 = if (term.quantifier) |q| q.max else 1;
         var out: ReBits = .{};
-        if (qmin == 0) out.orWith(from);
-        var cur: ReBits = from.*;
-        var visited: ReBits = from.*;
         const cap: u32 = @intCast(self.input.len + 2);
-        var rep: u32 = 1;
+        // The required repetitions count each step, so a position may be
+        // reached again. After `cap` steps every path holds an empty match and
+        // more steps reach nothing new.
+        var cur: ReBits = from.*;
+        for (1..@max(1, @min(qmin, cap))) |_| {
+            cur = self.matchAtomSet(&term.atom, &cur);
+            if (cur.isEmpty()) return out;
+        }
+        if (qmin == 0) out.orWith(from);
+        var visited: ReBits = if (qmin <= 1) from.* else .{};
+        var rep: u32 = @max(1, qmin);
         while (rep <= qmax) : (rep += 1) {
             const nxt = self.matchAtomSet(&term.atom, &cur);
             if (nxt.isEmpty()) break;
@@ -14713,47 +15141,46 @@ const ReMatcher = struct {
             if (fresh.isEmpty()) break;
             visited.orWith(&fresh);
             cur = fresh;
-            if (rep >= cap) break;
+            if (rep == qmax or rep -| qmin >= cap) break;
         }
         return out;
     }
 
     fn matchAtomSet(self: *const ReMatcher, atom: *const regex_parser.Atom, from: *const ReBits) ReBits {
         var out: ReBits = .{};
+        if (!self.spend(set_steps)) return out;
+        var positions = ReIterator.init(from);
         switch (atom.*) {
             .character, .char_set, .char_class => {
-                var p: usize = 0;
-                while (p < self.input.len) : (p += 1) {
-                    if (!from.isSet(p)) continue;
-                    const cp_len = self.decodeLen(p);
-                    const cp = self.decodeCp(p);
-                    if (self.atomMatchesCp(atom, cp)) out.set(p + cp_len);
+                const comparisons = if (atom.* == .char_class) 1 + atom.char_class.elements.len else 1;
+                while (positions.next()) |p| {
+                    if (p == self.input.len or !self.spend(comparisons)) break;
+                    if (self.atomMatchesCp(atom, self.decodeCp(p))) out.set(p + self.decodeLen(p));
                 }
             },
-            .assertion => |as| {
-                var p: usize = 0;
-                while (p <= self.input.len) : (p += 1) {
-                    if (!from.isSet(p)) continue;
-                    if (self.assertHolds(as.kind, p)) out.set(p);
-                }
+            .assertion => |as| while (positions.next()) |p| {
+                if (!self.spend(1)) break;
+                if (self.assertHolds(as.kind, p)) out.set(p);
             },
             .group => |g| {
                 switch (g.kind) {
-                    .lookahead, .neg_lookahead => {
-                        var p: usize = 0;
-                        while (p <= self.input.len) : (p += 1) {
-                            if (!from.isSet(p)) continue;
-                            var seed: ReBits = .{};
-                            seed.set(p);
-                            var inner = self.matchAlts(g.alternatives, &seed);
-                            const matched = !inner.isEmpty();
-                            const ok = if (g.kind == .lookahead) matched else !matched;
-                            if (ok) out.set(p);
-                        }
+                    .lookahead, .neg_lookahead => while (positions.next()) |p| {
+                        if (!self.spend(set_steps)) break;
+                        var seed: ReBits = .{};
+                        seed.set(p);
+                        const inner = self.matchAlts(g.alternatives, &seed);
+                        if (inner.isEmpty() != (g.kind == .lookahead)) out.set(p);
                     },
                     .lookbehind, .neg_lookbehind => {
-                        // Unsupported precisely — treat as zero-width pass-through.
-                        out.orWith(from);
+                        // Matches when some earlier start reaches `p`.
+                        var before: ReBits = .{};
+                        var start: usize = 0;
+                        while (positions.next()) |p| {
+                            if (!self.spend(set_steps)) break;
+                            while (start <= p) : (start += 1) before.set(start);
+                            const inner = self.matchAlts(g.alternatives, &before);
+                            if (inner.isSet(p) == (g.kind == .lookbehind)) out.set(p);
+                        }
                     },
                     else => {
                         out = self.matchAlts(g.alternatives, from);

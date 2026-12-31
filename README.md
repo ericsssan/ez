@@ -100,7 +100,9 @@ noted:
   `eslint-disable` and `eslint-enable` in `/* */` only. These take a
   comma-separated list of rules and an optional `-- reason`.
 - ESLint's `/* eslint rule: off */` (or `warn`, `error`) sets the severity of an
-  enabled rule for the whole file. Rule options in the comment are ignored.
+  enabled rule for the whole file. Rule options in the comment are ignored,
+  except those of `no-unused-vars`. If ez cannot use one of those, the rule
+  reports nothing in that file.
 
 `ez-enable` does not undo `eslint-disable`, and `eslint-enable` does not undo
 `ez-disable`.
@@ -114,7 +116,9 @@ Reports from JavaScript plugin rules go through a simpler filter, which reads
 only `eslint-disable*` and `eslint-enable` comments. A block comment has to open
 and close on one line, a `-- reason` is read as part of the rule list, so a
 comment with one rule name or none stops matching, and
-`/* eslint rule: off */` is not applied.
+`/* eslint rule: off */` is not applied. That includes `no-unused-vars`, which the
+Node.js API and `bin/ez.js` run as JavaScript: `ez-disable` comments and an
+`eslint` comment have no effect on it there.
 
 `zig-out/bin/ez --lint --format=json src/` prints one JSON array with an object
 per diagnostic, and no summary line:
@@ -133,6 +137,16 @@ errors such as an unreadable file, which carry a `message`. Parse errors have
 same as for text output. This shape is not the JS CLI's `--json` output, which
 is an array of `{file, diagnostics}` objects with numeric severities (1 warning,
 2 error).
+
+### no-unused-vars
+
+Without a config, `zig-out/bin/ez --lint` warns about unused variables. The
+native rule takes the options of ESLint's. An ignore pattern is a regular
+expression with the `u` flag, without backreferences, `\p{…}`, inline flags,
+control character escapes such as `\n`, escapes in group names or two groups of
+one name. It can have up to 1000 bytes, 32 nested groups and numbers of six
+digits. A name that is longer than 1024 bytes, or that takes too long to match,
+counts as ignored.
 
 ### Unused exports in a closed project
 
@@ -232,7 +246,9 @@ The native CLI does not skip a config, or a rule or preset in it, that it cannot
 use. It exits 2, naming the file and the reason, when a config file
 (`ez.config.json`, `.eslintrc.json` with `--eslint-compat`, or the `--config`
 file) cannot be read or is not valid JSON, when a setting that ez reads has the
-wrong shape or an invalid severity, and when a rule or category name is mistyped.
+wrong shape or an invalid severity, when a rule or category name is mistyped,
+and when, in an ez config, `no-unused-vars` has an option that ESLint rejects or
+ez does not support.
 For presets, that means an `eslint:` name other than `eslint:recommended` and
 `eslint:all`, or, in `ez.config.json`, a name close to `recommended` or `strict`,
 or `all` in another case or with one character added. A rule or preset that ez has
@@ -242,7 +258,8 @@ without a plugin prefix is mistyped. It cannot check names with another plugin's
 prefix, or of shareable configs, so those are only warned about.
 
 `.eslintrc.json` may have comments and a byte order mark, as in ESLint. Only its
-`extends` and `rules` are applied; `overrides` is warned about. The token and AST
+`extends` and `rules` are applied; `overrides` and the options of
+`no-unused-vars` are warned about. The token and AST
 dumps do not check rule, preset or category names.
 
 `bin/ez.js` looks for `eslint.config.js`, `.mjs` or `.cjs` in the current

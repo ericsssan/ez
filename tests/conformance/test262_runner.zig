@@ -226,12 +226,13 @@ fn tryParseDetailed(allocator: std.mem.Allocator, source: []const u8, is_module:
 
     // Run lint rules for must-reject tests to catch early errors via lint rules.
     const lint_diags = ez.linter.lint(allocator, &tree, &sem, null, .js) catch return .{ .has_error = false, .detail = .{ .kind = .lint, .count = 0 } };
-    if (lint_diags.len > 0) {
-        allocator.free(lint_diags);
-        return .{ .has_error = true, .detail = .{ .kind = .lint, .count = @intCast(lint_diags.len) } };
+    defer allocator.free(lint_diags);
+    var count: u32 = 0;
+    for (lint_diags) |diag| {
+        // An unused variable is no early error.
+        if (!std.mem.eql(u8, ez.linter.rule_names[diag.rule_index], "no-unused-vars")) count += 1;
     }
-    allocator.free(lint_diags);
-    return .{ .has_error = false, .detail = .{ .kind = .lint, .count = 0 } };
+    return .{ .has_error = count > 0, .detail = .{ .kind = .lint, .count = count } };
 }
 
 const TestKind = enum { must_reject, must_parse, skip };
