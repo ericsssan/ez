@@ -24,8 +24,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   old line and a null `message`. Some messages of core rules are left out too,
   so match both shapes; in the new one the rule is the last parenthesized name
   on the line (#30).
-- The text output of the Node.js CLI also escapes line separators and characters
-  that are invisible or change the text direction (#30).
+- The text output of the Node.js CLI also escapes line separators, text
+  direction characters, and zero-width spaces and joiners (#30).
 - The `ez` binary has a native `no-unused-vars`, on by default as a warning,
   ported from ESLint 10.16.0 with all its options. It does not yet match every
   ESLint report. A config option it cannot use, such as an ignore pattern

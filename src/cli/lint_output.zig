@@ -111,8 +111,8 @@ const Message = struct {
 };
 
 /// Escapes what `escapeHumanOutput` in js/native-message.js escapes: control
-/// characters, line separators, characters that are invisible or change the
-/// text direction, and the `::` and `##` that start a command in a CI log.
+/// characters, line separators, text direction characters, zero-width spaces
+/// and joiners, and the `::` and `##` that start a command in a CI log.
 /// Bytes that are not UTF-8 become U+FFFD.
 const Escaper = struct {
     writer: *std.Io.Writer,
