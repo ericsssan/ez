@@ -1764,9 +1764,7 @@ function emitWriteRefOfBindingHandler(handler, _ctx) {
       // "'{{name}}' is read-only." template.
       lines.push(`        const report_node = ctx.writeRefReportNode(id_node);`);
       lines.push(`        const __name = ctx.tokenText(ctx.nodeMainToken(id_node));`);
-      lines.push(`        ctx.reportWithMessageIdAndData(report_node, "${zigStr(handler.messageId)}", &[_]@import("../../lint_context.zig").MessageDataEntry{`);
-      lines.push(`            .{ .key = "name", .val = __name },`);
-      lines.push(`        });`);
+      lines.push(`        ctx.reportWithName(report_node, "${zigStr(handler.messageId)}", __name);`);
     } else {
       lines.push(`        ctx.reportWithMessageId(id_node, "${zigStr(handler.messageId)}");`);
     }
@@ -1804,9 +1802,7 @@ function emitWriteRefOfBindingHandler(handler, _ctx) {
     lines.push(`        const wkm = ctx.argOfWellKnownMutation(id_node);`);
     lines.push(`        if (wkm != .none) {`);
     lines.push(`            const __name_wkm = ctx.tokenText(ctx.nodeMainToken(id_node));`);
-    lines.push(`            ctx.reportWithMessageIdAndData(wkm, "${zigStr(handler.namespaceMemberMessageId)}", &[_]@import("../../lint_context.zig").MessageDataEntry{`);
-    lines.push(`                .{ .key = "name", .val = __name_wkm },`);
-    lines.push(`            });`);
+    lines.push(`            ctx.reportWithName(wkm, "${zigStr(handler.namespaceMemberMessageId)}", __name_wkm);`);
     lines.push(`            continue;`);
     lines.push(`        }`);
     lines.push(`        if (!is_member) continue;`);
@@ -1824,9 +1820,7 @@ function emitWriteRefOfBindingHandler(handler, _ctx) {
     // the inner result is the pattern node; the outer is the assignment.
     lines.push(`        const member_write_node = ctx.writeRefReportNode(qualifies);`);
     lines.push(`        const __name = ctx.tokenText(ctx.nodeMainToken(id_node));`);
-    lines.push(`        ctx.reportWithMessageIdAndData(member_write_node, "${zigStr(handler.namespaceMemberMessageId)}", &[_]@import("../../lint_context.zig").MessageDataEntry{`);
-    lines.push(`            .{ .key = "name", .val = __name },`);
-    lines.push(`        });`);
+    lines.push(`        ctx.reportWithName(member_write_node, "${zigStr(handler.namespaceMemberMessageId)}", __name);`);
     lines.push(`    }`);
   }
   lines.push(`}`);

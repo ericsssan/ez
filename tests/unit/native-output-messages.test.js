@@ -6,6 +6,7 @@ const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require(
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const root = join(__dirname, "../..");
+const { buildNativeConfig, lintSourceNative } = require("../../js/index");
 const { escapeHumanOutput } = require("../../js/native-message");
 const templates = require("../../scripts/eslint-message-templates.json");
 const exceptions = require("../../scripts/native-message-exceptions.json");
@@ -211,6 +212,55 @@ test("no placeholder is left with every rule on", () => {
     if (d.message === null) expect([d.rule, excepted]).toEqual([d.rule, true]);
   }
 }, 30_000);
+
+test("a message on the exception list is not printed", () => {
+  withDirectory(cwd => {
+    // Both have a template and all its data.
+    const listed = {
+      "accessor-pairs/missingGetterInObjectLiteral": "f({ set a(v) { g(v); } });\n",
+      "no-empty-function/unexpected": "f(function () {});\n",
+    };
+    for (const [name, code] of Object.entries(listed)) {
+      expect(exceptions.messages).toContain(name);
+      const rule = name.split("/")[0];
+      writeFileSync(join(cwd, "a.js"), code);
+      const json = JSON.parse(runBinary(cwd, [`--rule=${rule}`, "--format=json", "a.js"]).stdout);
+      expect(json.map(d => [d.rule, d.message])).toEqual([[rule, null]]);
+      expect(runBinary(cwd, [`--rule=${rule}`, "a.js"]).stdout).toBe(`a.js:1:${json[0].column}: warning(${rule})\n`);
+    }
+  });
+});
+
+test("names written with escapes are decoded as in ESLint", () => {
+  const languageOptions = { sourceType: "module", ecmaVersion: 2026 };
+  const sources = {
+    "no-undef": ["\\u0061b;", "\\u{61}b;"],
+    "no-param-reassign": ["function f(\\u0061) { \\u{61} = 1; }"],
+    "no-import-assign": [
+      "import \\u0061, * as n\\u0073 from 'm'; \\u0061 = 1; n\\u0073.x = 1; Object.assign(n\\u{73}, {});",
+    ],
+    "no-use-before-define": ["l\\u0061ter; const l\\u0061ter = 1;"],
+    "no-unassigned-vars": ["let un\\u0061; f(un\\u0061);"],
+    "no-dupe-keys": [
+      "f({ 'a\\x62': 1, 'a\\x62': 2, '\\b\\u{1f600}\\ud83d\\ude00\\0': 1, '\\b\\u{1f600}\\ud83d\\ude00\\0': 2 });",
+      "f({ [`a\\tb\r\nc\\\nd`]: 1, [`a\\tb\r\nc\\\nd`]: 2, \\u0061: 1, \\u0061: 2, [/\\d/]: 1, [/\\d/]: 2 });",
+    ],
+    "sort-keys": ["f({ 'b\\x62': 1, \\u0061: 2, [/\\d/]: 3 });"],
+  };
+  const list = Object.entries(sources).flatMap(([rule, codes]) => codes.map(code => ({ rule, code, languageOptions })));
+  expect(compare(list).size).toBe(8);
+});
+
+test("an empty custom message of no-restricted-globals counts as none", () => {
+  const languageOptions = { sourceType: "module", ecmaVersion: 2026, globals: { window: "readonly", c: "readonly" } };
+  const globals = [{ name: "c", message: "" }];
+  const rule = "no-restricted-globals";
+  expect([...compare([{ rule, code: "c;", options: globals, languageOptions }])]).toEqual([`${rule}/defaultMessage`]);
+  const config = buildNativeConfig({
+    rules: { [rule]: ["error", { globals, checkGlobalObject: true }] }, languageOptions,
+  });
+  expect(lintSourceNative("window.c;", { lang: "js", config }).map(d => [d.messageId, d.data])).toEqual([["defaultMessage", { name: "c" }]]);
+});
 
 test("a message is the same for a file, a directory and every strategy", () => {
   withDirectory(cwd => {

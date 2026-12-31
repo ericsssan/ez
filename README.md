@@ -121,8 +121,10 @@ Node.js API and `bin/ez.js` run as JavaScript: `ez-disable` comments and an
 `eslint` comment have no effect on it there.
 
 `zig-out/bin/ez --lint src/` prints one line per diagnostic, with ESLint's
-message where ez has it and only the rule name where it does not. Control
-characters in a message are escaped, and so are `::` and `##`:
+message where ez has it and only the rule name where it does not. A message
+shows control characters, line separators, `::`, `##` and characters that are
+invisible or change the text direction as escapes such as `\u202e`. That
+includes the zero-width joiners of some scripts and emoji:
 
 ```text
 src/a.js:3:1: warning: Unexpected 'debugger' statement. (no-debugger)

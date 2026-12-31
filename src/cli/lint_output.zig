@@ -111,8 +111,9 @@ const Message = struct {
 };
 
 /// Escapes what `escapeHumanOutput` in js/native-message.js escapes: control
-/// characters, and the `::` and `##` that start a command in a CI log. Bytes
-/// that are not UTF-8 become U+FFFD.
+/// characters, line separators, characters that are invisible or change the
+/// text direction, and the `::` and `##` that start a command in a CI log.
+/// Bytes that are not UTF-8 become U+FFFD.
 const Escaper = struct {
     writer: *std.Io.Writer,
     /// A `:` or `#` not written yet, as the next part may start with another.
@@ -153,6 +154,7 @@ const Escaper = struct {
                 '\r' => try self.writer.writeAll("\\r"),
                 '\t' => try self.writer.writeAll("\\t"),
                 0...8, 11, 12, 14...0x1f, 0x7f...0x9f => try self.writer.print("\\u{x:0>4}", .{code}),
+                0x61c, 0x200b...0x200f, 0x2028...0x202e, 0x2060, 0x2066...0x2069, 0xfeff => try self.writer.print("\\u{x:0>4}", .{code}),
                 else => try self.writer.writeAll(char),
             }
             i += len;
@@ -224,6 +226,16 @@ test "text output escapes what could break a line or a terminal" {
         unusedVar("a\n\r\t\x1b[31m\x7f\u{85}é::b:::##c#", &data),
         ": 'a\\n\\r\\t\\u001b[31m\\u007f\\u0085é\\x3a\\x3ab\\x3a\\x3a:\\x23\\x23c#' is defined but never used. (no-unused-vars)",
         "\"'a\\n\\r\\t\\u001b[31m\\u007f\u{85}é::b:::##c#' is defined but never used.\"",
+    );
+}
+
+test "text output escapes invisible and direction characters" {
+    var data: [3]lint_context.MessageDataEntry = undefined;
+    const name = "\u{61c}\u{200b}\u{200f}\u{2027}\u{2028}\u{202e}\u{202f}\u{2060}\u{2066}\u{2069}\u{feff}";
+    try expectOutput(
+        unusedVar(name, &data),
+        ": '\\u061c\\u200b\\u200f\u{2027}\\u2028\\u202e\u{202f}\\u2060\\u2066\\u2069\\ufeff' is defined but never used. (no-unused-vars)",
+        "\"'" ++ name ++ "' is defined but never used.\"",
     );
 }
 

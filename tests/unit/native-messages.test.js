@@ -350,6 +350,15 @@ test("human messages escape multiline operands and runner commands", () => {
   expect(escaped).not.toContain("##[error]");
   expect(JSON.parse(JSON.stringify({ message: raw })).message).toBe(raw);
 });
+test("human messages escape invisible and direction characters", () => {
+  const hidden = [
+    0x061c, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
+    0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff,
+  ];
+  const escaped = hidden.map(c => "\\u" + c.toString(16).padStart(4, "0")).join("");
+  expect(escapeHumanOutput(String.fromCharCode(...hidden))).toBe(escaped);
+  expect(escapeHumanOutput("\u061b\u2010\u2027\u202f\u2061é😀")).toBe("\u061b\u2010\u2027\u202f\u2061é😀");
+});
 for (const [prefix, line, column] of [["const emoji = \"😀\"; ", 1, 27], ["// x\r", 2, 7], ["// x\r\n", 2, 7]]) {
   test(`shadow location uses UTF-16 after ${JSON.stringify(prefix)}`, () => {
     const source = prefix + "const value = 1; function f() { const value = 2; return value; }";

@@ -22,7 +22,6 @@ const NodeIndex = ast.NodeIndex;
 const Node = ast.Node;
 const LintContext = @import("../../lint_context.zig").LintContext;
 const RuleMeta = @import("../rule.zig").RuleMeta;
-const MessageDataEntry = @import("../../lint_context.zig").MessageDataEntry;
 const symbol_mod = parser.symbol;
 const scope_mod = parser.scope;
 const reference_mod = parser.reference;
@@ -441,9 +440,7 @@ pub fn runWithMessageId(ctx: *const LintContext, message_id: []const u8) void {
 
         if (should_flag) {
             const name = ctx.tokenText(ctx.nodeMainToken(ref_node));
-            ctx.reportWithMessageIdAndData(ref_node, message_id, &[_]MessageDataEntry{
-                .{ .key = "name", .val = name },
-            });
+            ctx.reportWithName(ref_node, message_id, name);
         }
     }
 }

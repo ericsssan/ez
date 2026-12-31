@@ -3024,7 +3024,7 @@ pub const LintContext = struct {
             if (item.object.get("name")) |n| {
                 if (n == .string and std.mem.eql(u8, n.string, name)) {
                     if (item.object.get("message")) |m| {
-                        if (m == .string) return m.string;
+                        if (m == .string and m.string.len > 0) return m.string;
                     }
                 }
             }
@@ -3036,7 +3036,7 @@ pub const LintContext = struct {
                         const n = gi.object.get("name") orelse continue;
                         if (n != .string or !std.mem.eql(u8, n.string, name)) continue;
                         const m = gi.object.get("message") orelse return null;
-                        if (m == .string) return m.string;
+                        if (m == .string and m.string.len > 0) return m.string;
                     }
                 }
             }
@@ -3929,10 +3929,21 @@ pub const LintContext = struct {
             if (!collision) continue;
             // Report at the property's key node (matches ESLint location).
             const key_node = self.propertyEntryKeyNode(pi);
+            const decoded = self.decodedKey(key_node, ni);
+            defer if (decoded) |name| self.allocator.free(name);
             self.reportWithMessageIdAndData(key_node, message_id, &[_]MessageDataEntry{
-                .{ .key = "name", .val = ni },
+                .{ .key = "name", .val = decoded orelse ni },
             });
         }
+    }
+
+    /// The name of a property whose key is written with escapes, for a message.
+    /// Null when `raw`, the source text of the name, is the name itself.
+    fn decodedKey(self: *const LintContext, key: NodeIndex, raw: []const u8) ?[]u8 {
+        // A regex key is named by its source text.
+        if (self.ast.nodeTag(key) == .regex_literal) return null;
+        if (std.mem.indexOfAny(u8, raw, "\\\r") == null) return null;
+        return decodeEscapes(self.allocator, raw) catch null;
     }
 
     /// Return the key node of a property entry (for shorthand_property, the
@@ -8869,9 +8880,7 @@ pub const LintContext = struct {
                 }
                 if (parent != .none and self.ast.nodeTag(parent) == .typeof_expr) continue;
             }
-            self.reportWithMessageIdAndData(id_node, message_id, &[_]MessageDataEntry{
-                .{ .key = "name", .val = name },
-            });
+            self.reportWithName(id_node, message_id, name);
         }
     }
 
@@ -9485,6 +9494,14 @@ pub const LintContext = struct {
         });
     }
 
+    /// Report at a node with the identifier `raw`, as written in the source,
+    /// for `{{name}}`.
+    pub fn reportWithName(self: *const LintContext, node_idx: NodeIndex, message_id: []const u8, raw: []const u8) void {
+        const name = self.identifierForDisplay(raw);
+        defer if (name.storage) |storage| self.allocator.free(storage);
+        self.reportWithMessageIdAndData(node_idx, message_id, &.{.{ .key = "name", .val = name.text }});
+    }
+
     pub fn reportSpanWithMessageIdAndData(
         self: *const LintContext,
         span: Span,
@@ -10058,6 +10075,7 @@ pub const LintContext = struct {
         var num_keys = members.len;
         if (num_keys > 0 and members[num_keys - 1] == @intFromEnum(NodeIndex.none)) num_keys -= 1;
         var prev_name: ?[]const u8 = null;
+        var prev_key: NodeIndex = .none;
         var prev_node: NodeIndex = .none;
         var prev_blank = false;
         for (members[0..num_keys]) |raw| {
@@ -10078,20 +10096,29 @@ pub const LintContext = struct {
             var blank = prev_blank;
             if (allow_line_sep and prev_node != .none and !blank and self.sortKeyBlankLineBetween(prev_node, member)) blank = true;
             const old_prev = prev_name;
+            const old_prev_key = prev_key;
+            const this_key = self.propertyEntryKeyNode(member);
             prev_node = member;
-            if (this_name != null) prev_name = this_name;
+            if (this_name != null) {
+                prev_name = this_name;
+                prev_key = this_key;
+            }
             if (allow_line_sep and blank) {
                 prev_blank = (this_name == null);
                 continue;
             }
             if (old_prev == null or this_name == null or num_keys < min_keys) continue;
             if (!sortKeyValidOrder(order, insensitive, natural, old_prev.?, this_name.?)) {
-                self.reportSpanWithMessageIdAndData(self.nodeSpan(self.propertyEntryKeyNode(member)), "sortKeys", &[_]MessageDataEntry{
+                const this_decoded = self.decodedKey(this_key, this_name.?);
+                defer if (this_decoded) |name| self.allocator.free(name);
+                const prev_decoded = self.decodedKey(old_prev_key, old_prev.?);
+                defer if (prev_decoded) |name| self.allocator.free(name);
+                self.reportSpanWithMessageIdAndData(self.nodeSpan(this_key), "sortKeys", &[_]MessageDataEntry{
                     .{ .key = "natural", .val = if (natural) "natural " else "" },
                     .{ .key = "insensitive", .val = if (insensitive) "insensitive " else "" },
                     .{ .key = "order", .val = order },
-                    .{ .key = "thisName", .val = this_name.? },
-                    .{ .key = "prevName", .val = old_prev.? },
+                    .{ .key = "thisName", .val = this_decoded orelse this_name.? },
+                    .{ .key = "prevName", .val = prev_decoded orelse old_prev.? },
                 });
             }
         }
@@ -12789,8 +12816,9 @@ pub const LintContext = struct {
             if (k.isRead()) has_read = true;
         }
         if (!has_read) return;
-        const name = self.ast.tokenText(self.ast.nodeMainToken(id));
-        const entries = [_]MessageDataEntry{ .{ .key = "name", .val = name } };
+        const name = self.identifierForDisplay(self.ast.tokenText(self.ast.nodeMainToken(id)));
+        defer if (name.storage) |storage| self.allocator.free(storage);
+        const entries = [_]MessageDataEntry{ .{ .key = "name", .val = name.text } };
         // ESLint reports at the whole VariableDeclarator including any
         // TS type annotation; our declarator's nodeSpan stops at the
         // binding identifier.  Extend forward through the annotation to
@@ -15658,6 +15686,83 @@ fn decodeJsStringLiteralMapped(arena: std.mem.Allocator, body: []const u8) !Deco
         .bytes = try out.toOwnedSlice(arena),
         .source_offsets = try map.toOwnedSlice(arena),
     };
+}
+
+/// The value of a string or template from its source text without the quotes.
+/// A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD.
+fn decodeEscapes(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const end = std.math.cast(u32, raw.len) orelse return error.TooLong;
+    var i: u32 = 0;
+    while (i < end) {
+        const escaped = raw[i] == '\\' and i + 1 < end;
+        if (escaped) i += 1;
+        const c = raw[i];
+        i += 1;
+        // A line break in a template is always "\n"; an escaped one is nothing.
+        if (c == '\r' and i < end and raw[i] == '\n') i += 1;
+        if (!escaped) {
+            try out.append(allocator, if (c == '\r') '\n' else c);
+            continue;
+        }
+        const code: u32 = switch (c) {
+            '\r', '\n' => continue,
+            'b' => 0x08,
+            'f' => 0x0c,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => 0x0b,
+            'x' => blk: {
+                if (end - i < 2) return error.InvalidEscape;
+                i += 2;
+                break :blk try std.fmt.parseInt(u8, raw[i - 2 .. i], 16);
+            },
+            'u' => blk: {
+                const first = parser.scalar_lexer.parseUnicodeEscape(raw, i - 2, end);
+                if (!first.ok) return error.InvalidEscape;
+                i = first.end;
+                if (first.cp >> 10 != 0xD800 >> 10 or !std.mem.startsWith(u8, raw[i..], "\\u")) break :blk first.cp;
+                const second = parser.scalar_lexer.parseUnicodeEscape(raw, i, end);
+                if (!second.ok or second.cp >> 10 != 0xDC00 >> 10) break :blk first.cp;
+                i = second.end;
+                break :blk 0x10000 + ((first.cp & 0x3FF) << 10) + (second.cp & 0x3FF);
+            },
+            '0'...'7' => blk: {
+                var value: u32 = c - '0';
+                const last = @min(end, i + @as(u32, if (c < '4') 2 else 1));
+                while (i < last and raw[i] >= '0' and raw[i] <= '7') : (i += 1) value = value * 8 + (raw[i] - '0');
+                break :blk value;
+            },
+            else => {
+                // U+2028 and U+2029 are line breaks too.
+                if (std.mem.startsWith(u8, raw[i - 1 ..], "\u{2028}") or std.mem.startsWith(u8, raw[i - 1 ..], "\u{2029}")) {
+                    i += 2;
+                } else try out.append(allocator, c);
+                continue;
+            },
+        };
+        var buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(@intCast(code), &buf) catch try std.unicode.utf8Encode(0xFFFD, &buf);
+        try out.appendSlice(allocator, buf[0..len]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "decodeEscapes gives the value of a string" {
+    for ([_][2][]const u8{
+        .{ "a\\x62\\u0063\\u{64}é", "abcdé" },
+        .{ "\\b\\f\\n\\r\\t\\v\\0\\'\\\\\\q", "\x08\x0c\n\r\t\x0b\x00'\\q" },
+        .{ "\\101\\477\\0011", "A'7\x011" },
+        .{ "\\ud83d\\ude00 \\u{1f600} \\ud83d \\ude00", "😀 😀 \u{fffd} \u{fffd}" },
+        .{ "a\\\nb\\\r\nc\\\u{2028}d\r\ne\rf", "abcd\ne\nf" },
+    }) |case| {
+        const decoded = try decodeEscapes(std.testing.allocator, case[0]);
+        defer std.testing.allocator.free(decoded);
+        try std.testing.expectEqualStrings(case[1], decoded);
+    }
+    try std.testing.expectError(error.InvalidEscape, decodeEscapes(std.testing.allocator, "\\u{zz}"));
 }
 
 fn appendOne(arena: std.mem.Allocator, out: *std.ArrayList(u8), map: *std.ArrayList(u32), byte: u8, src_off: u32) !void {
