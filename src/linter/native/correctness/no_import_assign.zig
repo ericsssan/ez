@@ -55,9 +55,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         if (id_node == prev_reported_node) continue;
         const report_node = ctx.writeRefReportNode(id_node);
         const __name = ctx.tokenText(ctx.nodeMainToken(id_node));
-        ctx.reportWithMessageIdAndData(report_node, "readonly", &[_]@import("../../lint_context.zig").MessageDataEntry{
-            .{ .key = "name", .val = __name },
-        });
+        ctx.reportWithName(report_node, "readonly", __name);
         prev_reported_node = id_node;
     }
     var r2: u32 = 0;
@@ -80,9 +78,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         const wkm = ctx.argOfWellKnownMutation(id_node);
         if (wkm != .none) {
             const __name_wkm = ctx.tokenText(ctx.nodeMainToken(id_node));
-            ctx.reportWithMessageIdAndData(wkm, "readonlyMember", &[_]@import("../../lint_context.zig").MessageDataEntry{
-                .{ .key = "name", .val = __name_wkm },
-            });
+            ctx.reportWithName(wkm, "readonlyMember", __name_wkm);
             continue;
         }
         if (!is_member) continue;
@@ -92,8 +88,6 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
         if (qualifies == .none) continue;
         const member_write_node = ctx.writeRefReportNode(qualifies);
         const __name = ctx.tokenText(ctx.nodeMainToken(id_node));
-        ctx.reportWithMessageIdAndData(member_write_node, "readonlyMember", &[_]@import("../../lint_context.zig").MessageDataEntry{
-            .{ .key = "name", .val = __name },
-        });
+        ctx.reportWithName(member_write_node, "readonlyMember", __name);
     }
 }

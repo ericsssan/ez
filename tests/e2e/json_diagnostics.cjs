@@ -35,7 +35,7 @@ try {
   for (const target of [file, '.']) {
     const lint = run('--lint', `--config=${config}`, '--format=json', target);
     assert.deepStrictEqual(JSON.parse(lint.stdout), [
-      { file, line: 1, column: 1, severity: 'error', rule: 'no-debugger', message: null },
+      { file, line: 1, column: 1, severity: 'error', rule: 'no-debugger', message: "Unexpected 'debugger' statement." },
     ]);
     assert.strictEqual(lint.stderr, '');
     assert.strictEqual(lint.status, 1);

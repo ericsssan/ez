@@ -27,6 +27,9 @@ pub fn build(b: *std.Build) void {
     // found NodeIndex" when both depend on es-parser via different resolution paths).
     ez_checker_mod.addImport("es_parser", es_parser_mod);
 
+    // ── Message texts ────────────────────────────────────────
+    const message_templates = messageTemplates(b);
+
     // ── Main executable ──────────────────────────────────────
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -35,6 +38,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("es_parser", es_parser_mod);
     exe_mod.addImport("ez_checker", ez_checker_mod);
+    exe_mod.addImport("message_templates", message_templates);
     // Invalidate project results when the rule, resolver, or pinned parser changes,
     // including development builds with the same Ez package version.
     var project_hash = std.crypto.hash.Blake3.init(.{});
@@ -67,6 +71,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addImport("es_parser", es_parser_mod);
     test_mod.addImport("ez_checker", ez_checker_mod);
+    test_mod.addImport("message_templates", message_templates);
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
     });
@@ -128,6 +133,7 @@ pub fn build(b: *std.Build) void {
     });
     napi_mod.addImport("es_parser", es_parser_mod);
     napi_mod.addImport("ez_checker", ez_checker_mod);
+    napi_mod.addImport("message_templates", message_templates);
     const napi_lib = b.addLibrary(.{
         .name = "ez",
         .root_module = napi_mod,
@@ -272,6 +278,7 @@ pub fn build(b: *std.Build) void {
     });
     bench_par_ez_mod.addImport("es_parser", es_parser_mod);
     bench_par_ez_mod.addImport("ez_checker", ez_checker_mod);
+    bench_par_ez_mod.addImport("message_templates", message_templates);
     const bench_par_mod = b.createModule(.{
         .root_source_file = b.path("bench/bench_parallel.zig"),
         .target = target,
@@ -371,6 +378,7 @@ pub fn build(b: *std.Build) void {
     });
     conformance_ez_mod.addImport("es_parser", es_parser_mod);
     conformance_ez_mod.addImport("ez_checker", ez_checker_mod);
+    conformance_ez_mod.addImport("message_templates", message_templates);
     const conformance_step = b.step("conformance-runners", "Build the parser conformance runners");
     inline for (.{ "test262_runner", "parser_tests_runner", "babel_runner", "typescript_runner" }) |name| {
         const runner_mod = b.createModule(.{
@@ -396,4 +404,46 @@ pub fn build(b: *std.Build) void {
     //   * `ez`     — bare native CLI (src/main.zig), parser only, used by tests
     //   * `ez.node` — NAPI binding (src/cli/napi.zig), consumed by ezlint
     //                 via the standard Node N-API ABI
+}
+
+/// The templates of ESLint's messages as a Zig map from rule name to message
+/// IDs and texts. Leaves out the messages whose text from ez is not ESLint's.
+fn messageTemplates(b: *std.Build) *std.Build.Module {
+    const Templates = std.json.ArrayHashMap(std.json.ArrayHashMap([]const u8));
+    const Exceptions = struct { rules: []const []const u8, messages: []const []const u8 };
+    const templates = parseJson(b, Templates, @embedFile("scripts/eslint-message-templates.json"));
+    const exceptions = parseJson(b, Exceptions, @embedFile("scripts/native-message-exceptions.json"));
+
+    var out: std.Io.Writer.Allocating = .init(b.allocator);
+    const w = &out.writer;
+    w.writeAll(
+        \\pub const Message = struct { id: []const u8, template: []const u8 };
+        \\pub const by_rule = blk: {
+        \\    @setEvalBranchQuota(1_000_000);
+        \\    break :blk @import("std").StaticStringMap([]const Message).initComptime(.{
+        \\
+    ) catch @panic("OOM");
+    for (templates.map.keys(), templates.map.values()) |rule, messages| {
+        w.print("        .{{ \"{f}\", &[_]Message{{\n", .{std.zig.fmtString(rule)}) catch @panic("OOM");
+        for (messages.map.keys(), messages.map.values()) |id, template| {
+            for (exceptions.messages) |entry| {
+                if (std.mem.eql(u8, entry, b.fmt("{s}/{s}", .{ rule, id }))) break;
+            } else w.print("            .{{ .id = \"{f}\", .template = \"{f}\" }},\n", .{
+                std.zig.fmtString(id), std.zig.fmtString(template),
+            }) catch @panic("OOM");
+        }
+        w.writeAll("        } },\n") catch @panic("OOM");
+    }
+    w.writeAll("    });\n};\n") catch @panic("OOM");
+    w.writeAll("pub const rules_without_templates = [_][]const u8{\n") catch @panic("OOM");
+    for (exceptions.rules) |rule| w.print("    \"{f}\",\n", .{std.zig.fmtString(rule)}) catch @panic("OOM");
+    w.writeAll("};\n") catch @panic("OOM");
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("message_templates.zig", out.written()),
+    });
+}
+
+fn parseJson(b: *std.Build, comptime T: type, text: []const u8) T {
+    return std.json.parseFromSliceLeaky(T, b.allocator, text, .{}) catch |err|
+        std.debug.panic("message templates: {s}", .{@errorName(err)});
 }

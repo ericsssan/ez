@@ -1,5 +1,6 @@
 const std = @import("std");
 const json_diag = @import("json_diag.zig");
+const lint_output = @import("lint_output.zig");
 const stat_size = @import("stat_size.zig");
 const parseOptionsForFile = @import("file_discovery.zig").parseOptionsForFile;
 const isCommonJs = @import("file_discovery.zig").isCommonJs;
@@ -1277,15 +1278,7 @@ pub const ParallelRunner = struct {
                         .warning => warning_count += 1,
                         else => {},
                     }
-                    const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
-                    if (self.json_output) {
-                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, column + 1, @tagName(diag.severity), rn, null) catch {};
-                        continue;
-                    }
-                    const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
-                        file_path, loc.line + 1, column + 1, @tagName(diag.severity), rn,
-                    }) catch continue;
-                    output_buf.appendSlice(arena, out) catch {};
+                    lint_output.append(&output_buf, arena, diag, loc, file_path, self.json_output);
                 },
             }
         }
@@ -1388,15 +1381,7 @@ pub const ParallelRunner = struct {
                         .warning => warning_count += 1,
                         else => {},
                     }
-                    const rn = if (diag.rule_index < linter_mod.rule_names.len) linter_mod.rule_names[diag.rule_index] else "unknown";
-                    if (self.json_output) {
-                        json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), rn, null) catch {};
-                        continue;
-                    }
-                    const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}({s})\n", .{
-                        file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), rn,
-                    }) catch continue;
-                    output_buf.appendSlice(arena, out) catch {};
+                    lint_output.append(&output_buf, arena, diag, loc, file_path, self.json_output);
                 },
             }
         }

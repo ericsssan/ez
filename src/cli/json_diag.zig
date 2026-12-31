@@ -11,8 +11,20 @@ const std = @import("std");
 /// valid JSON.
 pub fn writeString(writer: anytype, s: []const u8) !void {
     try writer.writeAll("\"");
+    try writeStringPart(writer, s);
+    try writer.writeAll("\"");
+}
+
+/// The escaped text of a string literal, without the quotes.
+pub fn writeStringPart(writer: anytype, s: []const u8) !void {
     var i: usize = 0;
     while (i < s.len) {
+        const plain = for (s[i..], 0..) |b, n| {
+            if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') break n;
+        } else s.len - i;
+        try writer.writeAll(s[i..][0..plain]);
+        i += plain;
+        if (i == s.len) break;
         const c = s[i];
         if (c >= 0x80) {
             const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
@@ -36,11 +48,9 @@ pub fn writeString(writer: anytype, s: []const u8) !void {
         }
         i += 1;
     }
-    try writer.writeAll("\"");
 }
 
-/// One diagnostic object, no trailing newline. `rule` is null for parse
-/// errors, `message` is null for lint diagnostics (the rule name says it).
+/// One diagnostic object, no trailing newline. `rule` is null for parse errors.
 pub fn writeDiagnostic(
     writer: anytype,
     file_path: []const u8,
@@ -50,6 +60,21 @@ pub fn writeDiagnostic(
     rule: ?[]const u8,
     message: ?[]const u8,
 ) !void {
+    try writeUpToMessage(writer, file_path, line, column, severity, rule);
+    if (message) |m| try writeString(writer, m) else try writer.writeAll("null");
+    try writer.writeAll("}");
+}
+
+/// The start of a diagnostic object. The caller writes the message and the
+/// closing brace.
+pub fn writeUpToMessage(
+    writer: anytype,
+    file_path: []const u8,
+    line: usize,
+    column: usize,
+    severity: []const u8,
+    rule: ?[]const u8,
+) !void {
     try writer.writeAll("{\"file\":");
     try writeString(writer, file_path);
     try writer.print(",\"line\":{d},\"column\":{d},\"severity\":", .{ line, column });
@@ -57,8 +82,6 @@ pub fn writeDiagnostic(
     try writer.writeAll(",\"rule\":");
     if (rule) |r| try writeString(writer, r) else try writer.writeAll("null");
     try writer.writeAll(",\"message\":");
-    if (message) |m| try writeString(writer, m) else try writer.writeAll("null");
-    try writer.writeAll("}");
 }
 
 /// `writeDiagnostic` plus a newline, into an arena-backed buffer. On error

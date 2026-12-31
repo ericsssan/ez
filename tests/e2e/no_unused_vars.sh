@@ -29,7 +29,7 @@ check() {
         for target in "$TMP/src/a.js" "$TMP/src"; do
             code=0
             EZ_STRATEGY="$strategy" run_e2e "$BIN" --lint --config="$TMP/ez.config.json" "$target" > "$TMP/output" 2>&1 || code=$?
-            actual=$(sed -n 's/^.*a\.js:\([0-9:]*\): \([a-z]*\)(no-unused-vars)$/\2 \1/p' "$TMP/output" | tr '\n' ' ')
+            actual=$(sed -n 's/^.*a\.js:\([0-9:]*\): \([a-z]*\): .* (no-unused-vars)$/\2 \1/p' "$TMP/output" | tr '\n' ' ')
             if [ "$code" != "$1" ] || [ "$actual" != "$3" ]; then
                 cat "$TMP/output"
                 echo "$2 on $target: expected exit $1 and '$3', got exit $code and '$actual'" >&2
@@ -58,9 +58,9 @@ check 1 '["error",{"args":"all","varsIgnorePattern":"^_"}]' 'error 2:11 error 3:
 check 1 '["error","local"]' 'error 3:25 '
 printf '  ok: no-unused-vars follows the severity and options of the config\n'
 
-# The output that the changelog describes: no message.
+# The variable is named in the message.
 "$BIN" --lint --config="$TMP/ez.config.json" --format=json "$TMP/src/a.js" > "$TMP/output" || true
-if ! grep -q '"no-unused-vars"' "$TMP/output" || ! grep -Eq '"message": ?null' "$TMP/output"; then
+if ! grep -q '"no-unused-vars"' "$TMP/output" || ! grep -Fq "\"message\":\"'last' is " "$TMP/output"; then
     cat "$TMP/output"
     exit 1
 fi

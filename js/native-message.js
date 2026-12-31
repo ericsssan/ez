@@ -28,8 +28,11 @@ function formatUnionLiterals(spellings, primitive) {
   }).join(" | ");
 }
 
+// Escapes control characters, line separators, text direction characters,
+// zero-width spaces and joiners, and `::` and `##`, which start a command in a
+// CI log. `Escaper` in src/cli/lint_output.zig escapes the same.
 function escapeHumanOutput(value) {
-  return String(value).replace(/[\x00-\x1f\x7f-\x9f]/g, c => {
+  return String(value).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/g, c => {
     if (c === "\n") return "\\n";
     if (c === "\r") return "\\r";
     if (c === "\t") return "\\t";
