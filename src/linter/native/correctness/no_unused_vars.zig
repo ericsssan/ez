@@ -212,6 +212,8 @@ const Analysis = struct {
     of_symbol: []u32,
     /// Links the declarations of a variable.
     next_declaration: []u32,
+    /// The scopes of the method, call and construct signatures of types, by node.
+    signatures: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty,
     /// The scopes of `catch` clauses with a parameter, by node.
     caught: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty,
     caught_names: std.StringHashMapUnmanaged(void) = .empty,
@@ -235,6 +237,16 @@ const Analysis = struct {
             if (self.map.get(.{ .scope = scope, .name = found.name })) |caught| return caught;
         }
         return variable;
+    }
+
+    /// The variable of that name in `from` or a scope around it.
+    fn lookUp(self: *const Analysis, from: ScopeId, name: []const u8) ?u32 {
+        const scopes = self.ctx.scopes();
+        var scope = from;
+        while (scope.isValid()) : (scope = scopes.parent(scope)) {
+            if (self.map.get(.{ .scope = scope, .name = name })) |variable| return variable;
+        }
+        return self.map.get(.{ .scope = .none, .name = name });
     }
 
     fn kindOf(self: *const Analysis, symbol: SymbolId) BindingKind {
@@ -273,8 +285,8 @@ fn check(ctx: *const LintContext, arena: std.mem.Allocator) !void {
     try markNamesOutsideTree(&a);
     const last_used = try lastUsedParameters(&a);
 
-    for (a.variables.items, 0..) |*variable, i| {
-        if (try isUnused(&a, variable, @intCast(i), last_used)) try report(&a, variable);
+    for (a.variables.items) |*variable| {
+        if (try isUnused(&a, variable, last_used)) try report(&a, variable);
     }
 }
 
@@ -285,6 +297,11 @@ fn collectVariables(a: *Analysis) !void {
     // Before ES2015, ESLint has no block scopes: a function in a block belongs
     // to the function around it.
     const has_block_scopes = ctx.isTypeScript() or ctx.getEcmaVersion() >= 2015;
+    if (ctx.isTypeScript()) for (0..scopes.len()) |i| {
+        const scope = ScopeId.fromInt(@intCast(i));
+        const node = scopes.nodeId(scope);
+        if (node != .none and isSignature(ctx.nodeTag(node))) try a.signatures.put(a.arena, node, scope);
+    };
 
     for (0..symbols.count()) |i| {
         const symbol = SymbolId.fromInt(@intCast(i));
@@ -301,6 +318,8 @@ fn collectVariables(a: *Analysis) !void {
         // `A` in `namespace A.B {}` declares no variable.
         if (kind == .namespace_decl and parent != .none and ctx.nodeTag(parent) == .member_expr) continue;
         if (kind == .function_decl and !has_block_scopes) scope = scopes.nearestVarScope(scope);
+        // es-parser has the type parameters of a signature in the scope around it.
+        if (kind == .type_param and a.signatures.count() > 0) scope = a.signatures.get(parent) orelse scope;
         // es-parser gives a function body a scope of its own. ESLint has one scope
         // for the parameters and the body.
         if (scopes.kind(scope) == .block) {
@@ -318,7 +337,14 @@ fn collectVariables(a: *Analysis) !void {
             try a.variables.append(a.arena, .{ .name = name, .scope = scope, .first = symbol });
         }
         const variable = &a.variables.items[entry.value_ptr.*];
-        if (a.token(decl) < a.token(symbols.getDeclNode(variable.first))) variable.first = symbol;
+        const first_kind = symbols.getBindingKind(variable.first);
+        const owner = scopes.nodeId(scope);
+        const is_first = if (kind != first_kind and (kind == .type_param or first_kind == .type_param) and owner != .none and isFunction(ctx.nodeTag(owner)))
+            // ESLint declares the parameters of a function before its type parameters.
+            first_kind == .type_param
+        else
+            a.token(decl) < a.token(symbols.getDeclNode(variable.first));
+        if (is_first) variable.first = symbol;
         a.next_declaration[i] = variable.declarations;
         variable.declarations = @intCast(i);
         a.of_symbol[i] = entry.value_ptr.*;
@@ -394,7 +420,18 @@ fn collectReferences(a: *Analysis) !void {
                 if (a.kindOf(a.variables.items[v].first) != .parameter and !isInFunctionBody(ctx, node, function)) continue;
                 break :found v;
             }
-            break :found a.of_symbol[symbol.toInt()];
+            const v = a.of_symbol[symbol.toInt()];
+            // es-parser lets the rest of an interface see the type parameters of
+            // a signature.
+            if (v != none and symbols.getBindingKind(symbol) == .type_param and symbols.getScope(symbol) != a.variables.items[v].scope) {
+                var signature = node;
+                while (signature != .none and !a.signatures.contains(signature)) signature = ctx.parentOf(signature);
+                break :found a.lookUp(a.signatures.get(signature) orelse scope, symbols.getName(symbol)) orelse continue;
+            }
+            // `namespace A.B {}` hides the variable `A` from es-parser.
+            if (v == none and symbols.getBindingKind(symbol) == .namespace_decl)
+                break :found a.lookUp(symbols.getScope(symbol), symbols.getName(symbol)) orelse continue;
+            break :found v;
         };
         if (variable == none) continue;
         const kind = table.getKind(id);
@@ -418,7 +455,7 @@ fn collectReferences(a: *Analysis) !void {
             .ref = .{ .node = node, .scope = scope, .read = read, .write = write },
         });
     }
-    try addAsyncReferences(a, &entries);
+    try addMissingReferences(a, &entries);
 
     // A default value and a `for` loop write to what they declare. es-parser
     // has references only for declarators with an initializer.
@@ -472,34 +509,62 @@ fn parenthesizedTarget(ctx: *const LintContext, node: NodeIndex) enum { none, wr
     };
 }
 
-/// es-parser has no references for `async` as an expression.
-fn addAsyncReferences(a: *Analysis, entries: *std.ArrayList(Entry)) !void {
+/// es-parser has no references for `async` as an expression, for a JSX element
+/// with a name such as `_Icon`, `$` or `É`, and for the `React` of a type-only
+/// import, which ESLint takes as used by JSX.
+fn addMissingReferences(a: *Analysis, entries: *std.ArrayList(Entry)) !void {
     const ctx = a.ctx;
+    var has_async = false;
+    var has_component = false;
+    var needs_react = false;
     for (a.variables.items) |variable| {
-        if (std.mem.eql(u8, variable.name, "async")) break;
-    } else return;
+        if (std.mem.eql(u8, variable.name, "async")) has_async = true;
+        if (isUncommonComponent(variable.name)) has_component = true;
+        if (ctx.isTypeScript() and std.mem.eql(u8, variable.name, "React")) needs_react = true;
+    }
+    if (!has_async and !has_component and !needs_react) return;
 
     var known: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-    for (entries.items) |entry| try known.put(a.arena, entry.ref.node, {});
-    for (0..ctx.symbols().count()) |i| try known.put(a.arena, a.declOf(SymbolId.fromInt(@intCast(i))), {});
-    // The scopes that share a node are in order from the outside in.
-    var scope_of: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
-    for (0..ctx.scopes().len()) |i| {
-        const scope = ScopeId.fromInt(@intCast(i));
-        const node = ctx.scopes().nodeId(scope);
-        if (node != .none) try scope_of.put(a.arena, node, scope);
+    if (has_async) {
+        for (entries.items) |entry| try known.put(a.arena, entry.ref.node, {});
+        for (0..ctx.symbols().count()) |i| try known.put(a.arena, a.declOf(SymbolId.fromInt(@intCast(i))), {});
     }
-    for (0..ctx.ast.nodes.len) |i| {
+    // By node. The scopes that share a node are in order from the outside in.
+    var scopes: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
+    for (ctx.ast.nodes.items(.tag), 0..) |tag, i| {
         const node: NodeIndex = @enumFromInt(i);
-        if (ctx.nodeTag(node) != .identifier or known.contains(node)) continue;
-        if (!std.mem.eql(u8, ctx.ast.nodeName(node), "async")) continue;
+        const name = switch (tag) {
+            .identifier => if (has_async and !known.contains(node) and std.mem.eql(u8, ctx.ast.nodeName(node), "async")) "async" else continue,
+            .jsx_identifier => name: {
+                if (!has_component) continue;
+                const text = ctx.tokenText(ctx.nodeMainToken(node));
+                const parent = ctx.parentOf(node);
+                if (!isUncommonComponent(text) or parent == .none) continue;
+                switch (ctx.nodeTag(parent)) {
+                    .jsx_opening_element, .jsx_self_closing => break :name text,
+                    else => continue,
+                }
+            },
+            .jsx_opening_element, .jsx_self_closing, .jsx_fragment => if (needs_react) "React" else continue,
+            else => continue,
+        };
+        if (scopes.count() == 0) for (0..ctx.scopes().len()) |id| {
+            const scope = ScopeId.fromInt(@intCast(id));
+            const owner = ctx.scopes().nodeId(scope);
+            if (owner != .none) try scopes.put(a.arena, owner, scope);
+        };
         var owner = node;
-        while (owner != .none and !scope_of.contains(owner)) owner = ctx.parentOf(owner);
-        const from = scope_of.get(owner) orelse continue;
-        var scope = from;
-        const variable = while (scope.isValid()) : (scope = ctx.scopes().parent(scope)) {
-            if (a.map.get(.{ .scope = scope, .name = "async" })) |v| break v;
-        } else a.map.get(.{ .scope = .none, .name = "async" }) orelse continue;
+        while (owner != .none and !scopes.contains(owner)) owner = ctx.parentOf(owner);
+        const from = scopes.get(owner) orelse continue;
+        const variable = a.lookUp(from, name) orelse continue;
+        switch (tag) {
+            .identifier, .jsx_identifier => {},
+            else => {
+                a.variables.items[variable].marked_used = true;
+                needs_react = false;
+                continue;
+            },
+        }
         const parent = parentOf(ctx, node);
         const assigned = parent != .none and isAssignment(ctx.nodeTag(parent)) and
             ctx.nodeSkipGrouping(ctx.nodeData(parent).lhs) == node;
@@ -510,6 +575,13 @@ fn addAsyncReferences(a: *Analysis, entries: *std.ArrayList(Entry)) !void {
             .write = assigned,
         } });
     }
+}
+
+/// Whether JSX takes `name` as a component though it does not start with A-Z.
+/// ESLint excludes lower-case letters beyond ASCII too. This does not, so it can
+/// miss an unused variable but does not report a used one.
+fn isUncommonComponent(name: []const u8) bool {
+    return name.len > 0 and !std.ascii.isAlphabetic(name[0]);
 }
 
 /// Marks what is named where es-parser makes no nodes: in the decorators of
@@ -641,6 +713,10 @@ fn isFunction(tag: Node.Tag) bool {
     };
 }
 
+fn isSignature(tag: Node.Tag) bool {
+    return tag == .ts_method_signature or tag == .ts_call_signature or tag == .ts_construct_signature;
+}
+
 fn isFunctionExpression(tag: Node.Tag) bool {
     return switch (tag) {
         .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn => true,
@@ -744,43 +820,58 @@ fn isSameVarScope(a: *const Analysis, variable: *const Variable, ref: Reference)
     return scopes.nearestVarScope(ref.scope) == scopes.nearestVarScope(variable.scope);
 }
 
+/// A step of the walk of `isInStorableFunction`, up from `node`.
+const Step = struct { node: NodeIndex, in_function: bool };
+
+/// What `isInStorableFunction` found from the steps it took, so that it walks up
+/// a long `x + x + …` once and not once for each `x`.
+const StorableSteps = struct {
+    known: std.AutoHashMapUnmanaged(Step, struct { rhs: NodeIndex, result: bool }) = .empty,
+    path: std.ArrayList(Step) = .empty,
+};
+
 /// ESLint `isInsideOfStorableFunction`: the identifier is in a function in
 /// `rhs` that may be called later.
-fn isInStorableFunction(ctx: *const LintContext, identifier: NodeIndex, rhs: NodeIndex) bool {
-    var node = identifier;
-    // The nearest function. ESTree has the key of a method outside of it.
-    while (true) {
-        const parent = ctx.parentOf(node);
-        const tag = ctx.nodeTag(node);
-        if (isFunctionExpression(tag) or (isFunction(tag) and !isMethod(tag))) break;
-        if (node == rhs or parent == .none) return false;
-        const in_key = isMethod(ctx.nodeTag(parent)) and ctx.nodeData(parent).lhs == node;
-        node = parent;
-        if (isMethod(ctx.nodeTag(node))) {
-            if (!in_key) break;
-            // Go on from the method itself.
-            if (node == rhs) return false;
-            node = ctx.parentOf(node);
-            if (node == .none) return false;
+fn isInStorableFunction(a: *const Analysis, steps: *StorableSteps, identifier: NodeIndex, rhs: NodeIndex) !bool {
+    steps.path.clearRetainingCapacity();
+    var step: Step = .{ .node = identifier, .in_function = false };
+    const result = while (true) {
+        if (steps.known.get(step)) |known| if (known.rhs == rhs) break known.result;
+        try steps.path.append(a.arena, step);
+        switch (nextStep(a.ctx, step, rhs)) {
+            .step => |next| step = next,
+            .result => |result| break result,
         }
+    };
+    for (steps.path.items) |passed| try steps.known.put(a.arena, passed, .{ .rhs = rhs, .result = result });
+    return result;
+}
+
+fn nextStep(ctx: *const LintContext, step: Step, rhs: NodeIndex) union(enum) { step: Step, result: bool } {
+    const node = step.node;
+    const tag = ctx.nodeTag(node);
+    const parent = ctx.parentOf(node);
+    // First to the nearest function. ESTree has the key of a method outside of it.
+    if (!step.in_function) {
+        if (isFunctionExpression(tag) or (isFunction(tag) and !isMethod(tag)))
+            return .{ .step = .{ .node = node, .in_function = true } };
+        if (node == rhs or parent == .none) return .{ .result = false };
+        if (!isMethod(ctx.nodeTag(parent))) return .{ .step = .{ .node = parent, .in_function = false } };
+        if (ctx.nodeData(parent).lhs != node) return .{ .step = .{ .node = parent, .in_function = true } };
+        // Go on from the method itself.
+        const outer = ctx.parentOf(parent);
+        if (parent == rhs or outer == .none) return .{ .result = false };
+        return .{ .step = .{ .node = outer, .in_function = false } };
     }
-    while (node != rhs) {
-        const parent = ctx.parentOf(node);
-        if (parent == .none) return false;
-        switch (ctx.nodeTag(parent)) {
-            .grouping_expr => {
-                if (parent == rhs) return false;
-                node = parent;
-                continue;
-            },
-            .sequence_expr => if (!isLastOfSequence(ctx, parent, ctx.nodeSkipGrouping(node))) return false,
-            .call_expr, .optional_call_expr, .new_expr => return ctx.nodeData(parent).lhs != node,
-            .tagged_template, .yield_expr, .yield_delegate => return true,
-            else => |tag| if (isAssignment(tag) or isStatement(ctx, parent)) return true,
-        }
-        node = parent;
+    if (node == rhs or parent == .none) return .{ .result = false };
+    switch (ctx.nodeTag(parent)) {
+        .grouping_expr => {},
+        .sequence_expr => if (!isLastOfSequence(ctx, parent, ctx.nodeSkipGrouping(node))) return .{ .result = false },
+        .call_expr, .optional_call_expr, .new_expr => return .{ .result = ctx.nodeData(parent).lhs != node },
+        .tagged_template, .yield_expr, .yield_delegate => return .{ .result = true },
+        else => |parent_tag| if (isAssignment(parent_tag) or isStatement(ctx, parent)) return .{ .result = true },
     }
-    return false;
+    return .{ .step = .{ .node = parent, .in_function = true } };
 }
 
 fn isStatement(ctx: *const LintContext, node: NodeIndex) bool {
@@ -794,7 +885,8 @@ fn isStatement(ctx: *const LintContext, node: NodeIndex) bool {
 }
 
 /// ESLint `isReadForItself`: the read only serves to update the variable.
-fn isReadForItself(ctx: *const LintContext, ref: Reference, rhs: NodeIndex) bool {
+fn isReadForItself(a: *const Analysis, steps: *StorableSteps, ref: Reference, rhs: NodeIndex) !bool {
+    const ctx = a.ctx;
     if (!ref.read) return false;
     const parent = parentOf(ctx, ref.node);
     if (parent != .none) switch (ctx.nodeTag(parent)) {
@@ -802,7 +894,7 @@ fn isReadForItself(ctx: *const LintContext, ref: Reference, rhs: NodeIndex) bool
         else => |tag| if (isAssignment(tag) and !isLogicalAssignment(tag) and
             ctx.nodeSkipGrouping(ctx.nodeData(parent).lhs) == ref.node and isUnusedExpression(ctx, parent)) return true,
     };
-    return rhs != .none and isInside(ctx, ref.node, rhs) and !isInStorableFunction(ctx, ref.node, rhs);
+    return rhs != .none and isInside(ctx, ref.node, rhs) and !try isInStorableFunction(a, steps, ref.node, rhs);
 }
 
 /// ESLint `isForInOfRef`: `for (x in y) return`, which only tests for a key.
@@ -853,43 +945,55 @@ fn isUsed(a: *const Analysis, variable: *const Variable) !bool {
     const refs = a.refsOf(variable);
     if (refs.len == 0) return false;
 
-    var functions: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
+    var functions: std.ArrayList(NodeIndex) = .empty;
     var symbol = variable.declarations;
     while (symbol != none) : (symbol = a.next_declaration[symbol]) {
         const function = declaredFunction(a, SymbolId.fromInt(symbol));
-        if (function != .none) try functions.put(a.arena, function, {});
+        if (function != .none) try functions.append(a.arena, function);
     }
+    const min_tokens = a.ctx.node_min_toks;
+    std.mem.sort(NodeIndex, functions.items, min_tokens, startsBefore);
 
+    // Both are in source order, so a reference is in one of the functions that
+    // start before it if the last of their ends is behind it.
+    var started: usize = 0;
+    var functions_end: u32 = 0;
+    var steps: StorableSteps = .{};
     var rhs: NodeIndex = .none;
-    next: for (refs) |ref| {
+    for (refs) |ref| {
         if (isForInOfReference(a.ctx, ref)) return true;
-        const for_itself = isReadForItself(a.ctx, ref, rhs);
+        const for_itself = try isReadForItself(a, &steps, ref, rhs);
         rhs = rhsNode(a, variable, ref, rhs);
         if (!ref.read or for_itself) continue;
-        if (functions.count() > 0) {
-            var node = ref.node;
-            while (node != .none) : (node = a.ctx.parentOf(node)) {
-                if (functions.contains(node)) continue :next;
-            }
-        }
+        const token = a.token(ref.node);
+        while (started < functions.items.len and min_tokens[functions.items[started].toInt()] <= token) : (started += 1)
+            functions_end = @max(functions_end, a.ctx.node_max_toks[functions.items[started].toInt()]);
+        if (started > 0 and token <= functions_end) continue;
         return true;
     }
     return false;
 }
 
+fn startsBefore(min_tokens: []const u32, x: NodeIndex, y: NodeIndex) bool {
+    return min_tokens[x.toInt()] < min_tokens[y.toInt()];
+}
+
 // ── The rule ──────────────────────────────────────────────────────
 
-/// For each function scope, the last parameter with a reference, as an index
-/// into the variables. ESLint does not report the plain parameters before it.
+/// For each function scope, the token of the last parameter with a reference, or
+/// 0. ESLint does not report the plain parameters before it.
 fn lastUsedParameters(a: *const Analysis) ![]const u32 {
     const last = try a.arena.alloc(u32, a.ctx.scopes().len());
-    @memset(last, none);
+    @memset(last, 0);
     if (a.options.args != .@"after-used") return last;
-    for (a.variables.items, 0..) |variable, i| {
-        if (variable.first == .none or a.kindOf(variable.first) != .parameter or variable.ref_count == 0) continue;
-        const slot = &last[variable.scope.toInt()];
-        if (slot.* == none or a.token(a.declOf(variable.first)) > a.token(a.declOf(a.variables.items[slot.*].first)))
-            slot.* = @intCast(i);
+    // By symbol, as a type parameter of the same name can be the variable's first.
+    for (a.of_symbol, 0..) |variable, i| {
+        const symbol = SymbolId.fromInt(@intCast(i));
+        if (variable == none or a.kindOf(symbol) != .parameter) continue;
+        const found = a.variables.items[variable];
+        if (found.ref_count == 0) continue;
+        const slot = &last[found.scope.toInt()];
+        slot.* = @max(slot.*, a.token(a.declOf(symbol)));
     }
     return last;
 }
@@ -945,7 +1049,7 @@ fn isIgnored(a: *const Analysis, variable: *const Variable, group: Group) !bool 
 }
 
 /// ESLint `collectUnusedVariables`, for one variable.
-fn isUnused(a: *const Analysis, variable: *const Variable, index: u32, last_used: []const u32) !bool {
+fn isUnused(a: *const Analysis, variable: *const Variable, last_used: []const u32) !bool {
     const ctx = a.ctx;
     const options = &a.options;
     if (options.vars == .local and (!variable.scope.isValid() or ctx.scopes().kind(variable.scope) == .global)) return false;
@@ -972,9 +1076,7 @@ fn isUnused(a: *const Analysis, variable: *const Variable, index: u32, last_used
             if (options.args == .none or try isIgnored(a, variable, .argument)) return false;
             const parent = ctx.parentOf(decl);
             if (options.args == .@"after-used" and parent != .none and isFunction(ctx.nodeTag(parent))) {
-                const last = last_used[variable.scope.toInt()];
-                if (last != none and last != index and
-                    a.token(a.declOf(a.variables.items[last].first)) > a.token(decl)) return false;
+                if (last_used[variable.scope.toInt()] > a.token(decl)) return false;
             }
         },
         else => |kind| {

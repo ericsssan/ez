@@ -184,6 +184,22 @@ group("names that es-parser reads as keywords", 2, [
   "let async; async = 1;",
 ]);
 
+test("long chains take linear time", () => {
+  const config = buildNativeConfig({ rules: { "no-unused-vars": "error" } });
+  const chain = Array(60000).fill("a").join(" + ");
+  const reports = lintSourceNative(`function a() { return ${chain}; } { let a; a = ${chain}; }`, { lang: "js", filename: "a.js", config });
+  expect(reports.filter(d => d.ruleName === "no-unused-vars").map(d => d.messageId)).toEqual(["unusedVar", "unusedVar"]);
+});
+
+for (const lang of ["jsx", "tsx"]) group(`components with uncommon names in .${lang}`, 3, [
+  "const _Icon = () => null; export default () => <_Icon />;",
+  "const $ = () => null, É = $; export default () => <$><É /></$>;",
+  "const _a = {}; export default () => <_a.b />;",
+  "function _F() { return <_F />; }",
+  "const _A = 1; export default _A => <p _A={1}><_A></_A></p>;",
+  "let _x; export default () => <p _x={1} />;",
+], { lang });
+
 group("JSX", 2, [
   "import { A, B } from 'c'; export const d = <A />;",
   "const React = q; export const d = <p />;",
@@ -195,6 +211,39 @@ test("a file with a syntax error has no reports", () => {
   expect(lintSourceNative("let a = <b>{c}</b>; let d;", { lang: "js", filename: "a.js", config })
     .filter(d => d.ruleName === "no-unused-vars")).toEqual([]);
 });
+
+group("namespaces with a dotted name", 5, [
+  "class Shape {}\nnamespace Shape.Utils { export const x = 1 }\nnew Shape();",
+  "function f() {} namespace f.g { export const x = 1 } f();",
+  "const api = {}; namespace api.v1 { export const x = 1 } export default api;",
+  "import { Models } from 'm'; declare namespace Models.User { const a: 1 } export type T = Models;",
+  "namespace M { export const d = 1 } namespace M.P { M.d }",
+  "class S {} export function g() { namespace S.U {} return S; }",
+  "class S {} namespace S.U { export const x = 1 }",
+  "namespace M { export const d = 1 } namespace M.P { export const a = 1 }",
+  "class S {} { class S {} namespace S.U {} new S(); }",
+  "namespace Q.R { export const x = 1; const y = 2 } Q.R.x;",
+], { lang: "ts" });
+
+group("React in a type-only import", 2, [
+  "import type React from 'react'; export const a = <p />;",
+  "import type * as React from 'react'; export const a = <></>;",
+  "import { type React } from 'react'; export const a = () => <A.b />;",
+  "import type React from 'react'; export const a = 1;",
+  "import type React from 'react'; export const a = React => <p />;",
+], { lang: "tsx" });
+
+group("parameters named like a type parameter", 11, [
+  "export function pipe<fn>(fn: fn) {}",
+  "export function pipe<fn, b>(a: b, fn: fn) {}",
+  "export interface I { m<fn>(fn: fn): void; <fn>(fn: fn): void; new <fn>(fn: fn): void }",
+  "export type T = { m<fn>(fn: number): void }",
+  "export function p<fn>(fn: number, b: 1) { return b; } export function q<fn>(fn: number) {}",
+  "export interface I<T> { a<T>(): 1; b(x: T): T }",
+  "type T = 1; export interface I { a<T>(x: T): 1; b: T }",
+  "export interface I { a<T>(x: T): T; b<T>(x: T): T; c<T>(): 1; d(x: T): 1 }",
+  "export interface I { a<T, U extends T>(x: U): 1; b<T>(x: T): 1 }",
+], { lang: "ts" });
 
 group("the core rule on TypeScript", 15, [
   "type T = 1; interface I {} enum E { a } let x: typeof y; const y = 1;",
