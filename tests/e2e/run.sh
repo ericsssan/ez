@@ -151,7 +151,7 @@ if [ "$TS_STATUS" -ne 0 ]; then
   fail "--lint on .ts file should exit 0 (got $TS_STATUS)"
 elif grep -Eq '^error\(SafeAllocator\): leaked' "$TS_TMP/stderr"; then
   fail "--lint on .ts file should release its diagnostic allocations"
-elif printf '%s\n' "$OUTPUT" | grep -Fq 'warning(no-console)'; then
+elif printf '%s\n' "$OUTPUT" | grep -Fq 'warning: Unexpected console statement. (no-console)'; then
   pass "--lint on .ts file prints a no-console warning and exits 0"
 else
   fail "--lint on .ts file should print a no-console warning"

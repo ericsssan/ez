@@ -74,35 +74,16 @@ pub const LintDiagnostic = struct {
     /// Optional autofix — null when the rule has no fix for this diagnostic.
     fix: ?Fix = null,
     /// Optional ESLint-compatible messageId (e.g. "preferLiteral", "comparingToSelf").
-    /// JS-side looks up the message template from the rule's meta.messages map.
+    /// `cli/lint_output.zig` and the JS side look up the message template by it.
     /// String must outlive the diagnostic — codegen passes string literals.
     message_id: ?[]const u8 = null,
     /// Optional `{{key}}` template substitutions for the message template.
-    /// JS-side replaces each `{{key}}` placeholder with the matching value.
+    /// Each `{{key}}` placeholder is replaced with the matching value.
     message_data: ?[]const MessageDataEntry = null,
     /// Optional user-applicable suggestions surfaced to editors as opt-in
     /// fixes.  null = no suggestions; empty slice is treated as null on the
     /// wire.  Slice + entries live in the lint arena.
     suggestions: ?[]const Suggestion = null,
-
-    /// Format as "file:line:col: severity(rule-name)"
-    pub fn format(
-        self: *const LintDiagnostic,
-        positions: *ColumnIndex,
-        file_path: []const u8,
-        rule_names: []const []const u8,
-        writer: anytype,
-    ) !void {
-        const loc = positions.locate(self.span.start);
-        const name = if (self.rule_index < rule_names.len) rule_names[self.rule_index] else "unknown";
-        try writer.print("{s}:{d}:{d}: {s}({s})\n", .{
-            file_path,
-            loc.line + 1,
-            loc.column + 1,
-            @tagName(self.severity),
-            name,
-        });
-    }
 };
 
 /// The ECMAScript globals of ESLint's `conf/globals.js`, each group with the

@@ -120,18 +120,29 @@ comment with one rule name or none stops matching, and
 Node.js API and `bin/ez.js` run as JavaScript: `ez-disable` comments and an
 `eslint` comment have no effect on it there.
 
+`zig-out/bin/ez --lint src/` prints one line per diagnostic, with ESLint's
+message where ez has it and only the rule name where it does not. Control
+characters in a message are escaped, and so are `::` and `##`:
+
+```text
+src/a.js:3:1: warning: Unexpected 'debugger' statement. (no-debugger)
+src/b.ts:1:11: error(no-empty-interface)
+```
+
 `zig-out/bin/ez --lint --format=json src/` prints one JSON array with an object
 per diagnostic, and no summary line:
 
 ```json
 [
-  {"file":"src/a.js","line":3,"column":1,"severity":"warning","rule":"no-debugger","message":null}
+  {"file":"src/a.js","line":3,"column":1,"severity":"warning","rule":"no-debugger","message":"Unexpected 'debugger' statement."}
 ]
 ```
 
 `severity` is `"warning"` or `"error"`. `line` and `column` are 1-based, and
 `column` counts UTF-16 code units, as in ESLint and the JS CLI. `message` is
-null for rule diagnostics; `line`, `column` and `rule` are null for file-level
+ESLint's text, or null for the rules and messages in
+`scripts/native-message-exceptions.json`, such as those of typescript-eslint;
+`line`, `column` and `rule` are null for file-level
 errors such as an unreadable file, which carry a `message`. Parse errors have
 `line` and `column`, `rule` null, and a `message`. The exit code is the
 same as for text output. This shape is not the JS CLI's `--json` output, which

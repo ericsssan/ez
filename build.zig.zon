@@ -17,6 +17,8 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "scripts/eslint-message-templates.json",
+        "scripts/native-message-exceptions.json",
         "bench",
     },
 }

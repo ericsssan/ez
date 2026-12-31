@@ -16,10 +16,15 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The `ez` binary prints ESLint 10.16.0's message for most core rules. The text
+  output format changed from `file:line:col: severity(rule)` to
+  `file:line:col: severity: message (rule)`, and `message` in the JSON output
+  holds the same text. Reports without a message text, such as those of
+  typescript-eslint and unicorn rules, keep the old line and a null `message`
+  (#30).
 - The `ez` binary has a native `no-unused-vars`, on by default as a warning,
   ported from ESLint 10.16.0 with all its options. It does not yet match every
-  ESLint report, and like other native rules prints the position and rule name
-  without a message. A config option it cannot use, such as an ignore pattern
+  ESLint report. A config option it cannot use, such as an ignore pattern
   with `\p{…}`, exits 2. It has no suggestions, so the Node.js API and
   `bin/ez.js` still run the JavaScript version (#122).
 - Native `no-undef` reports the undefined type `T` in

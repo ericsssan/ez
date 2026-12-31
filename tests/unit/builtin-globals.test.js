@@ -30,7 +30,7 @@ async function expectReports(expected, code, rule, { ecmaVersion, globals, sourc
     const apiConfig = { rules, languageOptions, noConfigLookup: true };
     const linted = await api.lint(file, apiConfig);
     const actual = {
-      cli: [...`${cli.stdout}${cli.stderr}`.matchAll(/:(\d+:\d+): \w+\((.+)\)$/gm)]
+      cli: [...`${cli.stdout}${cli.stderr}`.matchAll(/:(\d+:\d+): \w+(?:: .+ )?\((.+)\)$/gm)]
         .filter(m => m[2] === rule).map(m => m[1]),
       lintSourceNative: native(ez.lintSourceNative(code, options)),
       parseAndLintSource: native(ez.parseAndLintSource(code, options).diags),

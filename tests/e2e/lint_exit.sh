@@ -42,9 +42,9 @@ check 2 --config
 check 2 --rule= "$TMP/valid.js"
 check 2 --config= "$TMP/valid.js"
 check 0 --rule=no-debugger "$TMP/warning.js"
-grep -q 'warning(no-debugger)' "$TMP/output"
+grep -Fq "warning: Unexpected 'debugger' statement. (no-debugger)" "$TMP/output"
 check 0 --rule=no-debugger "$TMP/warnings"
-grep -q 'warning(no-debugger)' "$TMP/output"
+grep -Fq "warning: Unexpected 'debugger' statement. (no-debugger)" "$TMP/output"
 check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
@@ -202,7 +202,7 @@ found_config 2 '{ not json' 'invalid JSON at line 1'
 found_config 2 '{"rules":{"no-debuger":"error"}}' "unknown rule 'no-debuger'"
 found_config 2 '{"rules":{"no-debugger":"eror"}}' "invalid severity for rule 'no-debugger'"
 found_config 0 '{"rules":{"callback-return":"error"}}' "rule 'callback-return' has no native version"
-grep -q 'warning(no-debugger)' "$TMP/output"
+grep -Fq "warning: Unexpected 'debugger' statement. (no-debugger)" "$TMP/output"
 # The same checks apply to --config, to a directory and to the AST dump.
 printf '{"rules":{"no-debuger":"error"}}' > "$TMP/found/ez.config.json"
 check 2 --config="$TMP/found/ez.config.json" "$TMP/found/a.js"
@@ -254,7 +254,7 @@ printf 'interface A {}\nexport type B = A;\n' > "$TMP/proj/src/a.ts"
   printf 'export const a = {} === x;\n' > b.js
   printf '{"rules":{"no-constant-binary-expression":"error"}}' > .eslintrc.json
   check 1 --eslint-compat b.js
-  grep -q 'error(no-constant-binary-expression)' "$TMP/output"
+  grep -q 'error: .* (no-constant-binary-expression)$' "$TMP/output"
   rm .eslintrc.json
   ln -s missing.json .eslintrc.json
   check 2 --eslint-compat a.js

@@ -147,7 +147,8 @@
   },
   "eqeqeq": {
     "unexpected": "Expected '{{expectedOperator}}' and instead saw '{{actualOperator}}'.",
-    "replaceOperator": "Use '{{expectedOperator}}' instead of '{{actualOperator}}'."
+    "replaceOperator": "Use '{{expectedOperator}}' instead of '{{actualOperator}}'.",
+    "addUndefinedComparison": "Use '{{expectedOperator}}' to compare with both null and undefined."
   },
   "for-direction": {
     "incorrectDirection": "The update clause in this loop moves the variable in the wrong direction."
@@ -216,7 +217,7 @@
     "tooShort": "Identifier name '{{name}}' is too short (< {{min}}).",
     "tooShortPrivate": "Identifier name '#{{name}}' is too short (< {{min}}).",
     "tooLong": "Identifier name '{{name}}' is too long (> {{max}}).",
-    "tooLongPrivate": "Identifier name #'{{name}}' is too long (> {{max}})."
+    "tooLongPrivate": "Identifier name '#{{name}}' is too long (> {{max}})."
   },
   "id-match": {
     "notMatch": "Identifier '{{name}}' does not match the pattern '{{pattern}}'.",
@@ -376,7 +377,10 @@
     "class": "'{{name}}' is a class."
   },
   "no-compare-neg-zero": {
-    "unexpected": "Do not use the '{{operator}}' operator to compare against -0."
+    "unexpected": "Do not use the '{{operator}}' operator to compare against -0.",
+    "suggestRemoveMinus": "Replace '-0' with '0' (keeps the current comparison behavior).",
+    "suggestObjectIs": "Replace with 'Object.is()' (changes the comparison to distinguish -0 from +0).",
+    "suggestNotObjectIs": "Replace with '!Object.is()' (changes the comparison to distinguish -0 from +0)."
   },
   "no-cond-assign": {
     "unexpected": "Unexpected assignment within {{type}}.",
@@ -398,7 +402,8 @@
     "constantBinaryOperand": "Unexpected constant binary expression. Compares constantly with the {{otherSide}}-hand side of the `{{operator}}`.",
     "constantShortCircuit": "Unexpected constant {{property}} on the left-hand side of a `{{operator}}` expression.",
     "alwaysNew": "Unexpected comparison to newly constructed object. These two values can never be equal.",
-    "bothAlwaysNew": "Unexpected comparison of two newly constructed objects. These two values can never be equal."
+    "bothAlwaysNew": "Unexpected comparison of two newly constructed objects. These two values can never be equal.",
+    "constantRelationalComparison": "Unexpected constant relational comparison. Both sides of the `{{operator}}` are literal values."
   },
   "no-constant-condition": {
     "unexpected": "Unexpected constant condition."
@@ -464,7 +469,9 @@
     "suggestComment": "Add comment inside empty {{type}} statement."
   },
   "no-eq-null": {
-    "unexpected": "Use '{{expectedOperator}}' to compare with null."
+    "unexpected": "Use '{{expectedOperator}}' to compare with null.",
+    "replaceOperator": "Use '{{expectedOperator}}' to compare with null only.",
+    "addUndefinedComparison": "Use '{{expectedOperator}}' to compare with both null and undefined."
   },
   "no-eval": {
     "unexpected": "`eval` can be harmful."
@@ -617,7 +624,8 @@
     "noFunctionConstructor": "The Function constructor is eval."
   },
   "no-new-native-nonconstructor": {
-    "noNewNonconstructor": "`{{name}}` cannot be called as a constructor."
+    "noNewNonconstructor": "`{{name}}` cannot be called as a constructor.",
+    "removeNew": "Remove `new`."
   },
   "no-new-object": {
     "preferLiteral": "The object literal notation {} is preferable."
@@ -845,7 +853,8 @@
     "unused": "'{{name}}:' is defined but never used."
   },
   "no-unused-private-class-members": {
-    "unusedPrivateClassMember": "'{{classMemberName}}' is defined but never used."
+    "unusedPrivateClassMember": "'{{classMemberName}}' is defined but never used.",
+    "removeUnusedPrivateClassMember": "Remove unused private class member '{{classMemberName}}'."
   },
   "no-unused-vars": {
     "unusedVar": "'{{varName}}' is {{action}} but never used{{additional}}.",

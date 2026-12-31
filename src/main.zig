@@ -515,12 +515,11 @@ fn lintSingleFile(
 
     for (lint_diagnostics) |*diag| {
         if (json_format) {
-            const loc = positions.locate(diag.span.start);
-            const name = if (diag.rule_index < linter.rule_names.len) linter.rule_names[diag.rule_index] else "unknown";
             try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
             json_count += 1;
-            try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(diag.severity), name, null);
-        } else try diag.format(&positions, file_path, &linter.rule_names, stdout);
+        }
+        try lint_output.write(stdout, diag, positions.locate(diag.span.start), file_path, json_format);
+        if (!json_format) try stdout.writeByte('\n');
     }
     if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
@@ -533,6 +532,7 @@ fn lintSingleFile(
 // ── Helpers ──────────────────────────────────────────────────────
 
 const json_diag = @import("cli/json_diag.zig");
+const lint_output = @import("cli/lint_output.zig");
 const hasJsExtension = @import("cli/file_discovery.zig").hasJsExtension;
 
 const parseOptionsForFile = @import("cli/file_discovery.zig").parseOptionsForFile;
