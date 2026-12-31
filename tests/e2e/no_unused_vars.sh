@@ -58,7 +58,18 @@ check 1 '["error",{"args":"all","varsIgnorePattern":"^_"}]' 'error 2:11 error 3:
 check 1 '["error","local"]' 'error 3:25 '
 printf '  ok: no-unused-vars follows the severity and options of the config\n'
 
+# The output that the changelog describes: no message.
+"$BIN" --lint --config="$TMP/ez.config.json" --format=json "$TMP/src/a.js" > "$TMP/output" || true
+if ! grep -q '"no-unused-vars"' "$TMP/output" || ! grep -Eq '"message": ?null' "$TMP/output"; then
+    cat "$TMP/output"
+    exit 1
+fi
+
 reject '["error",{"arg":"all"}]' "option 'arg' of rule 'no-unused-vars' is not an option of this rule"
 reject '["error",{"varsIgnorePattern":"^\\p{Lu}"}]' \
     "option 'varsIgnorePattern' of rule 'no-unused-vars' uses a Unicode property escape, which ez does not support"
+for pattern in 'a*{2}' 'x{2,1}' '[z-a]' ']' '\\-'; do
+    reject '["error",{"varsIgnorePattern":"'"$pattern"'"}]' \
+        "option 'varsIgnorePattern' of rule 'no-unused-vars' is not a valid regular expression"
+done
 printf '  ok: options of no-unused-vars that ez cannot use end the run\n'
