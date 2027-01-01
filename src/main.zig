@@ -11,7 +11,6 @@ const type_refs = @import("type_refs.zig");
 const linter_root = @import("linter/root.zig");
 const linter = linter_root.linter;
 const FileDiscovery = @import("cli/file_discovery.zig").FileDiscovery;
-const GitIgnore = linter_root.gitignore.GitIgnore;
 const ParallelRunner = @import("cli/parallel.zig").ParallelRunner;
 const DiagnosticFormatter = @import("cli/diagnostic_formatter.zig").DiagnosticFormatter;
 const Diagnostic = @import("es_parser").diagnostic.Diagnostic;
@@ -226,18 +225,9 @@ pub fn main(init: std.process.Init) !void {
 
         // Multi-file / directory mode: discover files, then lint in parallel.
 
-        // Try to load .gitignore from cwd.
-        var gitignore = GitIgnore.init(allocator);
-        defer gitignore.deinit();
-        if (Io.Dir.cwd().readFileAlloc(io, ".gitignore", allocator, Io.Limit.limited(1 * 1024 * 1024))) |content| {
-            defer allocator.free(content);
-            gitignore.addPatterns(content) catch {};
-        } else |_| {}
-
         // Discover files.
         var discovery = FileDiscovery.init(allocator);
         defer discovery.deinit();
-        discovery.setGitIgnore(&gitignore);
 
         for (paths) |path| {
             try discovery.addPath(io, path);

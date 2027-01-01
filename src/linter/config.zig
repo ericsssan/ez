@@ -3,7 +3,7 @@ const Severity = @import("es_parser").diagnostic.Severity;
 const registry = @import("native/registry.zig");
 const Category = @import("native/rule.zig").Category;
 const linter = @import("linter.zig");
-const globMatch = @import("gitignore.zig").globMatch;
+const globMatch = @import("glob.zig").globMatch;
 
 // ── Rule Severity ──────────────────────────────────────────────────
 

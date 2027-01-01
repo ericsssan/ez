@@ -3,12 +3,10 @@ const escaped = @import("lint_output.zig").escaped;
 const es_parser = @import("es_parser");
 const stat_size = @import("stat_size.zig");
 const Io = std.Io;
-const GitIgnore = @import("../linter/gitignore.zig").GitIgnore;
 const Language = @import("es_parser").token.Language;
 const Config = @import("../linter/config.zig").Config;
 
-/// Directories that are always skipped during recursive discovery,
-/// regardless of .gitignore settings.
+/// Directories that are always skipped during recursive discovery.
 const always_skip_dirs = [_][]const u8{
     "node_modules",
     ".git",
@@ -29,14 +27,12 @@ pub const FileDiscovery = struct {
     /// ~1µs/file on macOS (1500-file corpus → ~1.5ms).  Useful for the
     /// hybrid scheduler to skip sampling later.  Off by default.
     collect_sizes: bool = false,
-    gitignore: ?*const GitIgnore,
 
     pub fn init(allocator: std.mem.Allocator) FileDiscovery {
         return .{
             .allocator = allocator,
             .files = .empty,
             .sizes = .empty,
-            .gitignore = null,
         };
     }
 
@@ -59,12 +55,6 @@ pub const FileDiscovery = struct {
         return self.sizes.items[i];
     }
 
-    /// Attach an optional GitIgnore instance.  When set, discovered paths
-    /// are checked against the ignore patterns and skipped if matched.
-    pub fn setGitIgnore(self: *FileDiscovery, gi: *const GitIgnore) void {
-        self.gitignore = gi;
-    }
-
     /// Add a single file path directly (caller already verified the extension).
     pub fn addFile(self: *FileDiscovery, path: []const u8) !void {
         const owned = try self.allocator.dupe(u8, path);
@@ -78,8 +68,7 @@ pub const FileDiscovery = struct {
     /// Recursively discover JavaScript files in the given directory.
     ///
     /// Uses `Io.Dir.walk` for recursive traversal.  Hidden directories,
-    /// `node_modules`, and `.git` are pruned automatically.  If a GitIgnore
-    /// instance is attached, matching paths are also skipped.
+    /// `node_modules`, and `.git` are pruned automatically.
     pub fn addDirectory(self: *FileDiscovery, io: Io, base_path: []const u8) !void {
         const cwd = Io.Dir.cwd();
         const dir = cwd.openDir(io, base_path, .{ .iterate = true }) catch |err| {
@@ -109,14 +98,6 @@ pub const FileDiscovery = struct {
                     else
                         try self.allocator.dupe(u8, rel_path);
                     errdefer self.allocator.free(full_path);
-
-                    // Check gitignore.
-                    if (self.gitignore) |gi| {
-                        if (gi.isIgnored(full_path, false)) {
-                            self.allocator.free(full_path);
-                            continue;
-                        }
-                    }
 
                     try self.files.append(self.allocator, full_path);
                     if (self.collect_sizes) {
