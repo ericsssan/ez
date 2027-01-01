@@ -42,6 +42,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   not be read ended the search, so files after it were not linted and the run
   could pass.
 - `ez --lint x.js` lints the files in `x.js` when it is a directory.
+- `bin/ez.js lint`, with and without `--fix`, finds files by the rules of the
+  native CLI. It now also lints hidden directories and `.d.ts` files, no longer
+  lints linked files in a directory, and reports what it cannot read.
 - `--profile-phases` no longer crashes when a run takes less than a millisecond.
 - The text output of the Node.js CLI also escapes line separators, text
   direction characters, and zero-width spaces and joiners (#30).

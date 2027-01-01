@@ -16,6 +16,8 @@ const type_refs = @import("../type_refs.zig");
 const type_ffi = @import("type_ffi.zig");
 const Language = parser.token.Language;
 const linter_root = @import("../linter/root.zig");
+const FileDiscovery = @import("file_discovery.zig").FileDiscovery;
+const json_diag = @import("json_diag.zig");
 const linter_mod = linter_root.linter;
 
 // Thread-local arena for lint — allocated once per thread, reset between calls.
@@ -2521,169 +2523,64 @@ fn napiGetNativeRules(env: n.Env, _: n.CallbackInfo) callconv(.c) ?n.Value {
     return result;
 }
 
-// ── File discovery helpers ───────────────────────────────────────
-
-/// JS/TS source extensions (matches the JS-side JS_EXTS set).
-fn hasJsExtension(name: []const u8) bool {
-    const exts = [_][]const u8{ ".tsx", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".ts", ".js" };
-    inline for (exts) |ext| {
-        if (std.mem.endsWith(u8, name, ext)) return true;
-    }
-    return false;
-}
-
-/// True for .d.ts / .d.mts / .d.cts declaration files — always skipped.
-fn isDtsFile(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".d.ts") or
-           std.mem.endsWith(u8, name, ".d.mts") or
-           std.mem.endsWith(u8, name, ".d.cts");
-}
-
-const FileEntry = struct { path: [:0]const u8, size: u32 };
-
-/// fstatat(AT_FDCWD, path, ...) — portable replacement for stat() on the path.
-/// Works on macOS and Linux; follows symlinks (flag = 0).
-fn statPath(path_z: [:0]const u8, st: *std.Io.File.Stat) bool {
-    st.* = std.Io.Dir.cwd().statFile(getIo(), std.mem.span(path_z.ptr), .{}) catch return false;
-    return true;
-}
-
-/// Recursively walk an open directory via `Io.Dir.iterate`, collecting JS source
-/// files (with size). Cross-platform — unlike POSIX opendir/readdir it works on
-/// Windows. Subdirectories are opened relative to the parent handle; the full
-/// path (for later reading) is rebuilt for the FileEntry list.
-fn walkDir(
-    io: std.Io,
-    dir: std.Io.Dir,
-    dir_path: []const u8,
-    list: *std.ArrayList(FileEntry),
-    alloc: std.mem.Allocator,
-) void {
-    var it = dir.iterate();
-    while (it.next(io) catch return) |entry| {
-        const name = entry.name; // valid until the next it.next()
-        if (name.len == 0 or name[0] == '.') continue;
-        if (std.mem.eql(u8, name, "node_modules")) continue;
-
-        // iterate may report `.unknown` on some filesystems — resolve via stat.
-        var kind = entry.kind;
-        if (kind == .unknown) {
-            const st = dir.statFile(io, name, .{}) catch continue;
-            kind = st.kind;
-        }
-
-        if (kind == .directory) {
-            const sub_path = std.fs.path.join(alloc, &.{ dir_path, name }) catch continue;
-            var child = dir.openDir(io, name, .{ .iterate = true }) catch continue;
-            defer child.close(io);
-            walkDir(io, child, sub_path, list, alloc);
-        } else if (kind == .file or kind == .sym_link) {
-            if (!hasJsExtension(name)) continue;
-            if (isDtsFile(name)) continue;
-            const joined = std.fs.path.join(alloc, &.{ dir_path, name }) catch continue;
-            const path_z = blk: {
-                const buf = alloc.allocSentinel(u8, joined.len, 0) catch continue;
-                @memcpy(buf, joined);
-                break :blk buf;
-            };
-            const size: u32 = if (dir.statFile(io, name, .{})) |st|
-                @intCast(@min(st.size, std.math.maxInt(u32)))
-            else |_|
-                0;
-            list.append(alloc, .{ .path = path_z, .size = size }) catch {};
-        }
-    }
-}
-
-/// Add a single root path (file or directory) into `list`.
-fn discoverRoot(root: []const u8, list: *std.ArrayList(FileEntry), alloc: std.mem.Allocator) void {
-    const io = getIo();
-    const root_z = blk: {
-        const buf = alloc.allocSentinel(u8, root.len, 0) catch return;
-        @memcpy(buf, root);
-        break :blk buf;
-    };
-
-    var st: std.Io.File.Stat = undefined;
-    if (!statPath(root_z, &st)) return;
-
-    if (st.kind == .directory) {
-        var dir = (if (std.fs.path.isAbsolute(root))
-            std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true })
-        else
-            std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true })) catch return;
-        defer dir.close(io);
-        walkDir(io, dir, root, list, alloc);
-    } else if (st.kind == .file or st.kind == .sym_link) {
-        const basename = std.fs.path.basename(root);
-        if (!hasJsExtension(basename) or isDtsFile(basename)) return;
-        list.append(alloc, .{ .path = root_z, .size = @intCast(@min(st.size, std.math.maxInt(u32))) }) catch {};
-    }
-}
-
-/// Serialize a file list for discoverFiles() return.
-/// Format: u32 count, per entry: u16 path_len, u8[path_len] path, u32 size
-fn serializeFileList(entries: []const FileEntry, allocator: std.mem.Allocator) ?[]const u8 {
-    var total: usize = 4;
-    for (entries) |e| total += 2 + e.path.len + 4;
-    const buf = allocator.alloc(u8, total) catch return null;
-    var pos: usize = 0;
-    std.mem.writeInt(u32, buf[pos..][0..4], @intCast(entries.len), .little); pos += 4;
-    for (entries) |e| {
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(e.path.len), .little); pos += 2;
-        @memcpy(buf[pos..][0..e.path.len], e.path[0..e.path.len]); pos += e.path.len;
-        std.mem.writeInt(u32, buf[pos..][0..4], e.size, .little); pos += 4;
-    }
-    return buf[0..pos];
-}
-
-/// Create a NAPI ArrayBuffer whose content is a copy of `bytes`.
-/// JS callers wrap it with `new DataView(buf)` or `new Uint8Array(buf)`.
-fn napiArrayBufferFrom(env: n.Env, bytes: []const u8) n.Value {
-    var data: ?*anyopaque = null;
-    var result: n.Value = undefined;
-    if (n.napi_create_arraybuffer(env, bytes.len, &data, &result) != n.OK) return result;
-    if (data) |d| @memcpy(@as([*]u8, @ptrCast(d))[0..bytes.len], bytes);
-    return result;
-}
-
-// ── discoverFiles(roots[]) → Buffer ─────────────────────────────
+// ── discoverFiles(roots[]) → JSON string ────────────────────────
 //
-// Walks root paths in Zig, returns a binary blob of paths+sizes.
-// Eliminates JS readdirSync/statSync walk entirely.
-// Buffer: u32 count, (u16 path_len, u8[] path, u32 size) per entry.
+// Finds files as the native CLI does. Returns {paths, problems}, where a
+// problem is a path to report instead of linting it.
 
 fn napiDiscoverFiles(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
-    var argc: usize = 1;
-    var argv: [1]n.Value = undefined;
-    if (n.napi_get_cb_info(env, info, &argc, &argv, null, null) != n.OK) return null;
-    if (argc < 1) {
-        _ = n.napi_throw_error(env, null, "discoverFiles(roots[]): 1 arg required");
-        return null;
-    }
-
-    var root_count: u32 = 0;
-    if (n.napi_get_array_length(env, argv[0], &root_count) != n.OK) return null;
-
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const alloc = arena.allocator();
+    const json = discoverFiles(env, info, arena.allocator()) catch |err| {
+        _ = n.napi_throw_error(env, null, @errorName(err));
+        return null;
+    };
+    var result: n.Value = undefined;
+    return if (n.napi_create_string_utf8(env, json.ptr, json.len, &result) == n.OK) result else null;
+}
 
-    var list: std.ArrayList(FileEntry) = .empty;
+fn discoverFiles(env: n.Env, info: n.CallbackInfo, alloc: std.mem.Allocator) ![]const u8 {
+    var argc: usize = 1;
+    var argv: [1]n.Value = undefined;
+    var root_count: u32 = 0;
+    if (n.napi_get_cb_info(env, info, &argc, &argv, null, null) != n.OK or argc < 1 or
+        n.napi_get_array_length(env, argv[0], &root_count) != n.OK) return error.ExpectedArrayOfPaths;
 
+    var discovery = FileDiscovery.init(alloc);
     for (0..root_count) |i| {
         var val: n.Value = undefined;
         _ = n.napi_get_element(env, argv[0], @intCast(i), &val);
         var len: usize = 0;
         _ = n.napi_get_value_string_utf8(env, val, null, 0, &len);
-        const pbuf = alloc.alloc(u8, len + 1) catch continue;
-        var written: usize = 0;
-        _ = n.napi_get_value_string_utf8(env, val, pbuf.ptr, len + 1, &written);
-        discoverRoot(pbuf[0..written], &list, alloc);
+        const pbuf = try alloc.alloc(u8, len + 1);
+        _ = n.napi_get_value_string_utf8(env, val, pbuf.ptr, len + 1, &len);
+        const root = pbuf[0..len];
+        discovery.addPath(getIo(), root) catch |err| {
+            if (err == error.DirectoryIgnored) {
+                _ = n.napi_throw_error(env, null, try std.fmt.allocPrintSentinel(alloc, "all files in '{s}' are ignored", .{root}, 0));
+                return err;
+            }
+            // An unmatched glob selects no files.
+            if (err == error.FileNotFound and std.mem.indexOfAny(u8, root, "?*{[") != null) continue;
+            try discovery.addProblem(root, "could not read file", err);
+        };
     }
 
-    const serial = serializeFileList(list.items, alloc) orelse return null;
-    return napiArrayBufferFrom(env, serial);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    const w = &out.writer;
+    try w.writeAll("{\"paths\":[");
+    for (discovery.files.items, 0..) |path, i| {
+        if (i > 0) try w.writeByte(',');
+        try json_diag.writeString(w, path);
+    }
+    try w.writeAll("],\"problems\":[");
+    for (discovery.problems.items, 0..) |problem, i| {
+        if (i > 0) try w.writeByte(',');
+        const message = if (problem.err) |err| try std.fmt.allocPrint(alloc, "{s}: {s}", .{ problem.message, @errorName(err) }) else problem.message;
+        try json_diag.writeFileProblem(w, problem.path, if (problem.err == null) .warning else .@"error", message);
+    }
+    try w.writeAll("]}");
+    return out.written();
 }
 
 // ── tagCount() → u32 ────────────────────────────────────────────
