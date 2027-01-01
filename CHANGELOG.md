@@ -24,6 +24,13 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   old line and a null `message`. Some messages of core rules are left out too,
   so match both shapes; in the new one the rule is the last parenthesized name
   on the line (#30).
+- `ez --lint` with one file that does not parse now exits 1, as it already did
+  for a directory or several files. It printed the parse error but exited 0, so
+  a CI job that lints one file can start to fail.
+- `ez --lint` with a directory or several files counts a warning from the parser,
+  such as the one for `module Foo {}` in TypeScript, as a warning in the summary,
+  and exits 0 when there are only warnings. It counted them as errors and
+  exited 1.
 - The text output of the Node.js CLI also escapes line separators, text
   direction characters, and zero-width spaces and joiners (#30).
 - The `ez` binary has a native `no-unused-vars`, on by default as a warning,

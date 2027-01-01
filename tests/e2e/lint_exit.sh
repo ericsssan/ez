@@ -48,6 +48,38 @@ grep -Fq "warning: Unexpected 'debugger' statement. (no-debugger)" "$TMP/output"
 check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
+# A file that does not parse fails the run, alone or in a directory.
+mkdir "$TMP/broken"
+printf 'let = = ;\n' > "$TMP/broken/a.js"
+for target in "$TMP/broken/a.js" "$TMP/broken"; do
+  check 1 --rule=no-debugger "$target"
+  grep -q 'a\.js:1:.*: error: ' "$TMP/output"
+  check 1 --rule=no-debugger --format=json "$target"
+  grep -q '"severity":"error","rule":null' "$TMP/output"
+done
+# A warning from the parser does not, unless another file has an error.
+mkdir "$TMP/legacy"
+printf 'module Foo { export const x = 1; }\n' > "$TMP/legacy/legacy.ts"
+legacy_status() {
+  local expected=$1 summary=$2
+  shift 2
+  check "$expected" --rule=no-debugger "$@"
+  grep -q 'legacy\.ts:1:8: warning: ' "$TMP/output"
+  if [ -n "$summary" ]; then grep -Fxq "$summary" "$TMP/output"; fi
+  check "$expected" --rule=no-debugger --format=json "$@"
+  grep -q 'legacy\.ts","line":1,"column":8,"severity":"warning","rule":null' "$TMP/output"
+}
+for strategy in '' pool pool2; do
+  export EZ_STRATEGY="$strategy"
+  legacy_status 0 '' "$TMP/legacy/legacy.ts"
+  legacy_status 0 '1 problem (0 errors, 1 warning)' "$TMP/legacy"
+  legacy_status 0 '1 problem (0 errors, 1 warning)' "$TMP/legacy/legacy.ts" "$TMP/valid.js"
+  legacy_status 1 '2 problems (1 error, 1 warning)' "$TMP/legacy/legacy.ts" "$TMP/broken/a.js"
+  cp "$TMP/broken/a.js" "$TMP/legacy/broken.js"
+  legacy_status 1 '2 problems (1 error, 1 warning)' "$TMP/legacy"
+  rm "$TMP/legacy/broken.js"
+done
+unset EZ_STRATEGY
 
 printf '%s\n' 'function four(a,b,c,d) { return d; }' 'function five(a,b,c,d,e) { return e; }' \
   'function three(a,b,c) { return c; }' > "$TMP/max-params.js"

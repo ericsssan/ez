@@ -220,8 +220,8 @@ pub fn main(init: std.process.Init) !void {
 
         // For a single explicit file, use the fast path.
         if (single_source) {
-            try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
-            return;
+            const error_count = try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
+            return exitOnLintErrors(error_count);
         }
 
         // Multi-file / directory mode: discover files, then lint in parallel.
@@ -302,10 +302,7 @@ pub fn main(init: std.process.Init) !void {
         );
         try stdout.flush();
 
-        if (total_errors > 0) {
-            std.process.exit(1);
-        }
-        return;
+        return exitOnLintErrors(total_errors);
     }
 
     // ── Single-file modes (dump-tokens, dump-ast) ────────────
@@ -395,6 +392,12 @@ fn exitOnConfigError(report: *const config_check.Report, err: anyerror) noreturn
     std.process.exit(2);
 }
 
+/// The exit code of every lint run. Parse errors and unreadable files count as
+/// errors, as in the summary line.
+fn exitOnLintErrors(error_count: u32) void {
+    if (error_count > 0) std.process.exit(1);
+}
+
 // ── Parse-error output ───────────────────────────────────────────
 /// Write parse errors as a JSON array for `--format=json` in AST mode.
 fn writeParseErrorsJson(
@@ -423,6 +426,7 @@ fn writeParseErrorsJson(
 // ── Single-file lint fast path ───────────────────────────────────
 
 /// Lint a single file using the direct pipeline (no parallelism overhead).
+/// Returns the number of errors, including parse errors.
 fn lintSingleFile(
     allocator: std.mem.Allocator,
     io: Io,
@@ -431,7 +435,7 @@ fn lintSingleFile(
     experimental_decorators: bool,
     json_format: bool,
     stdout: anytype,
-) !void {
+) !u32 {
     const source = Io.Dir.cwd().readFileAlloc(
         io,
         file_path,
@@ -443,7 +447,7 @@ fn lintSingleFile(
             try stdout.flush();
         }
         std.debug.print("Error reading file '{f}': {}\n", .{ lint_output.escaped(file_path), err });
-        std.process.exit(1);
+        return 1;
     };
     defer allocator.free(source);
 
@@ -512,9 +516,11 @@ fn lintSingleFile(
     if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
 
+    var error_count = lint_output.countParseProblems(tree.errors).errors;
     for (lint_diagnostics) |diag| {
-        if (diag.severity == .@"error") std.process.exit(1);
+        if (diag.severity == .@"error") error_count += 1;
     }
+    return error_count;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────
