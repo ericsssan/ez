@@ -289,6 +289,7 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - Native `wrap-regex` no longer crashes when a file starts with a regex literal
   used as an object, as in `/a/.test(b)`. It reports the literal, as ESLint
   does.
-- In the output of the `ez` binary and the Node.js CLI, a line break or control
-  character in a file name or a name in the source is escaped, so that each
-  problem stays on its line.
+- In text output of the `ez` binary and the Node.js CLI, a line break or control
+  character in the path of a linted file, or in a name from its source, is
+  escaped, so that each problem stays on its line. A `::` or `##` there is
+  escaped too, as in messages.

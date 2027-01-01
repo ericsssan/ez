@@ -55,5 +55,48 @@ printf '<a>\n</a>' > jsx.jsx
 run_e2e "$BIN" --dump-tokens jsx.jsx > output
 grep -Eq '^ +3 jsx_text +\\n$' output || { echo 'FAIL: tokens'; cat output; exit 1; }
 
-expect 'message about a file' "ez: cannot access path 'no\\nfile.js': error.FileNotFound" --lint $'no\nfile.js'
+mkdir unreadable
+printf ';' > $'unreadable/x\ny.js'
+chmod 000 $'unreadable/x\ny.js'
+expect 'unreadable file, text' 'unreadable/x\ny.js: error: could not read file
+
+1 problem (1 error, 0 warnings)' --lint --no-config unreadable
+expect 'unreadable file, JSON' '[
+  {"file":"unreadable/x\ny.js","line":null,"column":null,"severity":"error","rule":null,"message":"could not read file"}
+]' --lint --format=json --no-config unreadable
+
+# has_line <line> <command...>: the output has exactly this line.
+has_line() {
+    local line=$1
+    shift
+    run_e2e "$@" > output 2>&1 || true
+    grep -Fxq -- "$line" output || { printf 'FAIL: expected the line:\n%s\ngot:\n' "$line"; cat output; exit 1; }
+}
+
+printf 'text' > $'x\ny.txt'
+mkdir $'no\nlist'
+chmod 111 $'no\nlist'
+printf '{"files":[{"path":"no\\nfile.js"}]}' > missing.json
+printf '{"rules":{"promise/avoid-new":"error"}}' > $'warn\n\xe2\x80\xae.json'
+printf '{' > $'bad\n\xe2\x80\xae.json'
+has_line "ez: cannot access path 'no\\nfile.js': error.FileNotFound" "$BIN" --lint $'no\nfile.js'
+has_line "Error reading file 'unreadable/x\\ny.js': error.AccessDenied" "$BIN" --lint --no-config $'unreadable/x\ny.js'
+has_line "Error reading file 'no\\nfile.js': error.FileNotFound" "$BIN" $'no\nfile.js'
+has_line "ez: skipping 'x\\ny.txt' (not a recognized source file or directory)" "$BIN" --lint --no-config $'x\ny.txt'
+# Elsewhere such a directory already fails the check before, and is skipped.
+if [ "$(uname)" = Linux ]; then
+    has_line "ez: cannot open directory 'no\\nlist': error.AccessDenied" "$BIN" --lint --no-config $'no\nlist'
+fi
+has_line "ez: unknown rule 'a\\nb'" "$BIN" --lint $'--rule=a\nb' jsx.jsx
+has_line 'Unknown option: --a\nb' "$BIN" $'--a\nb'
+has_line "ez: cannot read project source './no\\nfile.js': error.FileNotFound" "$BIN" --unused-exports=missing.json
+has_line "ez: unused-export check failed for 'no\\nfile.json': error.FileNotFound" "$BIN" $'--unused-exports=no\nfile.json'
+has_line "ez: cannot load config 'bad\\n\\u202e.json': invalid JSON at line 1, column 2 (UnexpectedEndOfInput)" "$BIN" --lint $'--config=bad\n\xe2\x80\xae.json' jsx.jsx
+has_line "ez: warning: warn\\n\\u202e.json: the setting for 'promise/avoid-new' is not applied; ez calls this rule 'avoid-new'" "$BIN" --lint $'--config=warn\n\xe2\x80\xae.json' jsx.jsx
+
+printf '%s\n' 'module.exports = [{ languageOptions: { parser: { meta: { name: "a\nb" }, parse() {} } } }];' > parser.cjs
+has_line 'Unknown command: a\nb' node "$ROOT/bin/ez.js" $'a\nb'
+has_line 'Unknown option: --a\nb' node "$ROOT/bin/ez.js" lint $'--a\nb'
+has_line "ez: custom parsers are not supported (languageOptions.parser: a\\nb); files configured with one are parsed by ez, its parse errors are not reported, and files it can't parse are not fixed." \
+    node "$ROOT/bin/ez.js" lint --config parser.cjs jsx.jsx
 echo 'Printed name checks passed'

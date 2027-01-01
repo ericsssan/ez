@@ -123,7 +123,8 @@ Node.js API and `bin/ez.js` run as JavaScript: `ez-disable` comments and an
 `zig-out/bin/ez --lint src/` prints one line per diagnostic, with ESLint's
 message where ez has it and only the rule name where it does not. A message
 shows control characters, line separators, `::`, `##`, text direction
-characters, and zero-width spaces and joiners as escapes such as `\u202e`.
+characters, and zero-width spaces and joiners as escapes such as `\u202e`. The file path is
+escaped in the same way.
 
 ```text
 src/a.js:3:1: warning: Unexpected 'debugger' statement. (no-debugger)
