@@ -258,18 +258,7 @@ pub const ParallelRunner = struct {
                 ctx.runner.lintSource(ctx.io, slot.path, source, &arena_impl);
                 std.heap.smp_allocator.free(source);
             } else {
-                const msg = std.fmt.allocPrint(
-                    ctx.runner.allocator,
-                    "{s}: error: could not read file\n",
-                    .{slot.path},
-                ) catch "";
-                ctx.runner.appendResult(.{
-                    .file_path = slot.path,
-                    .output = msg,
-                    .error_count = 1,
-                    .warning_count = 0,
-                    .had_error = true,
-                });
+                ctx.runner.appendFileError(slot.path, "could not read file");
             }
             _ = arena_impl.reset(.retain_capacity);
 
@@ -482,9 +471,14 @@ pub const ParallelRunner = struct {
     }
 
     fn appendReadError(self: *ParallelRunner, path: []const u8) void {
-        const msg = std.fmt.allocPrint(self.allocator, "{s}: error: could not read file\n", .{path}) catch "";
+        self.appendFileError(path, "could not read file");
+    }
+
+    /// Record that `path` could not be linted.
+    pub fn appendFileError(self: *ParallelRunner, path: []const u8, message: []const u8) void {
+        const line = std.fmt.allocPrint(self.allocator, "{f}: error: {s}\n", .{ lint_output.escaped(path), message }) catch "";
         self.appendResult(.{
-            .file_path = path, .output = msg,
+            .file_path = path, .output = line,
             .error_count = 1, .warning_count = 0, .had_error = true,
         });
     }
@@ -968,18 +962,7 @@ pub const ParallelRunner = struct {
             arena,
             Io.Limit.limited(10 * 1024 * 1024),
         ) catch {
-            const msg = std.fmt.allocPrint(
-                self.allocator,
-                "{s}: error: could not read file\n",
-                .{file_path},
-            ) catch "";
-            self.appendResult(.{
-                .file_path = file_path,
-                .output = msg,
-                .error_count = 1,
-                .warning_count = 0,
-                .had_error = true,
-            });
+            self.appendFileError(file_path, "could not read file");
             return;
         };
         if (self.profile_phases) {
@@ -1060,13 +1043,7 @@ pub const ParallelRunner = struct {
                 _ = arena_impl.reset(.retain_capacity);
                 ctx.runner.allocator.free(src);
             } else {
-                const msg = std.fmt.allocPrint(
-                    ctx.runner.allocator, "{s}: error: could not read file\n", .{slot.path},
-                ) catch "";
-                ctx.runner.appendResult(.{
-                    .file_path = slot.path, .output = msg,
-                    .error_count = 1, .warning_count = 0, .had_error = true,
-                });
+                ctx.runner.appendFileError(slot.path, "could not read file");
             }
         }
     }
@@ -1121,18 +1098,7 @@ pub const ParallelRunner = struct {
 
         const is_module = parse_options.is_module;
         const lex_result = Lexer.tokenizeWithOptions(arena, source, lang, is_module) catch {
-            const msg = std.fmt.allocPrint(
-                self.allocator,
-                "{s}: error: tokenization failed\n",
-                .{file_path},
-            ) catch "";
-            self.appendResult(.{
-                .file_path = file_path,
-                .output = msg,
-                .error_count = 1,
-                .warning_count = 0,
-                .had_error = true,
-            });
+            self.appendFileError(file_path, "tokenization failed");
             return;
         };
         var tokens = lex_result.tokens;
@@ -1142,18 +1108,7 @@ pub const ParallelRunner = struct {
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lex_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
 
         var tree = parseSource(arena, source, tokens.slice(), parse_options) catch {
-            const msg = std.fmt.allocPrint(
-                self.allocator,
-                "{s}: error: parsing failed\n",
-                .{file_path},
-            ) catch "";
-            self.appendResult(.{
-                .file_path = file_path,
-                .output = msg,
-                .error_count = 1,
-                .warning_count = 0,
-                .had_error = true,
-            });
+            self.appendFileError(file_path, "parsing failed");
             return;
         };
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.parse_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
@@ -1163,18 +1118,7 @@ pub const ParallelRunner = struct {
                 .build_parents = true,
                 .build_ref_ranges = linter_mod.configNeedsRefRanges(self.config),
             }) catch {
-                const msg = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}: error: semantic analysis failed\n",
-                    .{file_path},
-                ) catch "";
-                self.appendResult(.{
-                    .file_path = file_path,
-                    .output = msg,
-                    .error_count = 1,
-                    .warning_count = 0,
-                    .had_error = true,
-                });
+                self.appendFileError(file_path, "semantic analysis failed");
                 return;
             }
         else
@@ -1191,18 +1135,7 @@ pub const ParallelRunner = struct {
         const raw_diagnostics: []const LintDiagnostic = if (self.bench_skip_lint)
             &[_]LintDiagnostic{}
         else linter_mod.lintFile(arena, &tree, &sem_result, self.config, lang, self.fileInfo(file_path, lex_result)) catch {
-            const msg = std.fmt.allocPrint(
-                self.allocator,
-                "{s}: error: linting failed\n",
-                .{file_path},
-            ) catch "";
-            self.appendResult(.{
-                .file_path = file_path,
-                .output = msg,
-                .error_count = 1,
-                .warning_count = 0,
-                .had_error = true,
-            });
+            self.appendFileError(file_path, "linting failed");
             return;
         };
         if (self.profile_phases) { const t_now = Io.Clock.Timestamp.now(io, .awake); _ = self.timings.lint_ns.fetchAdd(@intCast(@max(0, t_phase.durationTo(t_now).raw.nanoseconds)), .monotonic); t_phase = t_now; }
@@ -1265,10 +1198,7 @@ pub const ParallelRunner = struct {
                         error_count += 1;
                         continue;
                     }
-                    const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        file_path, loc.line + 1, column + 1, @tagName(err.severity), err.message,
-                    }) catch continue;
-                    output_buf.appendSlice(arena, out) catch {};
+                    lint_output.appendParseError(&output_buf, arena, err, loc, file_path);
                     error_count += 1;
                 },
                 .lint => {
@@ -1368,10 +1298,7 @@ pub const ParallelRunner = struct {
                         error_count += 1;
                         continue;
                     }
-                    const out = std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
-                    }) catch continue;
-                    output_buf.appendSlice(arena, out) catch {};
+                    lint_output.appendParseError(&output_buf, arena, err, loc, file_path);
                     error_count += 1;
                 },
                 .lint => {
@@ -1890,8 +1817,7 @@ pub const ParallelRunner = struct {
         defer arena_sem.deinit();
 
         const source: []const u8 = presource orelse readFull(arena_parse.allocator(), file_path) orelse {
-            const msg = std.fmt.allocPrint(self.allocator, "{s}: error: read failed\n", .{file_path}) catch "";
-            self.appendResult(.{ .file_path = file_path, .output = msg, .error_count = 1, .warning_count = 0, .had_error = true });
+            self.appendFileError(file_path, "read failed");
             return;
         };
 
@@ -2049,7 +1975,7 @@ pub const ParallelRunner = struct {
         t_sem.join();
         const t_pipeline_end = nowNs();
         if (self.bench_stage_log) {
-            std.debug.print("STAGE-LOG {s} src.len={d}\n", .{ file_path, source.len });
+            std.debug.print("STAGE-LOG {f} src.len={d}\n", .{ lint_output.escaped(file_path), source.len });
             std.debug.print("  lex   : start={d}us end={d}us  total={d}us\n", .{
                 (t_lex_start - t_pipeline_start) / 1000,
                 (t_lex_end - t_pipeline_start) / 1000,

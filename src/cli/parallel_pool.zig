@@ -418,20 +418,12 @@ fn handleBigSem(ctx: *PoolCtxV2, idx: u32) void {
         std.atomic.spinLoopHint();
 
     if (state.lex_failed.load(.acquire)) {
-        const msg = std.fmt.allocPrint(
-            ctx.runner.allocator, "{s}: error: could not read file\n", .{state.file_path},
-        ) catch "";
-        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = msg,
-            .error_count = 1, .warning_count = 0, .had_error = true });
+        ctx.runner.appendFileError(state.file_path, "could not read file");
         return;
     }
 
     if (!state.ast_ready.load(.acquire)) {
-        const msg = std.fmt.allocPrint(
-            ctx.runner.allocator, "{s}: error: parsing failed\n", .{state.file_path},
-        ) catch "";
-        ctx.runner.appendResult(.{ .file_path = state.file_path, .output = msg,
-            .error_count = 1, .warning_count = 0, .had_error = true });
+        ctx.runner.appendFileError(state.file_path, "parsing failed");
         return;
     }
 

@@ -286,3 +286,6 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   scratch block could not be reserved reports the size it measured instead of 0;
   `maxBufferBytes: Infinity` is documented as 2 GiB; a test checks the native
   failure codes without a stubbed binding (#43).
+- In the output of the `ez` binary and the Node.js CLI, a line break or control
+  character in a file name or a name in the source is escaped, so that each
+  problem stays on its line.

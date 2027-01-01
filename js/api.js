@@ -20,7 +20,7 @@ const {
 const { runPlugins, applyDisableDirectives } = require("./eslint-runner");
 const { minimatch } = require("minimatch");
 const { loadCoreRules, loadPlugin, getNativeMessageTemplate } = require("./load-plugin");
-const { renderNativeMessage } = require("./native-message");
+const { renderNativeMessage, escapeHumanOutput } = require("./native-message");
 
 // Type-aware services init is deferred — eslint-runner calls ts-services
 // lazily on the first file that needs parserServices.  Keeps JS-only
@@ -432,7 +432,7 @@ function warnCustomParser(parser) {
   if (_warnedCustomParser) return;
   _warnedCustomParser = true;
   process.stderr.write(
-    `ez: custom parsers are not supported (languageOptions.parser: ${parser}); ` +
+    `ez: custom parsers are not supported (languageOptions.parser: ${escapeHumanOutput(parser)}); ` +
     "files configured with one are parsed by ez, its parse errors are not reported, " +
     "and files it can't parse are not fixed.\n"
   );

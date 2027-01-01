@@ -253,13 +253,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
     }
 
     if (state.failure_msg) |msg| {
-        const out = std.fmt.allocPrint(
-            ctx.runner.allocator, "{s}: error: {s}\n", .{ state.file_path, msg },
-        ) catch "";
-        ctx.runner.appendResult(.{
-            .file_path = state.file_path, .output = out,
-            .error_count = 1, .warning_count = 0, .had_error = true,
-        });
+        ctx.runner.appendFileError(state.file_path, msg);
         return;
     }
 
@@ -272,13 +266,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
             .build_parents = true,
             .build_ref_ranges = linter_mod.configNeedsRefRanges(ctx.runner.config),
         }) catch {
-            const out = std.fmt.allocPrint(
-                ctx.runner.allocator, "{s}: error: semantic analysis failed\n", .{state.file_path},
-            ) catch "";
-            ctx.runner.appendResult(.{
-                .file_path = state.file_path, .output = out,
-                .error_count = 1, .warning_count = 0, .had_error = true,
-            });
+            ctx.runner.appendFileError(state.file_path, "semantic analysis failed");
             return;
         }
     else
@@ -305,13 +293,7 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
     // — bench mode skips this path). Real production split lands in next pass.
     const lex = state.lex_result.?;
     const raw_diagnostics = linter_mod.lintFile(arena, &tree, &sem_result, ctx.runner.config, lang, ctx.runner.fileInfo(state.file_path, lex)) catch {
-        const out = std.fmt.allocPrint(
-            ctx.runner.allocator, "{s}: error: linting failed\n", .{state.file_path},
-        ) catch "";
-        ctx.runner.appendResult(.{
-            .file_path = state.file_path, .output = out,
-            .error_count = 1, .warning_count = 0, .had_error = true,
-        });
+        ctx.runner.appendFileError(state.file_path, "linting failed");
         return;
     };
 
