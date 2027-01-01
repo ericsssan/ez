@@ -28,7 +28,7 @@ const Messages = enum {
 
 pub fn run(node: NodeIndex, ctx: *const LintContext) void {
     if ((ctx.nodeTag(node) == .regex_literal)) {
-        if (((blk: { const __t = ctx.nodeTag(ctx.parentOf(node)); break :blk (__t == .member_expr or __t == .optional_member_expr or __t == .computed_member_expr or __t == .optional_computed_member_expr); } and (ctx.nodeData(ctx.parentOf(node)).lhs == node)) and !((((true and (std.mem.eql(u8, ctx.tokenText((ctx.nodeMainToken(node) - 1)), "("))) and true) and (std.mem.eql(u8, ctx.tokenText((ctx.nodeMainToken(node) + 1)), ")")))))) {
+        if (((blk: { const __t = ctx.nodeTag(ctx.parentOf(node)); break :blk (__t == .member_expr or __t == .optional_member_expr or __t == .computed_member_expr or __t == .optional_computed_member_expr); } and (ctx.nodeData(ctx.parentOf(node)).lhs == node)) and !(((((ctx.nodeMainToken(node) > 0) and (std.mem.eql(u8, ctx.tokenText((ctx.nodeMainToken(node) - 1)), "("))) and (ctx.tokenTag((ctx.nodeMainToken(node) + 1)) != .eof)) and (std.mem.eql(u8, ctx.tokenText((ctx.nodeMainToken(node) + 1)), ")")))))) {
             {
                 const __fix_text = std.fmt.allocPrint(ctx.allocator, "({s})", .{ ctx.sourceText(node) }) catch return;
                 defer ctx.allocator.free(__fix_text);

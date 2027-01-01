@@ -2402,11 +2402,10 @@ function emitAsBool(e, ctx) {
   if (NODE_INDEX_OPS.has(e.op)) return `(${emitExpr(e, ctx)} != .none)`;
   // member.name returns []const u8 — truthy in JS means non-empty
   if (e.op === "member" && e.property === "name") return `(${emitExpr(e, ctx)}.len > 0)`;
-  // Token-typed exprs in boolean context — JS rules use `tok && tok.value === X`
-  // as a null-guard for getTokenBefore/After at file edges.  In our model
-  // token indices are u32 (token-1 / token+1).  Treat as always-truthy; the
-  // downstream `.value === X` text check returns false naturally when the
-  // bogus token's text mismatches.
+  // `tok && tok.value === X` checks that the file has a token there: none is
+  // before the first token, and the last one is followed by the eof token.
+  if (e.op === "token-before") return `(${emitExpr(e.token, ctx)} > 0)`;
+  if (e.op === "token-after") return `(ctx.tokenTag(${emitExpr(e, ctx)}) != .eof)`;
   if (TOKEN_EXPR_OPS.has(e.op)) return `true`;
   return emitExpr(e, ctx);
 }

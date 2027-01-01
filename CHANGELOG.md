@@ -286,3 +286,6 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   scratch block could not be reserved reports the size it measured instead of 0;
   `maxBufferBytes: Infinity` is documented as 2 GiB; a test checks the native
   failure codes without a stubbed binding (#43).
+- Native `wrap-regex` no longer crashes when a regex literal such as
+  `/a/.test(b)` is the first token of a file. It reports the literal, as ESLint
+  does.
