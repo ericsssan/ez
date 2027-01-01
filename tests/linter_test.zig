@@ -1876,3 +1876,56 @@ test "no-unused-vars" {
         },
     });
 }
+
+test "wrap-regex: a regex literal is the first token" {
+    try RuleTester.run(.{
+        .rule = "wrap-regex",
+        .valid = &.{ "/a/;", "/a/", "(/a/).test(b);" },
+        .invalid = &.{
+            .{ .code = "/a/.test(b);" },
+            .{ .code = "/a/[b]" },
+            .{ .code = "/a/\n.test(b);" },
+            .{ .code = "// c\n/a/.test(b);" },
+        },
+    });
+}
+
+/// Lints `source` in every language, as a script and as a module, with every
+/// rule on. Parse errors do not stop the rules, as in `ez --lint`.
+fn lintWithEveryRule(source: []const u8) !void {
+    const allocator = testing.allocator;
+    var config = ez.config.Config.initAllOff(allocator);
+    defer config.deinit();
+    config.buildSeverityTableWithDefault(.@"error");
+
+    for (std.enums.values(ez.token.Language)) |lang| for ([_]bool{ false, true }) |is_module| {
+        var lexed = try Lexer.tokenizeWithOptions(allocator, source, lang, is_module);
+        defer lexed.deinit(allocator);
+        var tree = try Parser.parseWithLanguage(allocator, source, lexed.tokens.slice(), lang, is_module);
+        defer tree.deinit(allocator);
+        var sem = try SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{
+            .is_module = is_module,
+            .build_parents = true,
+            .build_ref_ranges = true,
+        });
+        defer sem.deinit(allocator);
+        const diags = try linter.lintFile(allocator, &tree, &sem, &config, lang, .{ .comments = .{
+            .starts = lexed.comment_starts,
+            .ends = lexed.comment_ends,
+            .kinds = lexed.comment_kinds,
+        } });
+        defer linter.freeDiagnostics(allocator, diags);
+        for (diags) |d| try testing.expect(d.span.start <= d.span.end and d.span.end <= source.len);
+    };
+}
+
+test "every rule runs on files of at most a few tokens" {
+    for ([_][]const u8{
+        "",            "\n",         "// c",      "/* c */",   "#!/usr/bin/env node", "\u{FEFF}",
+        "\u{FEFF}// c", "\u{FEFF}a;", "#!/b\na;",  "1",         "1n",                  "'a'",
+        "a",           "#a",         "@a",        "/a/",       "`a`",                 "`a${b}c`",
+        "<a>b</a>",    "/a/.b",      "`a`.b",     "'a'.b",     "1..b",                "[].b",
+        "a.b",         "a()",        "a => a",    "class {}",  "{}",                  "a: b",
+    }) |source| try lintWithEveryRule(source);
+    for (std.enums.values(ez.token.Tag)) |tag| if (tag.lexeme()) |text| try lintWithEveryRule(text);
+}
