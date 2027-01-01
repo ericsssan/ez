@@ -145,13 +145,11 @@ pub fn writeArray(outputs: []const Output, writer: anytype) !void {
             if (out.is_json) {
                 try writer.writeAll(line);
             } else {
-                // Text errors read "<path>: error: <message>"; the path is
-                // already in "file", so keep only the message.
-                var msg = line;
-                if (std.mem.startsWith(u8, msg, out.file_path) and
-                    std.mem.startsWith(u8, msg[out.file_path.len..], ": error: "))
-                    msg = msg[out.file_path.len + ": error: ".len ..];
-                try writeFileErrorObject(writer, out.file_path, msg);
+                // Text errors read "<escaped path>: error: <message>"; the path
+                // is already in "file", so keep only the message.
+                const separator = ": error: ";
+                const start = if (std.mem.findLast(u8, line, separator)) |i| i + separator.len else 0;
+                try writeFileErrorObject(writer, out.file_path, line[start..]);
             }
         }
     }
@@ -168,6 +166,13 @@ test "writeArray joins objects and escapes text errors, even ones starting with 
     }, &w);
     try std.testing.expectEqualStrings(
         "[\n  {\"a\":1},\n  {\"file\":\"{x.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"bad \\\"q\\\"\"}\n]\n",
+        w.buffered(),
+    );
+    // The runner escapes the path in the text.
+    w = .fixed(&buf);
+    try writeArray(&.{.{ .file_path = "a: error: \nb.js", .text = "a: error: \\nb.js: error: bad\n", .is_json = false }}, &w);
+    try std.testing.expectEqualStrings(
+        "[\n  {\"file\":\"a: error: \\nb.js\",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":\"bad\"}\n]\n",
         w.buffered(),
     );
     w = .fixed(&buf);

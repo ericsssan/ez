@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         }
         const status = @import("cli/unused_exports.zig").run(allocator, io, manifest_path, project_cache_dir, stdout) catch |err| {
-            std.debug.print("ez: unused-export check failed for '{s}': {}\n", .{ manifest_path, err });
+            std.debug.print("ez: unused-export check failed for '{f}': {}\n", .{ lint_output.escaped(manifest_path), err });
             std.process.exit(2);
         };
         try stdout.flush();
@@ -121,7 +121,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             try file_paths.append(init.arena.allocator(), arg);
         } else {
-            try stdout.print("Unknown option: {s}\n", .{arg});
+            try stdout.print("Unknown option: {f}\n", .{lint_output.escaped(arg)});
             try stdout.print(usage_text, .{});
             try stdout.flush();
             std.process.exit(usage_exit);
@@ -160,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             if (!found) {
-                std.debug.print("ez: unknown rule '{s}'\n", .{name});
+                std.debug.print("ez: unknown rule '{f}'\n", .{lint_output.escaped(name)});
                 std.process.exit(2);
             }
             single_rule_config = cfg;
@@ -212,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
                     try json_diag.writeFileError(stdout, path, "could not read file");
                     try stdout.flush();
                 } else {
-                    std.debug.print("ez: cannot access path '{s}': {}\n", .{ path, err });
+                    std.debug.print("ez: cannot access path '{f}': {}\n", .{ lint_output.escaped(path), err });
                 }
                 std.process.exit(2);
             };
@@ -319,7 +319,7 @@ pub fn main(init: std.process.Init) !void {
         allocator,
         Io.Limit.limited(10 * 1024 * 1024),
     ) catch |err| {
-        std.debug.print("Error reading file '{s}': {}\n", .{ file_path, err });
+        std.debug.print("Error reading file '{f}': {}\n", .{ lint_output.escaped(file_path), err });
         std.process.exit(1);
     };
     defer allocator.free(source);
@@ -346,7 +346,11 @@ pub fn main(init: std.process.Init) !void {
                 if (end == start and start < source.len) end = start + 1;
                 break :blk source[start..end];
             };
-            try stdout.print("{d:>6} {s:<30} {s}\n", .{ start, @tagName(tag), text });
+            try stdout.print("{d:>6} {s:<30} ", .{ start, @tagName(tag) });
+            // JSX text can start with a line break.
+            if (text.len == 1 and std.ascii.isControl(text[0])) {
+                try stdout.print("{f}\n", .{lint_output.escaped(text)});
+            } else try stdout.print("{s}\n", .{text});
         }
         try stdout.flush();
         return;
@@ -370,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
             var stderr_writer = Io.File.stderr().writerStreaming(io, &stderr_buf);
             const diagnostic_writer = if (json_format) &stderr_writer.interface else stdout;
             for (tree.errors) |err| {
-                try writeParseError(&err, &positions, file_path, diagnostic_writer);
+                try lint_output.writeParseError(diagnostic_writer, &err, positions.locate(err.span.start), file_path);
             }
             if (json_format) try diagnostic_writer.flush();
         }
@@ -392,22 +396,6 @@ fn exitOnConfigError(report: *const config_check.Report, err: anyerror) noreturn
 }
 
 // ── Parse-error output ───────────────────────────────────────────
-// es-parser dropped `Diagnostic.format` and `diagnostic.formatJson` (no callers
-// on its side), so the CLI formats parse errors itself.
-
-/// Write one parse error as "file:line:col: severity: message".
-fn writeParseError(
-    err: *const Diagnostic,
-    positions: *ColumnIndex,
-    file_path: []const u8,
-    writer: *Io.Writer,
-) !void {
-    const loc = positions.locate(err.span.start);
-    try writer.print("{s}:{d}:{d}: {s}: {s}\n", .{
-        file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), err.message,
-    });
-}
-
 /// Write parse errors as a JSON array for `--format=json` in AST mode.
 fn writeParseErrorsJson(
     errors: []const Diagnostic,
@@ -454,7 +442,7 @@ fn lintSingleFile(
             try json_diag.writeFileError(stdout, file_path, "could not read file");
             try stdout.flush();
         }
-        std.debug.print("Error reading file '{s}': {}\n", .{ file_path, err });
+        std.debug.print("Error reading file '{f}': {}\n", .{ lint_output.escaped(file_path), err });
         std.process.exit(1);
     };
     defer allocator.free(source);
@@ -481,7 +469,7 @@ fn lintSingleFile(
             try stdout.writeAll(if (json_count > 0) ",\n  " else "\n  ");
             json_count += 1;
             try json_diag.writeDiagnostic(stdout, file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), null, err.message);
-        } else try writeParseError(&err, &positions, file_path, stdout);
+        } else try lint_output.writeParseError(stdout, &err, positions.locate(err.span.start), file_path);
     }
 
     var sem_result = try semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{

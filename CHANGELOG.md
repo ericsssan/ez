@@ -286,6 +286,10 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   scratch block could not be reserved reports the size it measured instead of 0;
   `maxBufferBytes: Infinity` is documented as 2 GiB; a test checks the native
   failure codes without a stubbed binding (#43).
-- Native `wrap-regex` no longer crashes when a regex literal such as
-  `/a/.test(b)` is the first token of a file. It reports the literal, as ESLint
+- Native `wrap-regex` no longer crashes when a file starts with a regex literal
+  used as an object, as in `/a/.test(b)`. It reports the literal, as ESLint
   does.
+- In text output of the `ez` binary and the Node.js CLI, a line break or control
+  character in the path of a linted file, or in a name from its source, is
+  escaped, so that each problem stays on its line. A `::` or `##` there is
+  escaped too, as in messages.

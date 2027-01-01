@@ -1,4 +1,5 @@
 const std = @import("std");
+const escaped = @import("lint_output.zig").escaped;
 const es_parser = @import("es_parser");
 const stat_size = @import("stat_size.zig");
 const Io = std.Io;
@@ -82,12 +83,12 @@ pub const FileDiscovery = struct {
     pub fn addDirectory(self: *FileDiscovery, io: Io, base_path: []const u8) !void {
         const cwd = Io.Dir.cwd();
         const dir = cwd.openDir(io, base_path, .{ .iterate = true }) catch |err| {
-            std.debug.print("ez: cannot open directory '{s}': {}\n", .{ base_path, err });
+            std.debug.print("ez: cannot open directory '{f}': {}\n", .{ escaped(base_path), err });
             return;
         };
 
         var walker = dir.walk(self.allocator) catch |err| {
-            std.debug.print("ez: cannot walk directory '{s}': {}\n", .{ base_path, err });
+            std.debug.print("ez: cannot walk directory '{f}': {}\n", .{ escaped(base_path), err });
             return;
         };
         defer walker.deinit();
@@ -146,7 +147,7 @@ pub const FileDiscovery = struct {
         } else |_| {}
 
         // Not a recognized file and not a directory — skip.
-        std.debug.print("ez: skipping '{s}' (not a recognized source file or directory)\n", .{path});
+        std.debug.print("ez: skipping '{f}' (not a recognized source file or directory)\n", .{escaped(path)});
     }
 
     /// Return the collected file paths as a slice.

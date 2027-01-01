@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
     project_hash.update(@embedFile("src/project_graph.zig"));
     project_hash.update(@embedFile("src/cli/unused_exports.zig"));
     project_hash.update(@embedFile("src/cli/unused_exports_cache.zig"));
+    project_hash.update(@embedFile("src/cli/lint_output.zig"));
     const project_options = b.addOptions();
     var implementation: [32]u8 = undefined;
     project_hash.final(&implementation);

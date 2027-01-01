@@ -8,6 +8,7 @@ const linter = @import("linter.zig");
 const RuleSeverity = @import("config.zig").RuleSeverity;
 const eslint_compat = @import("eslint_compat.zig");
 const eslint_rule_map = eslint_compat.eslint_rule_map;
+const escaped = @import("../cli/lint_output.zig").escaped;
 const upstream = @import("upstream_rules.zig");
 const no_unused_vars = @import("native/correctness/no_unused_vars.zig");
 
@@ -54,23 +55,9 @@ pub const Report = struct {
     }
 };
 
-/// Names from a config are printed to terminals and CI logs, so their control
-/// characters are written out as escapes.
+/// Names from a config are printed in text output, so they are escaped like it.
 fn printable(arena: Allocator, text: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        const byte = text[i];
-        if (byte == '\n') {
-            try out.appendSlice(arena, "\\n");
-        } else if (byte < 0x20 or byte == 0x7f) {
-            try out.print(arena, "\\x{x:0>2}", .{byte});
-        } else if (byte == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) {
-            i += 1;
-            try out.print(arena, "\\u00{x:0>2}", .{text[i]});
-        } else try out.append(arena, byte);
-    }
-    return out.items;
+    return std.fmt.allocPrint(arena, "{f}", .{escaped(text)});
 }
 
 /// Returns `error.InvalidConfig` with `report.failure` set when `source`
@@ -405,10 +392,10 @@ test "a dump does not check rule names" {
     try std.testing.expectError(error.InvalidConfig, check(std.testing.allocator, "{", .ez, &report));
 }
 
-test "control characters in names are escaped" {
+test "names are escaped" {
     try expectFailure(
-        "{\"rules\":{\"\\u001b[2J\\n::error::x\\u009b\":2}}",
-        "unknown rule '\\x1b[2J\\n::error::x\\u009b'",
+        "{\"rules\":{\"\\u001b[2J\\n::a##b\\u009b\\u202e\\u2028é\":2}}",
+        "unknown rule '\\u001b[2J\\n\\x3a\\x3aa\\x23\\x23b\\u009b\\u202e\\u2028é'",
     );
 }
 

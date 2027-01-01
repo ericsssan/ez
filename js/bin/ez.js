@@ -44,7 +44,7 @@ const COMMANDS = {
 
 const handler = COMMANDS[subcommand];
 if (!handler) {
-  console.error(`Unknown command: ${subcommand}\n`);
+  console.error(`Unknown command: ${escapeHumanOutput(subcommand)}\n`);
   printMainHelp();
   process.exit(1);
 }
@@ -118,7 +118,7 @@ function parseArgs(cmdArgs, usageExit = 1, allowTsProject = false) {
     else if (arg === "--json" || arg === "--format=json") formatJson = true;
     else if (arg === "--help" || arg === "-h") return { help: true };
     else if (!arg.startsWith("-")) targets.push(arg);
-    else { console.error(`Unknown option: ${arg}`); process.exit(usageExit); }
+    else { console.error(`Unknown option: ${escapeHumanOutput(arg)}`); process.exit(usageExit); }
   }
   return { targets, applyFix, checkOnly, configFile, formatJson, tsProject };
 }

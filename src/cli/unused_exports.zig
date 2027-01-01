@@ -1,5 +1,6 @@
 //! Closed-project rule for locally declared exports in explicitly internal ES modules.
 const std = @import("std");
+const escaped = @import("lint_output.zig").escaped;
 const ColumnIndex = @import("../column_index.zig").ColumnIndex;
 const parser = @import("es_parser");
 const graph = @import("../project_graph.zig");
@@ -46,7 +47,7 @@ pub fn run(gpa: Allocator, io: Io, manifest_path: []const u8, cache_path: ?[]con
         input.* = .{
             .path = path,
             .source = cwd.readFileAlloc(io, disk_path, allocator, .limited(10 * 1024 * 1024)) catch |err| {
-                std.debug.print("ez: cannot read project source '{s}': {}\n", .{ disk_path, err });
+                std.debug.print("ez: cannot read project source '{f}': {}\n", .{ escaped(disk_path), err });
                 return 2;
             },
             .entry = !file.internal,
@@ -102,8 +103,8 @@ fn check(gpa: Allocator, inputs: []const graph.InputFile, stdout: *Io.Writer) !u
         for (module.exports.items) |item| {
             if (module.used.contains(item.name)) continue;
             const loc = lines.locate(item.offset);
-            try stdout.print("{s}:{d}:{d}: error(no-unused-exports): Export '{s}' is unused.\n", .{
-                file.input.path, loc.line + 1, loc.column + 1, item.name,
+            try stdout.print("{f}:{d}:{d}: error(no-unused-exports): Export '{f}' is unused.\n", .{
+                escaped(file.input.path), loc.line + 1, loc.column + 1, escaped(item.name),
             });
             status = 1;
         }

@@ -92,7 +92,7 @@ function parseArgs(argv) {
       printHelp();
       process.exit(0);
     } else if (a.startsWith("--")) {
-      process.stderr.write(`ezlint: unknown flag '${a}'\n`);
+      process.stderr.write(`ezlint: unknown flag '${escapeHumanOutput(a)}'\n`);
       process.exit(2);
     } else {
       args.files.push(a);
@@ -509,7 +509,7 @@ class WorkerPool {
     }
     if (unknown.length > 0) {
       process.stderr.write(
-        `ezlint: ${unknown.length} rule(s) in config not bundled in this binary, ignored: ${unknown.slice(0, 5).join(", ")}${unknown.length > 5 ? ", ..." : ""}\n`
+        `ezlint: ${unknown.length} rule(s) in config not bundled in this binary, ignored: ${escapeHumanOutput(unknown.slice(0, 5).join(", "))}${unknown.length > 5 ? ", ..." : ""}\n`
       );
     }
     if (Object.keys(rules).length === 0) {

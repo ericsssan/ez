@@ -6,6 +6,7 @@ const templates = @import("message_templates");
 const linter = @import("../linter/linter.zig");
 const lint_context = @import("../linter/lint_context.zig");
 const LintDiagnostic = lint_context.LintDiagnostic;
+const Diagnostic = @import("es_parser").diagnostic.Diagnostic;
 const Position = @import("../column_index.zig").ColumnIndex.Position;
 
 /// The templates of each rule, by rule index.
@@ -38,7 +39,7 @@ pub fn write(
         } else try writer.writeAll("null");
         return writer.writeByte('}');
     }
-    try writer.print("{s}:{d}:{d}: {s}", .{ file_path, position.line + 1, position.column + 1, severity });
+    try writer.print("{f}:{d}:{d}: {s}", .{ escaped(file_path), position.line + 1, position.column + 1, severity });
     if (message) |*m| {
         try writer.writeAll(": ");
         var escaper: Escaper = .{ .writer = writer };
@@ -47,6 +48,24 @@ pub fn write(
         try writer.writeByte(' ');
     }
     try writer.print("({s})", .{rule});
+}
+
+/// Write one parse error as "file:line:col: severity: message" and a newline.
+pub fn writeParseError(writer: *std.Io.Writer, err: *const Diagnostic, position: Position, file_path: []const u8) std.Io.Writer.Error!void {
+    try writer.print("{f}:{d}:{d}: {s}: {f}\n", .{
+        escaped(file_path), position.line + 1, position.column + 1, @tagName(err.severity), escaped(err.message),
+    });
+}
+
+/// A path, a name or source text for a line of text output. Print it with `{f}`.
+pub fn escaped(text: []const u8) std.fmt.Alt([]const u8, writeEscaped) {
+    return .{ .data = text };
+}
+
+fn writeEscaped(text: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var escaper: Escaper = .{ .writer = writer };
+    try escaper.write(text);
+    try escaper.finish();
 }
 
 /// `write` plus a newline, into an arena-backed buffer. On error the buffer
@@ -64,6 +83,14 @@ pub fn append(
     defer buf.* = aw.toArrayList();
     write(&aw.writer, diag, position, file_path, json) catch return aw.shrinkRetainingCapacity(start);
     aw.writer.writeByte('\n') catch aw.shrinkRetainingCapacity(start);
+}
+
+/// `writeParseError` into an arena-backed buffer, cut back on error as in `append`.
+pub fn appendParseError(buf: *std.ArrayList(u8), arena: std.mem.Allocator, err: *const Diagnostic, position: Position, file_path: []const u8) void {
+    const start = buf.items.len;
+    var aw: std.Io.Writer.Allocating = .fromArrayList(arena, buf);
+    defer buf.* = aw.toArrayList();
+    writeParseError(&aw.writer, err, position, file_path) catch aw.shrinkRetainingCapacity(start);
 }
 
 /// A template and its data, read as a series of text parts.
@@ -237,6 +264,22 @@ test "text output escapes invisible and direction characters" {
         ": '\\u061c\\u200b\\u200f\u{2027}\\u2028\\u202e\u{202f}\\u2060\\u2066\\u2069\\ufeff' is defined but never used. (no-unused-vars)",
         "\"'" ++ name ++ "' is defined but never used.\"",
     );
+}
+
+test "a path is escaped in text output and an ordinary one is unchanged" {
+    var data: [3]lint_context.MessageDataEntry = undefined;
+    const diag = unusedVar("a", &data);
+    for ([_][2][]const u8{
+        .{ "a\nb\x1b.js", "a\\nb\\u001b.js" },
+        .{ "./my files/é (1)-名.js", "./my files/é (1)-名.js" },
+        .{ "C:\\a#b.js", "C:\\a#b.js" },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try write(&w, &diag, .{ .line = 0, .column = 0 }, case[0], false);
+        try std.testing.expectStringStartsWith(w.buffered(), case[1]);
+        try std.testing.expectStringStartsWith(w.buffered()[case[1].len..], ":1:1: warning: ");
+    }
 }
 
 test "a name that is not UTF-8 keeps both outputs valid" {
