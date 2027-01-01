@@ -1927,5 +1927,15 @@ test "every rule runs on files of at most a few tokens" {
         "<a>b</a>",    "/a/.b",      "`a`.b",     "'a'.b",     "1..b",                "[].b",
         "a.b",         "a()",        "a => a",    "class {}",  "{}",                  "a: b",
     }) |source| try lintWithEveryRule(source);
+    // Each of these puts another kind of node at the first token.
+    for ([_][]const u8{
+        "if (a) b;",         "while (a) b;",         "for (;;) ;",       "switch (a) {}",   "return 1;",
+        "throw a;",          "var a;",               "let a;",           "const a = 1;",    "function f() {}",
+        "async function f() {}", "new A();",         "[a];",             "({});",           "!a;",
+        "-a;",               "typeof a;",            "++a;",             "await a;",        "import a from 'b';",
+        "export default a;", "enum E {}",            "interface I {}",   "type T = a;",     "namespace N {}",
+        "declare const a: b;", "try {} catch {}",    "do ; while (a);",  "with (a) {}",     "l: for (;;) break l;",
+        "delete a.b;",       "void 0;",
+    }) |source| try lintWithEveryRule(source);
     for (std.enums.values(ez.token.Tag)) |tag| if (tag.lexeme()) |text| try lintWithEveryRule(text);
 }
