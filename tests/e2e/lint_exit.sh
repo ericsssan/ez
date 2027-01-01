@@ -48,6 +48,15 @@ grep -Fq "warning: Unexpected 'debugger' statement. (no-debugger)" "$TMP/output"
 check 1 --config="$TMP/error.json" "$TMP/errors/a.js"
 check 1 --config="$TMP/error.json" "$TMP/errors"
 check 0 --no-config "$TMP/valid.js"
+# A file that does not parse fails the run, alone or in a directory.
+mkdir "$TMP/broken"
+printf 'let = = ;\n' > "$TMP/broken/a.js"
+for target in "$TMP/broken/a.js" "$TMP/broken"; do
+  check 1 --rule=no-debugger "$target"
+  grep -q 'a\.js:1:.*: error: ' "$TMP/output"
+  check 1 --rule=no-debugger --format=json "$target"
+  grep -q '"severity":"error","rule":null' "$TMP/output"
+done
 
 printf '%s\n' 'function four(a,b,c,d) { return d; }' 'function five(a,b,c,d,e) { return e; }' \
   'function three(a,b,c) { return c; }' > "$TMP/max-params.js"
