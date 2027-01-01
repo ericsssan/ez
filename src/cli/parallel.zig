@@ -1166,8 +1166,9 @@ pub const ParallelRunner = struct {
         }
 
         // Format all diagnostics into a single output string.
-        var error_count: u32 = 0;
-        var warning_count: u32 = 0;
+        const parse_problems = lint_output.countParseProblems(tree.errors);
+        var error_count = parse_problems.errors;
+        var warning_count = parse_problems.warnings;
 
         var output_buf: std.ArrayList(u8) = .empty;
 
@@ -1195,11 +1196,9 @@ pub const ParallelRunner = struct {
                     const err = &tree.errors[ref.idx];
                     if (self.json_output) {
                         json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, column + 1, @tagName(err.severity), null, err.message) catch {};
-                        error_count += 1;
                         continue;
                     }
                     lint_output.appendParseError(&output_buf, arena, err, loc, file_path);
-                    error_count += 1;
                 },
                 .lint => {
                     const diag = &diagnostics[ref.idx];
@@ -1267,8 +1266,9 @@ pub const ParallelRunner = struct {
         tree: *const ast_mod,
         diagnostics: []const LintDiagnostic,
     ) struct { output: []const u8, error_count: u32, warning_count: u32 } {
-        var error_count: u32 = 0;
-        var warning_count: u32 = 0;
+        const parse_problems = lint_output.countParseProblems(tree.errors);
+        var error_count = parse_problems.errors;
+        var warning_count = parse_problems.warnings;
         const total_count = tree.errors.len + diagnostics.len;
         if (total_count == 0) {
             return .{ .output = "", .error_count = 0, .warning_count = 0 };
@@ -1295,11 +1295,9 @@ pub const ParallelRunner = struct {
                     const err = &tree.errors[ref.idx];
                     if (self.json_output) {
                         json_diag.appendDiagnostic(&output_buf, arena, file_path, loc.line + 1, loc.column + 1, @tagName(err.severity), null, err.message) catch {};
-                        error_count += 1;
                         continue;
                     }
                     lint_output.appendParseError(&output_buf, arena, err, loc, file_path);
-                    error_count += 1;
                 },
                 .lint => {
                     const diag = &diagnostics[ref.idx];

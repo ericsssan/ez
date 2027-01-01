@@ -394,7 +394,7 @@ fn exitOnConfigError(report: *const config_check.Report, err: anyerror) noreturn
 
 /// The exit code of every lint run. Parse errors and unreadable files count as
 /// errors, as in the summary line.
-fn exitOnLintErrors(error_count: usize) void {
+fn exitOnLintErrors(error_count: u32) void {
     if (error_count > 0) std.process.exit(1);
 }
 
@@ -435,7 +435,7 @@ fn lintSingleFile(
     experimental_decorators: bool,
     json_format: bool,
     stdout: anytype,
-) !usize {
+) !u32 {
     const source = Io.Dir.cwd().readFileAlloc(
         io,
         file_path,
@@ -516,7 +516,7 @@ fn lintSingleFile(
     if (json_format) try stdout.writeAll(if (json_count > 0) "\n]\n" else "]\n");
     try stdout.flush();
 
-    var error_count = tree.errors.len;
+    var error_count = lint_output.countParseProblems(tree.errors).errors;
     for (lint_diagnostics) |diag| {
         if (diag.severity == .@"error") error_count += 1;
     }

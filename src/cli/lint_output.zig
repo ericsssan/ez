@@ -50,6 +50,20 @@ pub fn write(
     try writer.print("({s})", .{rule});
 }
 
+pub const ProblemCount = struct { errors: u32 = 0, warnings: u32 = 0 };
+
+/// Count what the parser reported. It also gives warnings, as for `module Foo {}`
+/// in TypeScript, and those do not fail a run.
+pub fn countParseProblems(problems: []const Diagnostic) ProblemCount {
+    var count: ProblemCount = .{};
+    for (problems) |problem| switch (problem.severity) {
+        .@"error" => count.errors += 1,
+        .warning => count.warnings += 1,
+        else => {},
+    };
+    return count;
+}
+
 /// Write one parse error as "file:line:col: severity: message" and a newline.
 pub fn writeParseError(writer: *std.Io.Writer, err: *const Diagnostic, position: Position, file_path: []const u8) std.Io.Writer.Error!void {
     try writer.print("{f}:{d}:{d}: {s}: {f}\n", .{
