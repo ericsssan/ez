@@ -217,31 +217,32 @@ pub fn main(init: std.process.Init) !void {
             };
         }
 
-        // For a single explicit file, use the fast path.
-        if (single_source) {
-            const error_count = try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
-            return exitOnLintErrors(error_count);
-        }
-
-        // Multi-file / directory mode: discover files, then lint in parallel.
-
         // Discover files.
         var discovery = FileDiscovery.init(allocator);
         defer discovery.deinit();
+        discovery.config = resolved_config;
 
         for (paths) |path| {
-            try discovery.addPath(io, path);
-        }
-
-        // Apply config include/exclude filtering.
-        if (resolved_config) |cfg| {
-            try discovery.filterByConfig(io, cfg);
+            discovery.addPath(io, path) catch |err| switch (err) {
+                error.DirectoryIgnored => {
+                    std.debug.print("ez: all files in '{f}' are ignored\n", .{lint_output.escaped(path)});
+                    std.process.exit(2);
+                },
+                else => return err,
+            };
         }
 
         discovery.sortFiles();
         const files = discovery.getFiles();
 
-        if (files.len == 0) {
+        // For a single explicit file, use the fast path.
+        if (single_source and files.len == 1 and std.mem.eql(u8, files[0], paths[0])) {
+            const error_count = try lintSingleFile(allocator, io, paths[0], resolved_config, experimental_decorators, json_format, stdout);
+            return exitOnLintErrors(error_count);
+        }
+
+        // Multi-file / directory mode: lint in parallel.
+        if (files.len == 0 and discovery.problems.items.len == 0) {
             if (json_format) {
                 try stdout.writeAll("[]\n");
                 try stdout.flush();
@@ -259,6 +260,9 @@ pub fn main(init: std.process.Init) !void {
         runner.experimental_decorators = experimental_decorators;
         runner.profile_phases = profile_phases;
         runner.json_output = json_format;
+        for (discovery.problems.items) |problem| {
+            if (problem.err) |err| runner.appendUnreadable("directory", problem.path, err) else runner.appendFileProblem(problem.path, .warning, problem.message);
+        }
         // Strategy override for benchmarking: EZ_STRATEGY=pool|pool2 (default = static).
         const parallel_pool_mod = @import("cli/parallel_pool.zig");
         const strat_c = std.c.getenv("EZ_STRATEGY");
@@ -280,7 +284,7 @@ pub fn main(init: std.process.Init) !void {
         if (json_format) {
             const outputs = try allocator.alloc(json_diag.Output, results.len);
             defer allocator.free(outputs);
-            for (results, outputs) |res, *o| o.* = .{ .file_path = res.file_path, .text = res.output, .is_json = res.output_is_json };
+            for (results, outputs) |res, *o| o.* = .{ .file_path = res.file_path, .text = res.output, .is_json = res.output_is_json, .severity = if (res.error_count == 0) .warning else .@"error" };
             try json_diag.writeArray(outputs, stdout);
         } else try DiagnosticFormatter.formatResults(results, stdout);
 
@@ -436,7 +440,7 @@ fn lintSingleFile(
             try json_diag.writeFileError(stdout, file_path, "could not read file");
             try stdout.flush();
         }
-        std.debug.print("Error reading file '{f}': {}\n", .{ lint_output.escaped(file_path), err });
+        ParallelRunner.printReadError("file", file_path, err);
         return 1;
     };
     defer allocator.free(source);
@@ -546,7 +550,7 @@ const usage_text =
     \\  --help, -h         Show this help
     \\
     \\When --lint is used with directories, all .js/.mjs/.cjs/.ts/.mts/.cts/.tsx/.jsx
-    \\files are discovered recursively and linted in parallel.
+    \\files outside node_modules and .git are found recursively and linted in parallel.
     \\
     \\Configuration: Place ez.config.json in your project root.
     \\Inline disable: // ez-disable-next-line [rule-name]

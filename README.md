@@ -87,6 +87,14 @@ in a TypeScript module.
 
 Run `zig-out/bin/ez --help` for all options.
 
+### Which files are linted
+
+In a directory, ez lints every file with one of the extensions above, also in
+hidden directories, but skips `node_modules` and `.git` and does not follow
+symbolic links. Like ESLint, it does not read `.gitignore`; to skip more files,
+list them under `exclude` in `ez.config.json`, such as `"exclude": ["dist/**"]`.
+A skipped file that you name yourself is not linted either, and gets a warning.
+
 ### Inline disables
 
 Native lint reads two sets of comments, written as `//` or `/* */` except where
@@ -251,7 +259,8 @@ errors, and 2 for invalid input or run failures, including missing paths,
 bad configs, unknown configured rules, and invalid rule severities. Other
 commands retain exit 1 for usage errors. Literal missing paths fail; unmatched
 glob patterns currently select no files and succeed without diagnostics. The native `--lint` CLI exits 0 for clean or warning-only results,
-1 for lint errors and files that do not parse, and 2 for invalid input (unknown rules, missing paths,
+1 for lint errors, files that do not parse, and files and directories that cannot be read,
+and 2 for invalid input (unknown rules, missing paths, directories in `node_modules` or `.git`,
 unreadable or invalid configs, and missing flag arguments).
 `--config` cannot be combined with `--rule` or `--no-config`.
 

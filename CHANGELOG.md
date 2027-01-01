@@ -31,6 +31,18 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   such as the one for `module Foo {}` in TypeScript, as a warning in the summary,
   and exits 0 when there are only warnings. It counted them as errors and
   exited 1.
+- `ez --lint` skips `node_modules` and `.git`, as ESLint does. It linted both
+  when they were in a directory it was given. A file in them that you name gets
+  a warning instead, and a directory in them exits 2.
+- A single file that the `exclude` or `include` of the config leaves out is no
+  longer linted when you name it. It gets ESLint's "File ignored" warning, also
+  in a list of files, where it was dropped without a message.
+- `ez --lint` names each file and directory that it cannot read, with the
+  reason, on standard error, lints the rest and exits 1. A directory that could
+  not be read ended the search, so files after it were not linted and the run
+  could pass.
+- `ez --lint x.js` lints the files in `x.js` when it is a directory.
+- `--profile-phases` no longer crashes when a run takes less than a millisecond.
 - The text output of the Node.js CLI also escapes line separators, text
   direction characters, and zero-width spaces and joiners (#30).
 - The `ez` binary has a native `no-unused-vars`, on by default as a warning,

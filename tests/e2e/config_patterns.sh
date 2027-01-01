@@ -38,7 +38,27 @@ for target in project/ ./project/ project//src/../ "$TMP/project/"; do
 done
 check "$TMP/project" 1 ./src/
 check "$TMP/outside" 1 ../project/
-check "$TMP" 1 project/src/keep.js project/src/generated/skip.js project/other.js
+
+# A named file that the patterns leave out gives a warning, alone or in a list.
+ignored() {
+  grep -Fq "\"file\":\"$1\",\"line\":null,\"column\":null,\"severity\":\"warning\",\"rule\":null,\"message\":\"$2\"" "$TMP/output" && return
+  cat "$TMP/output"
+  echo "Expected '$2' for $1"
+  exit 1
+}
+by_pattern='File ignored because of a matching ignore pattern.'
+by_include='File ignored because no matching configuration was supplied.'
+status=0
+(cd "$TMP" && run_e2e "$BIN" --lint --format=json project/src/keep.js project/src/generated/skip.js project/other.js) > "$TMP/output" || status=$?
+[ "$status" -eq 1 ]
+grep -q 'keep\.js".*"rule":"no-debugger"' "$TMP/output"
+[ "$(grep -c '"rule":"no-debugger"' "$TMP/output")" -eq 1 ]
+ignored project/src/generated/skip.js "$by_pattern"
+ignored project/other.js "$by_include"
+(cd "$TMP/project" && run_e2e "$BIN" --lint --format=json src/generated/skip.js) > "$TMP/output"
+ignored src/generated/skip.js "$by_pattern"
+(cd "$TMP/project" && run_e2e "$BIN" --lint --format=json other.js) > "$TMP/output"
+ignored other.js "$by_include"
 
 # The same file passed explicitly uses patterns relative to the working directory.
 check "$TMP/project" 1 --config=ez.config.json .
