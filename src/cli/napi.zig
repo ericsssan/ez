@@ -2532,7 +2532,8 @@ fn napiDiscoverFiles(env: n.Env, info: n.CallbackInfo) callconv(.c) ?n.Value {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const json = discoverFiles(env, info, arena.allocator()) catch |err| {
-        _ = n.napi_throw_error(env, null, @errorName(err));
+        // Thrown with its path already.
+        if (err != error.DirectoryIgnored) _ = n.napi_throw_error(env, null, @errorName(err));
         return null;
     };
     var result: n.Value = undefined;

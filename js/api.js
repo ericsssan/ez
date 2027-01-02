@@ -97,6 +97,7 @@ async function _resolveConfigImpl(config = {}) {
   const loaded = config.noConfigLookup ? null : await _loadFlatConfig(config.configFile, cwd);
   const flatConfig = loaded && loaded.config;
   let languageSettings = { baseDir: cwd, entries: [] };
+  let isIgnored = () => false;
   if (loaded !== null) {
     const configs = Array.isArray(flatConfig) ? flatConfig : [flatConfig];
     // ESLint matches `files` relative to the config file's folder, or to cwd
@@ -118,6 +119,7 @@ async function _resolveConfigImpl(config = {}) {
         }
       }
     }
+    isIgnored = _globalIgnores(configs, languageSettings.baseDir);
   }
 
   // Override with inline config
@@ -246,7 +248,7 @@ async function _resolveConfigImpl(config = {}) {
   }
 
   return {
-    jsPlugins, nativeConfig, ruleSeverities, ruleOptions, ruleConfig, cwd, languageSettings,
+    jsPlugins, nativeConfig, ruleSeverities, ruleOptions, ruleConfig, cwd, languageSettings, isIgnored,
     projectRuleSeverity, projectNativeConfig,
     // The bun CLI warns about custom parsers once on its main thread.
     warnCustomParser: config.warnCustomParser !== false,
@@ -335,8 +337,7 @@ function _matchesFiles(abs, rel, files) {
 }
 
 /** ESLint's `ignores`: in order, a `!pattern` un-ignores what an earlier pattern ignored. */
-function _matchesIgnores(abs, rel, ignores) {
-  let ignored = false;
+function _matchesIgnores(abs, rel, ignores, ignored = false) {
   for (const p of ignores) {
     if (typeof p === "string" && p.startsWith("!")) {
       if (ignored) ignored = !_matchPattern(abs, rel, p.slice(1));
@@ -345,6 +346,34 @@ function _matchesIgnores(abs, rel, ignores) {
     }
   }
   return ignored;
+}
+
+/**
+ * A test for the files the config entries with only `ignores` leave out, and for
+ * directories, given with a "/" at the end. As in ESLint, nothing below an
+ * ignored directory can be un-ignored.
+ */
+function _globalIgnores(configs, baseDir) {
+  const entries = configs.filter(c => c.ignores && Object.keys(c).every(k => ["ignores", "name", "basePath"].includes(k)));
+  for (const { ignores } of entries) {
+    if (!Array.isArray(ignores) || !ignores.every(p => typeof p === "string" || typeof p === "function")) throw new Error("Invalid config ignores");
+  }
+  const cache = new Map();
+  const test = (rel) => {
+    if (cache.has(rel)) return cache.get(rel);
+    const parent = rel.slice(0, rel.lastIndexOf("/", rel.length - 2) + 1);
+    const abs = path.join(baseDir, rel);
+    const ignored = (parent !== "" && test(parent)) || entries.reduce((ignored, e) => {
+      const own = e.basePath ? path.posix.relative(path.resolve(baseDir, e.basePath), abs) + (rel.endsWith("/") ? "/" : "") : rel;
+      return own === "/" || own.startsWith("../") ? ignored : _matchesIgnores(abs, own, e.ignores, ignored);
+    }, false);
+    cache.set(rel, ignored);
+    return ignored;
+  };
+  return (file) => {
+    const rel = path.relative(baseDir, path.resolve(file)).split(path.sep).join("/") + (file.endsWith("/") ? "/" : "");
+    return entries.length > 0 && rel !== "/" && !rel.startsWith("../") && test(rel);
+  };
 }
 
 function _entryApplies(e, abs, base) {
@@ -637,8 +666,14 @@ function _lintSourceOne(source, filename, resolved, opts = {}) {
 // ── Public API ──────────────────────────────────────────────────
 
 /** The files for `targets`, and the results of the paths that are reported instead. */
-function _findFiles(targets) {
-  const { paths, problems } = discoverFiles(targets);
+function _findFiles(targets, isIgnored) {
+  const found = discoverFiles(targets);
+  const paths = found.paths.filter(file => !isIgnored(file));
+  const problems = found.problems.filter(({ file, message }) => !(message.startsWith("could not read directory") && isIgnored(`${file}/`)));
+  const named = new Set([targets].flat());
+  for (const file of found.paths) {
+    if (named.has(file) && isIgnored(file)) problems.push({ file, severity: "warning", message: "File ignored because of a matching ignore pattern." });
+  }
   // Sort paths.  Unsorted readdir order interleaves varied AST shapes in a
   // way that thrashes JSC's JIT specialization: on corpora past ~30k files
   // the cumulative deoptimizations spiral into a multi-GB allocation burst
@@ -659,7 +694,7 @@ function _findFiles(targets) {
  */
 async function lint(targets, config = {}) {
   const resolved = await _resolveConfig(config);
-  const { files, results } = _findFiles(targets);
+  const { files, results } = _findFiles(targets, resolved.isIgnored);
   let project;
   try {
     for (const file of files) {
@@ -718,7 +753,7 @@ async function lintSource(source, config = {}) {
  */
 async function fix(targets, config = {}) {
   const resolved = await _resolveConfig(config);
-  const { files, results } = _findFiles(targets);
+  const { files, results } = _findFiles(targets, resolved.isIgnored);
   const fixedFiles = [];
 
   for (const file of files) {

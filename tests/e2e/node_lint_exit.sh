@@ -121,5 +121,21 @@ for fix in '' --fix; do
   check 2 $fix "$TMP/tree/node_modules"
   grep -Fq "all files in '$TMP/tree/node_modules' are ignored" "$TMP/out"
   check 0 $fix "$TMP/tree/none*"
+  (cd "$TMP/tree" && check 1 --config="$TMP/error.cjs" $fix .hidden/ && grep -Fxq '.hidden/h.js' "$TMP/out")
 done
+
+# --fix writes to the files on the list only: not through a link, not to one that
+# the config ignores.
+mkdir -p "$TMP/fix/src" "$TMP/fix/.cache/release" "$TMP/fix/types" "$TMP/fix/.git" "$TMP/fix/node_modules/p" "$TMP/fix/secret"
+for file in fix/src/a.js fix/src/keep.gen.js fix/.cache/release/y.cjs fix/types/t.d.ts fix/.git/h.js fix/node_modules/p/i.js outside.js; do
+  printf 'if (1 === x) {}\n' > "$TMP/$file"
+done
+ln -s ../../outside.js "$TMP/fix/src/link.js"
+chmod 000 "$TMP/fix/secret"
+trap 'chmod 755 "$TMP/tree/locked" "$TMP/fix/secret"; rm -rf "$TMP"' EXIT
+printf 'module.exports = [{ignores:[".cache/","**/*.d.ts","**/*.gen.js","!src/keep.gen.js","secret/"]},{rules:{yoda:"error"}}]' > "$TMP/fix/eslint.config.cjs"
+(cd "$TMP/fix" && "$NODE" "$ROOT/bin/ez.js" lint --fix . .cache/release/y.cjs > "$TMP/out" 2>&1)
+fixed=$(cd "$TMP" && grep -l 'x === 1' fix/src/*.js fix/.cache/release/y.cjs fix/types/t.d.ts fix/.git/h.js fix/node_modules/p/i.js outside.js | tr '\n' ' ')
+[ "$fixed" = 'fix/src/a.js fix/src/keep.gen.js ' ] || { echo "Fixed: $fixed"; cat "$TMP/out"; exit 1; }
+grep -Fq 'File ignored because of a matching ignore pattern.' "$TMP/out"
 echo 'Node file search tests passed'
