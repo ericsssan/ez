@@ -33,7 +33,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   exited 1.
 - `ez --lint` skips `node_modules` and `.git`, as ESLint does. It linted both
   when they were in a directory it was given. A file in them that you name gets
-  a warning instead, and a directory in them exits 2.
+  a warning instead, and a directory in them exits 2, unless the package has its
+  own config.
 - `ez --lint` no longer reads `.gitignore`. It never skipped a file because of
   it; list such paths under `exclude`.
 - A single file that the `exclude` or `include` of the config leaves out is no
@@ -52,6 +53,9 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   directory in them fails: the CLI exits 2 and the API throws.
 - They also apply the `ignores` of config entries that have nothing else, as
   ESLint does. Such files were linted, and changed by `--fix`.
+- They await a config that is exported as a promise. It was read as an empty
+  config, so its rules and `ignores` were lost. A promise that fails is an error,
+  and the CLI exits 2.
 - `--profile-phases` no longer crashes when a run takes less than a millisecond.
 - The text output of the Node.js CLI also escapes line separators, text
   direction characters, and zero-width spaces and joiners (#30).

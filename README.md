@@ -98,10 +98,18 @@ path from the directory of the config, or from the working directory with
 every directory whose name is or ends in `dist`, and `"dist"` skips nothing in it.
 A skipped file that you name yourself is not linted either, and gets a warning.
 
-This is the same for `bin/ez.js lint`, with and without `--fix`, except that
+As in ESLint, `node_modules` is judged from the folder of the nearest
+`ez.config.json`, so a package in `node_modules` that has its own config is linted
+when you name it or a file in it. This does not apply with `--config`, `--rule`,
+`--no-config` or `--eslint-compat`, nor to `bin/ez.js`, which gives a warning for
+such a file (exit 0) and exits 2 for such a folder.
+
+The rest is the same for `bin/ez.js lint`, with and without `--fix`, except that
 there you skip more files with an entry that has only `ignores` in
 `eslint.config.js`, not with `exclude`. Its patterns work as in ESLint, so
-`"**/dist/"` skips every `dist`.
+`"**/dist/"` skips every `dist`. It reads `eslint.config.js`, `.mjs` or `.cjs` from
+the working directory only, so the `ignores` of a config in another directory do
+not apply unless you name that config with `--config`.
 
 ### Inline disables
 
