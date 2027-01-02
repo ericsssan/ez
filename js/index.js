@@ -977,35 +977,13 @@ function buildNativeConfig(configObj) {
 
 // ── Batch IO functions ───────────────────────────────────────────
 
-const _textDec = new TextDecoder();
-
 /**
- * Decode binary file-list buffer returned by discoverFiles().
- * Format: u32 count, (u16 path_len, u8[] path, u32 size) per entry.
- */
-function _decodeFileList(buf) {
-  const u8 = new Uint8Array(buf);
-  const dv = new DataView(buf);
-  const count = dv.getUint32(0, true);
-  const paths = new Array(count);
-  const sizes = new Uint32Array(count);
-  let pos = 4;
-  for (let i = 0; i < count; i++) {
-    const len = dv.getUint16(pos, true); pos += 2;
-    paths[i] = _textDec.decode(u8.subarray(pos, pos + len)); pos += len;
-    sizes[i] = dv.getUint32(pos, true); pos += 4;
-  }
-  return { paths, sizes };
-}
-
-/**
- * Discover JS/TS source files under root paths (in Zig — no JS readdirSync).
- * Returns { paths: string[], sizes: Uint32Array }.
+ * Find the JS/TS source files for `roots` by the rules of the native CLI.
+ * Returns { paths: string[], problems: [{ file, severity, message }] }, where a
+ * problem is a path to report instead of linting it.
  */
 function discoverFiles(roots) {
-  const b = loadBinding();
-  const buf = b.discoverFiles(Array.isArray(roots) ? roots : [roots]);
-  return _decodeFileList(buf);
+  return JSON.parse(loadBinding().discoverFiles(Array.isArray(roots) ? roots : [roots]));
 }
 
 /**

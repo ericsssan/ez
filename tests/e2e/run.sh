@@ -59,6 +59,7 @@ EOF
 
 bash "$SCRIPT_DIR/lint_exit.sh"
 bash "$SCRIPT_DIR/config_patterns.sh"
+bash "$SCRIPT_DIR/find_files.sh"
 bash "$SCRIPT_DIR/commonjs_return.sh"
 bash "$SCRIPT_DIR/commonjs_globals.sh"
 bash "$SCRIPT_DIR/source_type.sh"

@@ -3,7 +3,7 @@ const Severity = @import("es_parser").diagnostic.Severity;
 const registry = @import("native/registry.zig");
 const Category = @import("native/rule.zig").Category;
 const linter = @import("linter.zig");
-const globMatch = @import("gitignore.zig").globMatch;
+const globMatch = @import("glob.zig").globMatch;
 
 // ── Rule Severity ──────────────────────────────────────────────────
 
@@ -148,9 +148,7 @@ pub const Config = struct {
     pub fn shouldLintFile(self: *const Config, path: []const u8) bool {
         // Candidate paths have no leading "./". Treat it as optional in patterns.
         // Check excludes first — an excluded file is always excluded.
-        for (self.exclude_patterns) |pat| {
-            if (globMatch(std.mem.cutPrefix(u8, pat, "./") orelse pat, path)) return false;
-        }
+        if (self.excludes(path)) return false;
 
         // If no include patterns, include everything.
         if (self.include_patterns.len == 0) return true;
@@ -158,6 +156,31 @@ pub const Config = struct {
         // Otherwise, must match at least one include pattern.
         for (self.include_patterns) |pat| {
             if (globMatch(std.mem.cutPrefix(u8, pat, "./") orelse pat, path)) return true;
+        }
+        return false;
+    }
+
+    pub fn excludes(self: *const Config, path: []const u8) bool {
+        for (self.exclude_patterns) |pat| {
+            if (globMatch(std.mem.cutPrefix(u8, pat, "./") orelse pat, path)) return true;
+        }
+        return false;
+    }
+
+    /// Whether no path below the directory `path` can be linted. Only `**`, `Q/**`
+    /// and `Q/**/*` are taken to show that, where `Q` matches the directory or
+    /// one above it. Any other pattern may miss some path.
+    pub fn excludesAllBelow(self: *const Config, path: []const u8) bool {
+        for (self.exclude_patterns) |pat| {
+            var rest = std.mem.cutPrefix(u8, pat, "./") orelse pat;
+            rest = std.mem.cutSuffix(u8, rest, "**/*") orelse std.mem.cutSuffix(u8, rest, "**") orelse continue;
+            if (rest.len == 0) return true;
+            rest = std.mem.cutSuffix(u8, rest, "/") orelse continue;
+            var end: usize = 0;
+            while (end < path.len) {
+                end = std.mem.findScalarPos(u8, path, end + 1, '/') orelse path.len;
+                if (globMatch(rest, path[0..end])) return true;
+            }
         }
         return false;
     }
@@ -564,6 +587,34 @@ test "parseConfigJson with categories" {
     }
     if (first_style_idx) |idx| {
         try std.testing.expect(config.rule_severity_table[idx] == .off);
+    }
+}
+
+test "Config.excludesAllBelow" {
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "**", "pkg", true },            .{ "**/*", "pkg", true },
+        .{ "**/**", "a/pkg", true },       .{ "**", "", true },
+        .{ "pkg/**", "pkg", true },        .{ "./pkg/**", "pkg", true },
+        .{ "pkg/**", "pkg/a/b", true },    .{ "pkg/**", "a/pkg", false },
+        .{ "pkg/**", "pkgs", false },      .{ "pkg/**", "", false },
+        .{ "pkg/**/*", "pkg", true },      .{ "pkg/**/*", "pkg/a", true },
+        .{ "**/pkg/**", "a/pkg", true },   .{ "*/**", "pkg", true },
+        .{ "p?g/**", "pkg", true },        .{ "*/*/**", "a/pkg", true },
+        // pkg/x.js, or a file further down, is still linted with these.
+        .{ "pkg/*/*", "pkg", false },      .{ "pkg/*/**", "pkg", false },
+        .{ "*/*/*", "pkg", false },        .{ "*/*/**", "pkg", false },
+        .{ "pkg/?/**", "pkg", false },     .{ "pkg/*", "pkg", false },
+        .{ "pkg/**/*.ts", "pkg", false },  .{ "pkg/**/x/**", "pkg", false },
+        .{ "pkg**", "pkg", false },        .{ "pkg", "pkg", false },
+        .{ "pkg/**/*/*", "pkg", false },
+    }) |case| {
+        var config = Config.initDefault(std.testing.allocator);
+        defer config.deinit();
+        config.exclude_patterns = &.{case[0]};
+        defer config.exclude_patterns = &.{};
+        errdefer std.debug.print("{s} on '{s}'\n", .{ case[0], case[1] });
+        try std.testing.expectEqual(case[2], config.excludesAllBelow(case[1]));
     }
 }
 

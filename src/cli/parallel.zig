@@ -474,12 +474,28 @@ pub const ParallelRunner = struct {
         self.appendFileError(path, "could not read file");
     }
 
+    pub fn printReadError(what: []const u8, path: []const u8, err: anyerror) void {
+        if (err == error.OutOfMemory) std.process.fatal("out of memory", .{});
+        std.debug.print("Error reading {s} '{f}': {}\n", .{ what, lint_output.escaped(path), err });
+    }
+
+    /// Record that `path` could not be read, and name it on stderr.
+    pub fn appendUnreadable(self: *ParallelRunner, comptime what: []const u8, path: []const u8, err: anyerror) void {
+        printReadError(what, path, err);
+        self.appendFileError(path, "could not read " ++ what);
+    }
+
     /// Record that `path` could not be linted.
     pub fn appendFileError(self: *ParallelRunner, path: []const u8, message: []const u8) void {
-        const line = std.fmt.allocPrint(self.allocator, "{f}: error: {s}\n", .{ lint_output.escaped(path), message }) catch "";
+        self.appendFileProblem(path, .@"error", message);
+    }
+
+    pub fn appendFileProblem(self: *ParallelRunner, path: []const u8, severity: json_diag.FileSeverity, message: []const u8) void {
+        const is_error = severity == .@"error";
+        const line = std.fmt.allocPrint(std.heap.smp_allocator, "{f}: {s}: {s}\n", .{ lint_output.escaped(path), @tagName(severity), message }) catch "";
         self.appendResult(.{
             .file_path = path, .output = line,
-            .error_count = 1, .warning_count = 0, .had_error = true,
+            .error_count = @intFromBool(is_error), .warning_count = @intFromBool(!is_error), .had_error = is_error,
         });
     }
 
@@ -961,10 +977,7 @@ pub const ParallelRunner = struct {
             file_path,
             arena,
             Io.Limit.limited(10 * 1024 * 1024),
-        ) catch {
-            self.appendFileError(file_path, "could not read file");
-            return;
-        };
+        ) catch |err| return self.appendUnreadable("file", file_path, err);
         if (self.profile_phases) {
             const t_now = Io.Clock.Timestamp.now(io, .awake);
             _ = self.timings.io_ns.fetchAdd(@intCast(@max(0, t_io.durationTo(t_now).raw.nanoseconds)), .monotonic);
@@ -1231,6 +1244,10 @@ pub const ParallelRunner = struct {
         });
     }
 
+    fn percent(part: u64, total: u64) u64 {
+        return if (total == 0) 0 else part * 100 / total;
+    }
+
     /// Print per-phase timing breakdown to stderr.
     pub fn printTimings(self: *const ParallelRunner) void {
         const n = self.timings.file_count.load(.monotonic);
@@ -1244,12 +1261,12 @@ pub const ParallelRunner = struct {
         const total_ms = io_ms + lex_ms + parse_ms + sem_ms + lint_ms + fmt_ms;
         // Note: these are summed across all threads (wall time would be lower).
         std.debug.print("\nPhase breakdown ({d} files, summed across threads):\n", .{n});
-        std.debug.print("  I/O read:  {d:6}ms  ({d}%)\n", .{ io_ms,    io_ms    * 100 / total_ms });
-        std.debug.print("  Lexer:     {d:6}ms  ({d}%)\n", .{ lex_ms,   lex_ms   * 100 / total_ms });
-        std.debug.print("  Parser:    {d:6}ms  ({d}%)\n", .{ parse_ms, parse_ms * 100 / total_ms });
-        std.debug.print("  Semantic:  {d:6}ms  ({d}%)\n", .{ sem_ms,   sem_ms   * 100 / total_ms });
-        std.debug.print("  Lint:      {d:6}ms  ({d}%)\n", .{ lint_ms,  lint_ms  * 100 / total_ms });
-        std.debug.print("  Format:    {d:6}ms  ({d}%)\n", .{ fmt_ms,   fmt_ms   * 100 / total_ms });
+        std.debug.print("  I/O read:  {d:6}ms  ({d}%)\n", .{ io_ms,    percent(io_ms, total_ms) });
+        std.debug.print("  Lexer:     {d:6}ms  ({d}%)\n", .{ lex_ms,   percent(lex_ms, total_ms) });
+        std.debug.print("  Parser:    {d:6}ms  ({d}%)\n", .{ parse_ms, percent(parse_ms, total_ms) });
+        std.debug.print("  Semantic:  {d:6}ms  ({d}%)\n", .{ sem_ms,   percent(sem_ms, total_ms) });
+        std.debug.print("  Lint:      {d:6}ms  ({d}%)\n", .{ lint_ms,  percent(lint_ms, total_ms) });
+        std.debug.print("  Format:    {d:6}ms  ({d}%)\n", .{ fmt_ms,   percent(fmt_ms, total_ms) });
         std.debug.print("  Total:     {d:6}ms\n",         .{total_ms});
     }
 
@@ -1321,7 +1338,7 @@ pub const ParallelRunner = struct {
     pub fn appendResult(self: *ParallelRunner, result: FileResult) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.results.append(self.allocator, result) catch {};
+        self.results.append(self.allocator, result) catch std.process.fatal("out of memory", .{});
     }
 
     /// Sort results by file path for deterministic output.
@@ -1814,10 +1831,9 @@ pub const ParallelRunner = struct {
         var arena_sem = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_sem.deinit();
 
-        const source: []const u8 = presource orelse readFull(arena_parse.allocator(), file_path) orelse {
-            self.appendFileError(file_path, "read failed");
-            return;
-        };
+        const source: []const u8 = presource orelse Io.Dir.cwd().readFileAlloc(
+            io, file_path, arena_parse.allocator(), Io.Limit.limited(MAX_FILE_SIZE),
+        ) catch |err| return self.appendUnreadable("file", file_path, err);
 
         const parse_options = self.parseOptions(file_path);
         const lang = parse_options.language;
@@ -2009,3 +2025,8 @@ pub const ParallelRunner = struct {
         self.lintSource(io, file_path, source, &arena_lint);
     }
 };
+
+test "percent of a run shorter than a millisecond" {
+    try std.testing.expectEqual(0, ParallelRunner.percent(0, 0));
+    try std.testing.expectEqual(25, ParallelRunner.percent(1, 4));
+}

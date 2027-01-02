@@ -3,25 +3,26 @@ const escaped = @import("lint_output.zig").escaped;
 const es_parser = @import("es_parser");
 const stat_size = @import("stat_size.zig");
 const Io = std.Io;
-const GitIgnore = @import("../linter/gitignore.zig").GitIgnore;
 const Language = @import("es_parser").token.Language;
 const Config = @import("../linter/config.zig").Config;
+const nearestConfigDirectory = @import("../linter/config_resolver.zig").nearestConfigDirectory;
 
-/// Directories that are always skipped during recursive discovery,
-/// regardless of .gitignore settings.
-const always_skip_dirs = [_][]const u8{
-    "node_modules",
-    ".git",
-};
-
-/// Discovers JavaScript source files from a mixture of explicit file paths
-/// and directory arguments.  Directories are walked recursively; files are
-/// filtered by extension.  Hidden directories (those starting with `.`)
-/// and well-known non-source directories (`node_modules`, `.git`) are
-/// automatically skipped.
+/// The one place that decides which files are linted. Directory arguments are
+/// searched recursively for source files, without following symbolic links. As
+/// in ESLint, `node_modules` and `.git` are skipped, other hidden directories
+/// are not, and the config can leave out more.
 pub const FileDiscovery = struct {
     allocator: std.mem.Allocator,
     files: std.ArrayList([]const u8),
+    /// Arguments and directories to report on that are not in `files`.
+    problems: std.ArrayList(Problem) = .empty,
+    config: ?*const Config = null,
+    /// Whether `node_modules` and `.git` count from the directory of the config
+    /// nearest to an argument, as in ESLint, and not from the working directory.
+    use_nearest_config: bool = false,
+    cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
+    cwd: []const u8 = "",
+    relative: std.ArrayList(u8) = .empty,
     /// Parallel array — sizes[i] is the on-disk size of files[i] when
     /// `collect_sizes` is true.  When false, this remains empty.
     sizes: std.ArrayList(u64),
@@ -29,14 +30,19 @@ pub const FileDiscovery = struct {
     /// ~1µs/file on macOS (1500-file corpus → ~1.5ms).  Useful for the
     /// hybrid scheduler to skip sampling later.  Off by default.
     collect_sizes: bool = false,
-    gitignore: ?*const GitIgnore,
+
+    pub const Problem = struct {
+        path: []const u8,
+        message: []const u8,
+        /// Why `path` could not be read, or null if it was ignored.
+        err: ?anyerror,
+    };
 
     pub fn init(allocator: std.mem.Allocator) FileDiscovery {
         return .{
             .allocator = allocator,
             .files = .empty,
             .sizes = .empty,
-            .gitignore = null,
         };
     }
 
@@ -45,6 +51,9 @@ pub const FileDiscovery = struct {
             self.allocator.free(path);
         }
         self.files.deinit(self.allocator);
+        for (self.problems.items) |problem| self.allocator.free(problem.path);
+        self.problems.deinit(self.allocator);
+        self.relative.deinit(self.allocator);
         self.sizes.deinit(self.allocator);
     }
 
@@ -59,12 +68,6 @@ pub const FileDiscovery = struct {
         return self.sizes.items[i];
     }
 
-    /// Attach an optional GitIgnore instance.  When set, discovered paths
-    /// are checked against the ignore patterns and skipped if matched.
-    pub fn setGitIgnore(self: *FileDiscovery, gi: *const GitIgnore) void {
-        self.gitignore = gi;
-    }
-
     /// Add a single file path directly (caller already verified the extension).
     pub fn addFile(self: *FileDiscovery, path: []const u8) !void {
         const owned = try self.allocator.dupe(u8, path);
@@ -75,79 +78,114 @@ pub const FileDiscovery = struct {
         }
     }
 
-    /// Recursively discover JavaScript files in the given directory.
-    ///
-    /// Uses `Io.Dir.walk` for recursive traversal.  Hidden directories,
-    /// `node_modules`, and `.git` are pruned automatically.  If a GitIgnore
-    /// instance is attached, matching paths are also skipped.
+    /// Report `path` instead of linting it.
+    pub fn addProblem(self: *FileDiscovery, path: []const u8, message: []const u8, err: ?anyerror) !void {
+        if (err) |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.problems.append(self.allocator, .{ .path = owned, .message = message, .err = err });
+    }
+
+    /// An unreadable directory is a problem, unless the config surely leaves out
+    /// everything in it.
+    fn addUnreadableDirectory(self: *FileDiscovery, io: Io, path: []const u8, err: anyerror) !void {
+        if (self.config) |config| {
+            if (config.excludesAllBelow(try self.relativePath(io, config.pattern_base orelse ".", path))) return;
+        }
+        try self.addProblem(path, "could not read directory", err);
+    }
+
+    /// Add the source files below `base_path`. What cannot be read becomes a
+    /// problem, and the search goes on.
     pub fn addDirectory(self: *FileDiscovery, io: Io, base_path: []const u8) !void {
-        const cwd = Io.Dir.cwd();
-        const dir = cwd.openDir(io, base_path, .{ .iterate = true }) catch |err| {
-            std.debug.print("ez: cannot open directory '{f}': {}\n", .{ escaped(base_path), err });
-            return;
+        const Level = struct { iter: Io.Dir.Iterator, path_len: usize };
+        var levels: std.ArrayList(Level) = .empty;
+        defer {
+            for (levels.items) |level| level.iter.reader.dir.close(io);
+            levels.deinit(self.allocator);
+        }
+        var path: std.ArrayList(u8) = .empty;
+        defer path.deinit(self.allocator);
+        if (!std.mem.eql(u8, base_path, ".")) try path.appendSlice(self.allocator, base_path);
+        // The separator is added below, except after the root directory.
+        while (path.items.len > 1 and path.getLast() == '/') path.items.len -= 1;
+
+        const root = Io.Dir.cwd().openDir(io, base_path, .{ .iterate = true }) catch |err|
+            return self.addUnreadableDirectory(io, base_path, err);
+        levels.append(self.allocator, .{ .iter = root.iterate(), .path_len = path.items.len }) catch |err| {
+            root.close(io);
+            return err;
         };
 
-        var walker = dir.walk(self.allocator) catch |err| {
-            std.debug.print("ez: cannot walk directory '{f}': {}\n", .{ escaped(base_path), err });
-            return;
-        };
-        defer walker.deinit();
+        while (levels.items.len > 0) {
+            const level = &levels.items[levels.items.len - 1];
+            const dir = level.iter.reader.dir;
+            path.shrinkRetainingCapacity(level.path_len);
+            const next = level.iter.next(io) catch |err| failed: {
+                try self.addUnreadableDirectory(io, if (path.items.len == 0) "." else path.items, err);
+                break :failed null;
+            };
+            const entry = next orelse {
+                dir.close(io);
+                _ = levels.pop();
+                continue;
+            };
+            if (path.items.len > 0 and path.getLast() != '/') try path.append(self.allocator, '/');
+            try path.appendSlice(self.allocator, entry.name);
 
-        while (true) {
-            const maybe_entry = walker.next(io) catch break;
-            const entry = maybe_entry orelse break;
-
-            switch (entry.kind) {
-                .file => {
-                    const name = entry.basename;
-                    if (!hasJsExtension(name)) continue;
-
-                    // Build the full relative path: base_path + "/" + walker sub-path.
-                    const rel_path = entry.path;
-                    const full_path = if (base_path.len > 0 and !std.mem.eql(u8, base_path, "."))
-                        try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base_path, rel_path })
-                    else
-                        try self.allocator.dupe(u8, rel_path);
-                    errdefer self.allocator.free(full_path);
-
-                    // Check gitignore.
-                    if (self.gitignore) |gi| {
-                        if (gi.isIgnored(full_path, false)) {
-                            self.allocator.free(full_path);
-                            continue;
-                        }
-                    }
-
-                    try self.files.append(self.allocator, full_path);
-                    if (self.collect_sizes) {
-                        try self.sizes.append(self.allocator, statFileSize(full_path));
-                    }
-                },
-                else => {},
+            const is_source = hasJsExtension(entry.name);
+            // Some file systems do not give the kind of an entry. If it cannot be
+            // found out, opening the entry as the likely kind reports the error.
+            const kind = if (entry.kind != .unknown) entry.kind else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |stat|
+                stat.kind
+            else |_| if (is_source) Io.File.Kind.file else .directory;
+            if (kind == .directory and !isSkippedDirectory(entry.name)) {
+                const child = dir.openDir(io, entry.name, .{ .iterate = true }) catch |err| {
+                    try self.addUnreadableDirectory(io, path.items, err);
+                    continue;
+                };
+                levels.append(self.allocator, .{ .iter = child.iterate(), .path_len = path.items.len }) catch |err| {
+                    child.close(io);
+                    return err;
+                };
+            } else if (kind == .file and is_source) {
+                if (try self.configIgnoreReason(io, path.items) == null) try self.addFile(path.items);
             }
         }
     }
 
-    /// Process a single CLI argument — auto-detect whether it is a file or
-    /// directory and handle accordingly.
+    /// Add one argument: a directory, or a file named by the user, who is told
+    /// when it is ignored. As in ESLint, naming an ignored directory is an error.
     pub fn addPath(self: *FileDiscovery, io: Io, path: []const u8) !void {
-        // If the path has a JS extension, treat it as an explicit file
-        // regardless of whether it is actually a directory name.
-        if (hasJsExtension(path)) {
-            try self.addFile(path);
+        const is_directory = (try Io.Dir.cwd().statFile(io, path, .{})).kind == .directory;
+        if (!is_directory and !hasJsExtension(path)) {
+            std.debug.print("ez: skipping '{f}' (not a recognized source file or directory)\n", .{escaped(path)});
             return;
         }
+        var skipped = skippedPart(try self.relativePath(io, "/", path));
+        if (skipped != null) {
+            var base: []const u8 = ".";
+            const absolute = try std.fs.path.resolvePosix(self.allocator, &.{ self.cwd, path });
+            defer self.allocator.free(absolute);
+            if (self.use_nearest_config) {
+                const start = if (is_directory) absolute else std.fs.path.dirnamePosix(absolute).?;
+                base = try nearestConfigDirectory(self.allocator, io, start) orelse ".";
+            }
+            skipped = skippedPart(try self.relativePath(io, base, path));
+        }
 
-        // Otherwise, attempt to open as a directory.  If that succeeds it is
-        // a directory; if it fails fall through and try as a file.
-        const cwd = Io.Dir.cwd();
-        if (cwd.openDir(io, path, .{})) |_| {
-            try self.addDirectory(io, path);
-            return;
-        } else |_| {}
-
-        // Not a recognized file and not a directory — skip.
-        std.debug.print("ez: skipping '{f}' (not a recognized source file or directory)\n", .{escaped(path)});
+        if (is_directory) {
+            if (skipped != null) return error.DirectoryIgnored;
+            return self.addDirectory(io, path);
+        }
+        const reason = if (skipped) |name|
+            if (std.mem.eql(u8, name, "node_modules"))
+                "File ignored by default because it is located under the node_modules directory."
+            else
+                ignored_by_pattern
+        else
+            try self.configIgnoreReason(io, path);
+        if (reason) |message| try self.addProblem(path, message, null) else try self.addFile(path);
     }
 
     /// Return the collected file paths as a slice.
@@ -155,29 +193,24 @@ pub const FileDiscovery = struct {
         return self.files.items;
     }
 
-    /// Filter discovered files against config include/exclude patterns.
-    pub fn filterByConfig(self: *FileDiscovery, io: Io, config: *const Config) !void {
-        if (!config.hasPatterns()) return;
+    const ignored_by_pattern = "File ignored because of a matching ignore pattern.";
 
-        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = cwd_buf[0..try std.process.currentPath(io, &cwd_buf)];
-        const base = config.pattern_base orelse ".";
-        var relative: std.ArrayList(u8) = .empty;
-        defer relative.deinit(self.allocator);
+    /// ESLint's reason for not linting `path` under the config, or null.
+    fn configIgnoreReason(self: *FileDiscovery, io: Io, path: []const u8) !?[]const u8 {
+        const config = self.config orelse return null;
+        if (!config.hasPatterns()) return null;
+        const relative = try self.relativePath(io, config.pattern_base orelse ".", path);
+        if (config.shouldLintFile(relative)) return null;
+        return if (config.excludes(relative)) ignored_by_pattern else "File ignored because no matching configuration was supplied.";
+    }
 
-        var i: usize = 0;
-        while (i < self.files.items.len) {
-            const path = self.files.items[i];
-            // Use the rebased path only for matching. Keep the original for IO and diagnostics.
-            relative.clearRetainingCapacity();
-            try std.fs.path.relativeAppendPosix(self.allocator, &relative, cwd, base, path);
-            if (!config.shouldLintFile(relative.items)) {
-                self.allocator.free(path);
-                _ = self.files.swapRemove(i);
-            } else {
-                i += 1;
-            }
-        }
+    /// `path` as seen from `base`. Keep the original for IO and diagnostics.
+    /// Valid until the next call.
+    fn relativePath(self: *FileDiscovery, io: Io, base: []const u8, path: []const u8) ![]const u8 {
+        if (self.cwd.len == 0) self.cwd = self.cwd_buf[0..try std.process.currentPath(io, &self.cwd_buf)];
+        self.relative.clearRetainingCapacity();
+        try std.fs.path.relativeAppendPosix(self.allocator, &self.relative, self.cwd, base, path);
+        return self.relative.items;
     }
 
     /// Sort the collected files lexicographically for deterministic output.
@@ -306,15 +339,16 @@ fn sourceType(value: ?*const std.json.Value) ?SourceType {
     return if (field.* == .string) std.meta.stringToEnum(SourceType, field.string) else null;
 }
 
-/// Returns `true` if the directory name should always be skipped.
-fn shouldSkipDir(name: []const u8) bool {
-    // Hidden directories (starting with '.').
-    if (name.len > 0 and name[0] == '.') return true;
+fn skippedPart(path: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    return while (parts.next()) |part| {
+        if (isSkippedDirectory(part)) break part;
+    } else null;
+}
 
-    inline for (always_skip_dirs) |skip| {
-        if (std.mem.eql(u8, name, skip)) return true;
-    }
-    return false;
+/// Directories that ESLint ignores by default, too.
+fn isSkippedDirectory(name: []const u8) bool {
+    return std.mem.eql(u8, name, "node_modules") or std.mem.eql(u8, name, ".git");
 }
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -329,11 +363,36 @@ test "hasJsExtension" {
     try expect(!hasJsExtension("data.json"));
 }
 
-test "shouldSkipDir" {
+test "isSkippedDirectory" {
     const expect = std.testing.expect;
-    try expect(shouldSkipDir("node_modules"));
-    try expect(shouldSkipDir(".git"));
-    try expect(shouldSkipDir(".hidden"));
-    try expect(!shouldSkipDir("src"));
-    try expect(!shouldSkipDir("lib"));
+    try expect(isSkippedDirectory("node_modules"));
+    try expect(isSkippedDirectory(".git"));
+    try expect(!isSkippedDirectory(".github"));
+    try expect(!isSkippedDirectory(".hidden"));
+    try expect(!isSkippedDirectory("src"));
+}
+
+fn findInTree(allocator: std.mem.Allocator, root: []const u8) !void {
+    const io = std.testing.io;
+    var discovery = FileDiscovery.init(allocator);
+    defer discovery.deinit();
+    try discovery.addPath(io, root);
+    try discovery.addProblem("missing", "could not read file", error.FileNotFound);
+    try std.testing.expectEqual(2, discovery.files.items.len);
+    try std.testing.expectEqual(1, discovery.problems.items.len);
+}
+
+test "out of memory ends the search" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b");
+    try tmp.dir.createDirPath(io, "node_modules");
+    for ([_][]const u8{ "a/b/x.js", "a/y.ts", "a/z.txt", "node_modules/m.js" }) |path|
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    const root = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(root);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, findInTree, .{root});
+    var discovery = FileDiscovery.init(std.testing.allocator);
+    try std.testing.expectError(error.OutOfMemory, discovery.addProblem("a", "could not read directory", error.OutOfMemory));
 }

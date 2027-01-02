@@ -97,3 +97,68 @@ if grep -q no-debugger "$TMP/out"; then echo "Unexpected disabled rule diagnosti
 printf 'module.exports = [{}]' > "$TMP/default.cjs"
 check 0 --config="$TMP/default.cjs" "$TMP/a.js"
 grep -q no-debugger "$TMP/out"
+
+# The search is the one of the native CLI, with and without --fix.
+mkdir -p "$TMP/tree/node_modules/p" "$TMP/tree/.hidden" "$TMP/tree/locked"
+for file in a.js z.d.ts .hidden/h.js node_modules/p/i.js; do printf 'debugger;\n' > "$TMP/tree/$file"; done
+chmod 000 "$TMP/tree/locked"
+trap 'chmod 755 "$TMP/tree/locked"; rm -rf "$TMP"' EXIT
+# found <exit code> <files with a diagnostic> <arguments>
+found() {
+  local expected=$1 files=$2 actual=0
+  shift 2
+  "$NODE" "$ROOT/bin/ez.js" lint --json --config="$TMP/error.cjs" "$@" > "$TMP/out" 2> "$TMP/err" || actual=$?
+  if [ "$actual" -ne "$expected" ] || [ "$("$NODE" -p 'JSON.parse(fs.readFileSync(process.argv[1])).map(r => path.relative(process.argv[2], r.file)).sort().join(" ")' "$TMP/out" "$TMP/tree")" != "$files" ]; then
+    echo "Expected exit $expected and '$files', got $actual: $*"
+    cat "$TMP/out" "$TMP/err"
+    exit 1
+  fi
+}
+for fix in '' --fix; do
+  found 1 '.hidden/h.js a.js locked z.d.ts' $fix "$TMP/tree"
+  grep -Fxq "ez: $TMP/tree/locked: could not read directory: AccessDenied" "$TMP/err"
+  found 0 'node_modules/p/i.js' $fix "$TMP/tree/node_modules/p/i.js"
+  check 2 $fix "$TMP/tree/node_modules"
+  grep -Fq "all files in '$TMP/tree/node_modules' are ignored" "$TMP/out"
+  check 0 $fix "$TMP/tree/none*"
+  (cd "$TMP/tree" && check 1 --config="$TMP/error.cjs" $fix .hidden/ && grep -Fxq '.hidden/h.js' "$TMP/out")
+done
+
+# --fix writes to the files on the list only: not through a link, not to one that
+# the config ignores.
+mkdir -p "$TMP/fix/src" "$TMP/fix/.cache/release" "$TMP/fix/types" "$TMP/fix/.git" "$TMP/fix/node_modules/p" "$TMP/fix/secret"
+for file in fix/src/a.js fix/src/keep.gen.js fix/.cache/release/y.cjs fix/types/t.d.ts fix/.git/h.js fix/node_modules/p/i.js outside.js; do
+  printf 'if (1 === x) {}\n' > "$TMP/$file"
+done
+ln -s ../../outside.js "$TMP/fix/src/link.js"
+chmod 000 "$TMP/fix/secret"
+trap 'chmod 755 "$TMP/tree/locked" "$TMP/fix/secret"; rm -rf "$TMP"' EXIT
+printf 'module.exports = [{ignores:[".cache/","**/*.d.ts","**/*.gen.js","!src/keep.gen.js","secret/"]},{rules:{yoda:"error"}}]' > "$TMP/fix/eslint.config.cjs"
+(cd "$TMP/fix" && "$NODE" "$ROOT/bin/ez.js" lint --fix . .cache/release/y.cjs > "$TMP/out" 2>&1)
+fixed=$(cd "$TMP" && grep -l 'x === 1' fix/src/*.js fix/.cache/release/y.cjs fix/types/t.d.ts fix/.git/h.js fix/node_modules/p/i.js outside.js | tr '\n' ' ')
+[ "$fixed" = 'fix/src/a.js fix/src/keep.gen.js ' ] || { echo "Fixed: $fixed"; cat "$TMP/out"; exit 1; }
+grep -Fq 'File ignored because of a matching ignore pattern.' "$TMP/out"
+
+# A config exported as a promise, or another thenable, is awaited.
+mkdir -p "$TMP/async/gen"
+CONFIG='[{ignores:["gen/"]},{rules:{yoda:"error"}}]'
+async_config() { # <exit code> <file name> <source>
+  local actual=0
+  for file in a.js gen/g.js; do printf 'var a = 1; if (1 === a) {}\n' > "$TMP/async/$file"; done
+  rm -f "$TMP"/async/eslint.config.*
+  printf '%s\n' "$3" > "$TMP/async/$2"
+  (cd "$TMP/async" && "$NODE" "$ROOT/bin/ez.js" lint --fix . > "$TMP/out" 2>&1) || actual=$?
+  fixed=$(cd "$TMP/async" && grep -l 'a === 1' a.js gen/g.js | tr '\n' ' ')
+  [ "$actual" -eq "$1" ] || { echo "Expected exit $1, got $actual: $3"; cat "$TMP/out"; exit 1; }
+}
+for config in "eslint.config.mjs|export default Promise.resolve($CONFIG)" "eslint.config.cjs|module.exports = Promise.resolve($CONFIG)" \
+  "eslint.config.mjs|export default { then(done) { done($CONFIG) } }"; do
+  async_config 0 "${config%%|*}" "${config#*|}"
+  [ "$fixed" = 'a.js ' ] || { echo "Fixed '$fixed' with $config"; exit 1; }
+done
+for config in 'eslint.config.mjs|export default Promise.reject(new Error("no plugin"))' 'eslint.config.cjs|module.exports = Promise.reject(new Error("no plugin"))'; do
+  async_config 2 "${config%%|*}" "${config#*|}"
+  [ -z "$fixed" ] || { echo "Fixed '$fixed' with $config"; exit 1; }
+  grep -q 'Failed to load config file .*eslint.config.*: no plugin' "$TMP/out"
+done
+echo 'Node file search tests passed'

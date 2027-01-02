@@ -109,14 +109,16 @@ pub fn appendDiagnostic(
 /// single file that could not be read.
 pub fn writeFileError(writer: anytype, file_path: []const u8, message: []const u8) !void {
     try writer.writeAll("[\n  ");
-    try writeFileErrorObject(writer, file_path, message);
+    try writeFileProblem(writer, file_path, .@"error", message);
     try writer.writeAll("\n]\n");
 }
 
-fn writeFileErrorObject(writer: anytype, file_path: []const u8, message: []const u8) !void {
+pub const FileSeverity = enum { @"error", warning };
+
+pub fn writeFileProblem(writer: anytype, file_path: []const u8, severity: FileSeverity, message: []const u8) !void {
     try writer.writeAll("{\"file\":");
     try writeString(writer, file_path);
-    try writer.writeAll(",\"line\":null,\"column\":null,\"severity\":\"error\",\"rule\":null,\"message\":");
+    try writer.print(",\"line\":null,\"column\":null,\"severity\":\"{t}\",\"rule\":null,\"message\":", .{severity});
     try writeString(writer, message);
     try writer.writeAll("}");
 }
@@ -126,9 +128,11 @@ pub const Output = struct {
     file_path: []const u8,
     text: []const u8,
     /// True when `text` is lines from `appendDiagnostic`; otherwise it is a
-    /// runner's plain-text file error ("x: error: could not read file"),
+    /// runner's plain-text file problem ("x: error: could not read file"),
     /// which is escaped into an object with only file and message.
     is_json: bool,
+    /// Of a plain-text file problem.
+    severity: FileSeverity = .@"error",
 };
 
 /// Join per-file outputs into one JSON array.
@@ -145,11 +149,11 @@ pub fn writeArray(outputs: []const Output, writer: anytype) !void {
             if (out.is_json) {
                 try writer.writeAll(line);
             } else {
-                // Text errors read "<escaped path>: error: <message>"; the path
+                // Text problems read "<escaped path>: <severity>: <message>"; the path
                 // is already in "file", so keep only the message.
-                const separator = ": error: ";
+                const separator = if (out.severity == .warning) ": warning: " else ": error: ";
                 const start = if (std.mem.findLast(u8, line, separator)) |i| i + separator.len else 0;
-                try writeFileErrorObject(writer, out.file_path, line[start..]);
+                try writeFileProblem(writer, out.file_path, out.severity, line[start..]);
             }
         }
     }

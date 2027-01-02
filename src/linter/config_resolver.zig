@@ -147,6 +147,19 @@ pub fn isSymlink(io: Io, path: []const u8) bool {
     return stat.kind == .sym_link;
 }
 
+/// The closest of `dir` and the directories above it that holds a config, or null.
+pub fn nearestConfigDirectory(allocator: std.mem.Allocator, io: Io, dir: []const u8) !?[]const u8 {
+    var search_dir = dir;
+    while (true) {
+        const candidate = try buildConfigPath(allocator, search_dir);
+        defer allocator.free(candidate);
+        if (Io.Dir.cwd().statFile(io, candidate, .{})) |_| return search_dir else |_| {}
+        const parent = parentDirectory(search_dir);
+        if (parent.len == search_dir.len) return null;
+        search_dir = parent;
+    }
+}
+
 /// Extract the directory portion of a file path.
 /// Returns everything up to (but not including) the last '/'.
 /// If there is no '/', returns "." (current directory).

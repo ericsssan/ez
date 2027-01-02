@@ -254,6 +254,12 @@ function runStub(cmdArgs) {
 // ── Output ──────────────────────────────────────────────────────
 
 function printResults(results, json) {
+  // Files and directories that could not be read have no position.
+  for (const { file, diagnostics } of results) {
+    for (const d of diagnostics) {
+      if (d.severity === 2 && !d.ruleId && !d.line) console.error(`ez: ${escapeHumanOutput(file)}: ${escapeHumanOutput(d.message)}`);
+    }
+  }
   if (json) {
     console.log(JSON.stringify(results, null, 2));
     return;

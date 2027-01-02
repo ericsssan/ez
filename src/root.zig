@@ -35,7 +35,6 @@ pub const config = @import("linter/root.zig").config;
 pub const config_resolver = @import("linter/root.zig").config_resolver;
 pub const inline_disable = @import("linter/root.zig").inline_disable;
 pub const eslint_compat = @import("linter/root.zig").eslint_compat;
-pub const gitignore = @import("linter/root.zig").gitignore;
 
 pub const parser_root = @import("es_parser");
 pub const parse_to_buffer = @import("parse_to_buffer.zig");

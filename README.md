@@ -87,6 +87,30 @@ in a TypeScript module.
 
 Run `zig-out/bin/ez --help` for all options.
 
+### Which files are linted
+
+In a directory, ez lints every file with one of the extensions above, also in
+hidden directories, but skips `node_modules` and `.git` and does not follow
+symbolic links. Like ESLint, it does not read `.gitignore`; to skip more files,
+list them under `exclude` in `ez.config.json`. A pattern has to match the whole
+path from the directory of the config, or from the working directory with
+`--config`: `"dist/**"` skips only the `dist` at the top, `"**/dist/**"` skips
+every directory whose name is or ends in `dist`, and `"dist"` skips nothing in it.
+A skipped file that you name yourself is not linted either, and gets a warning.
+
+As in ESLint, `node_modules` is judged from the folder of the nearest
+`ez.config.json`, so a package in `node_modules` that has its own config is linted
+when you name it or a file in it. This does not apply with `--config`, `--rule`,
+`--no-config` or `--eslint-compat`, nor to `bin/ez.js`, which gives a warning for
+such a file (exit 0) and exits 2 for such a folder.
+
+The rest is the same for `bin/ez.js lint`, with and without `--fix`, except that
+there you skip more files with an entry that has only `ignores` in
+`eslint.config.js`, not with `exclude`. Its patterns work as in ESLint, so
+`"**/dist/"` skips every `dist`. It reads `eslint.config.js`, `.mjs` or `.cjs` from
+the working directory only, so the `ignores` of a config in another directory do
+not apply unless you name that config with `--config`.
+
 ### Inline disables
 
 Native lint reads two sets of comments, written as `//` or `/* */` except where
@@ -145,7 +169,8 @@ per diagnostic, and no summary line:
 ESLint's text, or null for the rules and messages in
 `scripts/native-message-exceptions.json`, such as those of typescript-eslint;
 `line`, `column` and `rule` are null for file-level
-errors such as an unreadable file, which carry a `message`. Parse errors have
+errors such as an unreadable file, and for the warning about a file that is
+skipped, which carry a `message`. Parse errors have
 `line` and `column`, `rule` null, and a `message`. The exit code is the
 same as for text output. This shape is not the JS CLI's `--json` output, which
 is an array of `{file, diagnostics}` objects with numeric severities (1 warning,
@@ -247,11 +272,13 @@ ranges of a parenthesized expression can differ. The flag requires Node.js
 and is available for `lint` without `--fix`.
 
 `bin/ez.js lint` exits 0 for clean or warning-only results, 1 for lint
-errors, and 2 for invalid input or run failures, including missing paths,
-bad configs, unknown configured rules, and invalid rule severities. Other
+errors and for files and directories that cannot be read, and 2 for invalid
+input or run failures, including missing paths, directories in `node_modules`
+or `.git`, bad configs, unknown configured rules, and invalid rule severities. Other
 commands retain exit 1 for usage errors. Literal missing paths fail; unmatched
 glob patterns currently select no files and succeed without diagnostics. The native `--lint` CLI exits 0 for clean or warning-only results,
-1 for lint errors and files that do not parse, and 2 for invalid input (unknown rules, missing paths,
+1 for lint errors, files that do not parse, and files and directories that cannot be read,
+and 2 for invalid input (unknown rules, missing paths, directories in `node_modules` or `.git`,
 unreadable or invalid configs, and missing flag arguments).
 `--config` cannot be combined with `--rule` or `--no-config`.
 

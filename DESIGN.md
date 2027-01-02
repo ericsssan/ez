@@ -750,7 +750,7 @@ ez/
 
 ### v0.4 — Parallelism + 100 Rules
 - std.Thread.Pool file-level parallelism
-- File discovery with gitignore support
+- File discovery that follows ESLint, which does not read `.gitignore`
 - Block-buffered diagnostic output
 - 100 rules across correctness/suspicious/style categories
 
