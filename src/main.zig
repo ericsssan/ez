@@ -473,7 +473,6 @@ fn lintSingleFile(
 
     var sem_result = try semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &tree, .{
         .build_parents = true,
-        .build_ref_ranges = linter.configNeedsRefRanges(config),
     });
     defer sem_result.deinit(allocator);
     try type_refs.rebind(allocator, &tree, &sem_result);
