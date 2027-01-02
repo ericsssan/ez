@@ -39,6 +39,7 @@ const FLOATING_PROMISES = "no-floating-promises";
  * Matches ESLint: only "no config found during auto-discovery" returns null
  * (the caller falls back to the default rules). An explicit `configFile`
  * that does not exist, or any config that throws while loading, is an error.
+ * A config exported as a promise is awaited.
  */
 async function _loadFlatConfig(configFile, cwd) {
   const candidates = configFile
@@ -54,10 +55,10 @@ async function _loadFlatConfig(configFile, cwd) {
       // ESM config: use dynamic import
       if (p.endsWith(".mjs") || p.endsWith(".js")) {
         const mod = await import(p);
-        return { config: Object.hasOwn(mod, "default") ? mod.default : mod, path: p };
+        return { config: await (Object.hasOwn(mod, "default") ? mod.default : mod), path: p };
       }
       // CJS config
-      return { config: require(p), path: p };
+      return { config: await require(p), path: p };
     } catch (e) {
       const err = new Error(`Failed to load config file ${p}: ${e && e.message ? e.message : e}`);
       err.cause = e;
@@ -317,16 +318,18 @@ function _parserName(parser) {
 }
 
 const _MINIMATCH_OPTS = { dot: true };
+// The result says whether the path matches the pattern without its leading "!".
+const _NEGATED_OPTS = { dot: true, flipNegate: true };
 // A pattern ez can't evaluate: the entry is treated as matching.
 class _Unevaluable extends Error {}
 
-function _matchPattern(abs, rel, pattern) {
+function _matchPattern(abs, rel, pattern, options = _MINIMATCH_OPTS) {
   if (typeof pattern === "string") {
     const p = pattern.startsWith("./") ? pattern.slice(2) : pattern.startsWith("!./") ? `!${pattern.slice(3)}` : pattern;
-    return minimatch(rel, p, _MINIMATCH_OPTS);
+    return minimatch(rel, p, options);
   }
   if (typeof pattern === "function") {
-    try { return !!pattern(abs); } catch { throw new _Unevaluable(); }
+    try { return !!pattern(abs); } catch (e) { throw new _Unevaluable(`A pattern function of the config failed for '${abs}': ${e?.message || e}`); }
   }
   throw new _Unevaluable();
 }
@@ -339,8 +342,8 @@ function _matchesFiles(abs, rel, files) {
 /** ESLint's `ignores`: in order, a `!pattern` un-ignores what an earlier pattern ignored. */
 function _matchesIgnores(abs, rel, ignores, ignored = false) {
   for (const p of ignores) {
-    if (typeof p === "string" && p.startsWith("!")) {
-      if (ignored) ignored = !_matchPattern(abs, rel, p.slice(1));
+    if (typeof p === "string" && /^(\.\/)?!/.test(p)) {
+      if (ignored) ignored = !_matchPattern(abs, rel, p, _NEGATED_OPTS);
     } else if (!ignored) {
       ignored = _matchPattern(abs, rel, p);
     }

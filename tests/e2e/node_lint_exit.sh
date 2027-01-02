@@ -138,4 +138,27 @@ printf 'module.exports = [{ignores:[".cache/","**/*.d.ts","**/*.gen.js","!src/ke
 fixed=$(cd "$TMP" && grep -l 'x === 1' fix/src/*.js fix/.cache/release/y.cjs fix/types/t.d.ts fix/.git/h.js fix/node_modules/p/i.js outside.js | tr '\n' ' ')
 [ "$fixed" = 'fix/src/a.js fix/src/keep.gen.js ' ] || { echo "Fixed: $fixed"; cat "$TMP/out"; exit 1; }
 grep -Fq 'File ignored because of a matching ignore pattern.' "$TMP/out"
+
+# A config exported as a promise, or another thenable, is awaited.
+mkdir -p "$TMP/async/gen"
+CONFIG='[{ignores:["gen/"]},{rules:{yoda:"error"}}]'
+async_config() { # <exit code> <file name> <source>
+  local actual=0
+  for file in a.js gen/g.js; do printf 'var a = 1; if (1 === a) {}\n' > "$TMP/async/$file"; done
+  rm -f "$TMP"/async/eslint.config.*
+  printf '%s\n' "$3" > "$TMP/async/$2"
+  (cd "$TMP/async" && "$NODE" "$ROOT/bin/ez.js" lint --fix . > "$TMP/out" 2>&1) || actual=$?
+  fixed=$(cd "$TMP/async" && grep -l 'a === 1' a.js gen/g.js | tr '\n' ' ')
+  [ "$actual" -eq "$1" ] || { echo "Expected exit $1, got $actual: $3"; cat "$TMP/out"; exit 1; }
+}
+for config in "eslint.config.mjs|export default Promise.resolve($CONFIG)" "eslint.config.cjs|module.exports = Promise.resolve($CONFIG)" \
+  "eslint.config.mjs|export default { then(done) { done($CONFIG) } }"; do
+  async_config 0 "${config%%|*}" "${config#*|}"
+  [ "$fixed" = 'a.js ' ] || { echo "Fixed '$fixed' with $config"; exit 1; }
+done
+for config in 'eslint.config.mjs|export default Promise.reject(new Error("no plugin"))' 'eslint.config.cjs|module.exports = Promise.reject(new Error("no plugin"))'; do
+  async_config 2 "${config%%|*}" "${config#*|}"
+  [ -z "$fixed" ] || { echo "Fixed '$fixed' with $config"; exit 1; }
+  grep -q 'Failed to load config file .*eslint.config.*: no plugin' "$TMP/out"
+done
 echo 'Node file search tests passed'

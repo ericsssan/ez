@@ -65,6 +65,10 @@ const CASES = {
   "! on a file": [{ ignores: ["**/*.js", "!a.js"] }],
   "! in a later entry": [{ ignores: ["**/dist/"] }, { ignores: ["!pkg/dist/"] }],
   "! before the pattern": [{ ignores: ["!a.js", "**/*.js"] }],
+  "!! turns the meaning twice": [{ ignores: ["dist/**", "!!a.js"] }],
+  "!! before a group": [{ ignores: ["pkg/**", "!!(*.ts)"] }],
+  "./ before !": [{ ignores: ["./!(dist)"] }, { ignores: ["**/*.js", "./!a.js"] }],
+  "only the first ./ is removed": [{ ignores: ["././a.js", "**/*.ts", "./!./types/t.d.ts"] }],
   "a named entry": [{ name: "global", ignores: ["pkg/"] }],
   "an entry with more keys is not global": [{ ignores: ["pkg/**"], rules: {} }],
   "a base path": [{ basePath: "pkg", ignores: ["dist/", "a.js"] }],
@@ -88,6 +92,13 @@ test("global ignores that are not a list of patterns fail the run", async () => 
     await expect(lint([root], { configFile: path.join(root, "bad.cjs") })).rejects.toThrow("Invalid config ignores");
     rmSync(path.join(root, "bad.cjs"));
   }
+});
+
+test("an ignores function that throws fails the run with the cause", async () => {
+  const configFile = path.join(root, "throws.cjs");
+  writeFileSync(configFile, "module.exports = [{ ignores: [file => file.no.such] }];");
+  await expect(lint([path.join(root, "a.js")], { configFile, cwd: root })).rejects.toThrow(/failed for '.*a\.js': .*(such|undefined)/);
+  rmSync(configFile);
 });
 
 test("naming an ignored directory fails with its path", async () => {
