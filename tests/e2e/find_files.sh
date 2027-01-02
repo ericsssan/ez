@@ -58,10 +58,38 @@ for target in node_modules node_modules/p .git; do
 done
 # Only the part of the path below the working directory counts.
 (cd node_modules/p && check 0 'i.js' .)
+check 0 'src/a.js' src/
+check 0 'src/a.js' src//
+check 0 './src/a.js' ./src
+
+# With a config, the part below the directory of the nearest one counts, with
+# and without patterns in it.
+mkdir "$TMP/other"
+for patterns in '' '"exclude":["none/**"],'; do
+  config="{$patterns\"rules\":{\"no-debugger\":\"warn\"}}"
+  echo "$config" > node_modules/p/ez.config.json
+  lists() {
+    local files=$1
+    shift
+    run_e2e "$BIN" --lint --format=json "$@" > "$TMP/out" 2> "$TMP/err"
+    [ "$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).map(d => d.rule || "ignored").join(" ")' "$TMP/out")" = "$files" ] || fail "Expected '$files': $*"
+  }
+  lists no-debugger node_modules/p/i.js
+  (cd "$TMP/other" && lists no-debugger ../project/node_modules/p/i.js)
+  (cd node_modules/p && lists no-debugger .)
+  rm node_modules/p/ez.config.json
+  echo "$config" > ez.config.json
+  lists ignored node_modules/p/i.js
+  (cd "$TMP/other" && lists ignored ../project/node_modules/p/i.js)
+  (cd node_modules/p && lists ignored i.js)
+  rm ez.config.json
+done
 
 # Links are not followed, so a loop ends. A named link is.
 ln -s .. src/up
 ln -s ../x.js src/linked
+add "$TMP/other/o.js"
+ln -s ../../other/o.js src/link.js
 check 0 "$all" .
 check 0 'src/linked/in.js' src/linked
 
@@ -87,6 +115,10 @@ lint_config() {
   [ "$status" -eq "$expected" ] || fail "Expected exit $expected, got $status: exclude $2"
 }
 lint_config 0 'b/**'
-lint_config 1 'b/*'
-lint_config 1 'b/**/*.ts'
+lint_config 0 'b/**/*'
+lint_config 0 '**/b/**'
+for part in 'b/*' 'b/**/*.ts' 'b/*/*' 'b/*/**' '*/*/*' '*/*/**' 'b/?/**'; do
+  lint_config 1 "$part"
+  grep -Fxq "Error reading directory 'b': error.AccessDenied" "$TMP/err" || fail "Not named: exclude $part"
+done
 echo 'File search tests passed'

@@ -5,6 +5,7 @@ const stat_size = @import("stat_size.zig");
 const Io = std.Io;
 const Language = @import("es_parser").token.Language;
 const Config = @import("../linter/config.zig").Config;
+const nearestConfigDirectory = @import("../linter/config_resolver.zig").nearestConfigDirectory;
 
 /// The one place that decides which files are linted. Directory arguments are
 /// searched recursively for source files, without following symbolic links. As
@@ -16,6 +17,9 @@ pub const FileDiscovery = struct {
     /// Arguments and directories to report on that are not in `files`.
     problems: std.ArrayList(Problem) = .empty,
     config: ?*const Config = null,
+    /// Whether `node_modules` and `.git` count from the directory of the config
+    /// nearest to an argument, as in ESLint, and not from the working directory.
+    use_nearest_config: bool = false,
     cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
     cwd: []const u8 = "",
     relative: std.ArrayList(u8) = .empty,
@@ -82,14 +86,11 @@ pub const FileDiscovery = struct {
         try self.problems.append(self.allocator, .{ .path = owned, .message = message, .err = err });
     }
 
-    /// An unreadable directory is a problem, unless the config leaves out all of it.
+    /// An unreadable directory is a problem, unless the config surely leaves out
+    /// everything in it.
     fn addUnreadableDirectory(self: *FileDiscovery, io: Io, path: []const u8, err: anyerror) !void {
         if (self.config) |config| {
-            const relative = try self.relativePath(io, path);
-            // Names that only a wildcard for everything below can match.
-            const below = try std.mem.concat(self.allocator, u8, &.{ relative, "/\x00/\x00" });
-            defer self.allocator.free(below);
-            if (config.excludes(below)) return;
+            if (config.excludesAllBelow(try self.relativePath(io, config.pattern_base orelse ".", path))) return;
         }
         try self.addProblem(path, "could not read directory", err);
     }
@@ -106,6 +107,8 @@ pub const FileDiscovery = struct {
         var path: std.ArrayList(u8) = .empty;
         defer path.deinit(self.allocator);
         if (!std.mem.eql(u8, base_path, ".")) try path.appendSlice(self.allocator, base_path);
+        // The separator is added below, except after the root directory.
+        while (path.items.len > 1 and path.getLast() == '/') path.items.len -= 1;
 
         const root = Io.Dir.cwd().openDir(io, base_path, .{ .iterate = true }) catch |err|
             return self.addUnreadableDirectory(io, base_path, err);
@@ -127,7 +130,7 @@ pub const FileDiscovery = struct {
                 _ = levels.pop();
                 continue;
             };
-            if (path.items.len > 0) try path.append(self.allocator, '/');
+            if (path.items.len > 0 and path.getLast() != '/') try path.append(self.allocator, '/');
             try path.appendSlice(self.allocator, entry.name);
 
             const is_source = hasJsExtension(entry.name);
@@ -159,10 +162,17 @@ pub const FileDiscovery = struct {
             std.debug.print("ez: skipping '{f}' (not a recognized source file or directory)\n", .{escaped(path)});
             return;
         }
-        var parts = std.mem.splitScalar(u8, try self.relativePath(io, path), '/');
-        const skipped = while (parts.next()) |part| {
-            if (isSkippedDirectory(part)) break part;
-        } else null;
+        var skipped = skippedPart(try self.relativePath(io, "/", path));
+        if (skipped != null) {
+            var base: []const u8 = ".";
+            const absolute = try std.fs.path.resolvePosix(self.allocator, &.{ self.cwd, path });
+            defer self.allocator.free(absolute);
+            if (self.use_nearest_config) {
+                const start = if (is_directory) absolute else std.fs.path.dirnamePosix(absolute).?;
+                base = try nearestConfigDirectory(self.allocator, io, start) orelse ".";
+            }
+            skipped = skippedPart(try self.relativePath(io, base, path));
+        }
 
         if (is_directory) {
             if (skipped != null) return error.DirectoryIgnored;
@@ -189,16 +199,15 @@ pub const FileDiscovery = struct {
     fn configIgnoreReason(self: *FileDiscovery, io: Io, path: []const u8) !?[]const u8 {
         const config = self.config orelse return null;
         if (!config.hasPatterns()) return null;
-        const relative = try self.relativePath(io, path);
+        const relative = try self.relativePath(io, config.pattern_base orelse ".", path);
         if (config.shouldLintFile(relative)) return null;
         return if (config.excludes(relative)) ignored_by_pattern else "File ignored because no matching configuration was supplied.";
     }
 
-    /// `path` as the patterns of the config see it. Keep the original for IO
-    /// and diagnostics. Valid until the next call.
-    fn relativePath(self: *FileDiscovery, io: Io, path: []const u8) ![]const u8 {
+    /// `path` as seen from `base`. Keep the original for IO and diagnostics.
+    /// Valid until the next call.
+    fn relativePath(self: *FileDiscovery, io: Io, base: []const u8, path: []const u8) ![]const u8 {
         if (self.cwd.len == 0) self.cwd = self.cwd_buf[0..try std.process.currentPath(io, &self.cwd_buf)];
-        const base = if (self.config) |config| config.pattern_base orelse "." else ".";
         self.relative.clearRetainingCapacity();
         try std.fs.path.relativeAppendPosix(self.allocator, &self.relative, self.cwd, base, path);
         return self.relative.items;
@@ -328,6 +337,13 @@ const SourceType = enum { script, module, commonjs };
 fn sourceType(value: ?*const std.json.Value) ?SourceType {
     const field = jsonField(value, "sourceType") orelse return null;
     return if (field.* == .string) std.meta.stringToEnum(SourceType, field.string) else null;
+}
+
+fn skippedPart(path: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    return while (parts.next()) |part| {
+        if (isSkippedDirectory(part)) break part;
+    } else null;
 }
 
 /// Directories that ESLint ignores by default, too.

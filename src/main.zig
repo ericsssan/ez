@@ -221,6 +221,7 @@ pub fn main(init: std.process.Init) !void {
         var discovery = FileDiscovery.init(allocator);
         defer discovery.deinit();
         discovery.config = resolved_config;
+        discovery.use_nearest_config = !no_config and rule_filter == null and config_path == null and !eslint_compat_mode;
 
         for (paths) |path| {
             discovery.addPath(io, path) catch |err| switch (err) {
