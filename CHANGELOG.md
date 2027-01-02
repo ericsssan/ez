@@ -34,6 +34,8 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 - `ez --lint` skips `node_modules` and `.git`, as ESLint does. It linted both
   when they were in a directory it was given. A file in them that you name gets
   a warning instead, and a directory in them exits 2.
+- `ez --lint` no longer reads `.gitignore`. It never skipped a file because of
+  it; list such paths under `exclude`.
 - A single file that the `exclude` or `include` of the config leaves out is no
   longer linted when you name it. It gets ESLint's "File ignored" warning, also
   in a list of files, where it was dropped without a message.
@@ -42,9 +44,14 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
   not be read ended the search, so files after it were not linted and the run
   could pass.
 - `ez --lint x.js` lints the files in `x.js` when it is a directory.
-- `bin/ez.js lint`, with and without `--fix`, finds files by the rules of the
-  native CLI. It now also lints hidden directories and `.d.ts` files, no longer
-  lints linked files in a directory, and reports what it cannot read.
+- `bin/ez.js lint`, with and without `--fix`, and `lint()` and `fix()` of the
+  JavaScript API find files by the rules of the native CLI. They now also take
+  hidden directories and `.d.ts` files, no longer take linked files in a
+  directory, and report what they cannot read. A file in `node_modules` or `.git`
+  that you name is no longer linted or fixed and gets a warning. Naming a
+  directory in them fails: the CLI exits 2 and the API throws.
+- They also apply the `ignores` of config entries that have nothing else, as
+  ESLint does. Such files were linted, and changed by `--fix`.
 - `--profile-phases` no longer crashes when a run takes less than a millisecond.
 - The text output of the Node.js CLI also escapes line separators, text
   direction characters, and zero-width spaces and joiners (#30).
