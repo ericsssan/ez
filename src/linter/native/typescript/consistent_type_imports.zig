@@ -29,7 +29,6 @@ pub const meta = RuleMeta{
 };
 
 pub const needs_semantic = true;
-pub const needs_ref_ranges = true;
 
 pub const relevant_tags = [_]Node.Tag{ .import_decl, .ts_import_type };
 

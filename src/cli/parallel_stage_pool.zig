@@ -264,7 +264,6 @@ fn handleSemAndRules(ctx: *PoolCtx, file_idx: u32) void {
     var sem_result = if (linter_mod.needsSemantic(ctx.runner.config))
         semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{
             .build_parents = true,
-            .build_ref_ranges = linter_mod.configNeedsRefRanges(ctx.runner.config),
         }) catch {
             ctx.runner.appendFileError(state.file_path, "semantic analysis failed");
             return;

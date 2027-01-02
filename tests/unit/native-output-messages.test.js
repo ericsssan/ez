@@ -67,9 +67,7 @@ function compare(list) {
       writeFileSync(join(cwd, "ez.config.json"), JSON.stringify({
         languageOptions,
         categories: { correctness: "off", suspicious: "off", style: "off" },
-        // ez collects the references that no-unassigned-vars reads only when
-        // consistent-type-imports is on.
-        rules: { "consistent-type-imports": "warn", ...rules },
+        rules,
       }));
       const names = group.map((c, i) => {
         const jsx = c.languageOptions.parserOptions?.ecmaFeatures?.jsx;

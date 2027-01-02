@@ -1129,7 +1129,6 @@ pub const ParallelRunner = struct {
         var sem_result = if (linter_mod.needsSemantic(self.config))
             semantic_mod.SemanticAnalyzer.analyzeWithOptions(arena, &tree, .{
                 .build_parents = true,
-                .build_ref_ranges = linter_mod.configNeedsRefRanges(self.config),
             }) catch {
                 self.appendFileError(file_path, "semantic analysis failed");
                 return;

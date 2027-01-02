@@ -3438,7 +3438,7 @@ pub const LintContext = struct {
     /// e.g. `const r = RegExp; r` resolves to "RegExp" for callers like
     /// isGlobalRegExpCall.  Returns false for non-Identifier, non-const-
     /// effective bindings, or chains beyond one hop.
-    pub fn identifierResolvesToGlobal(self: *const LintContext, id: NodeIndex, target_name: []const u8) bool {
+    pub fn identifierResolvesToGlobal(self: *const LintContext, id: NodeIndex, target_name: []const u8, follow_written: bool) bool {
         if (id == .none) return false;
         if (self.ast.nodeTag(id) != .identifier) return false;
         const ref_id = self.nodeRefId(id);
@@ -3447,8 +3447,8 @@ pub const LintContext = struct {
         if (sym_id == .none) return false;
         const kind = self.semantic.symbols.getBindingKind(sym_id);
         const is_const_kind = kind == .@"const" or kind == .import_binding;
-        if (!is_const_kind) {
-            if (kind != .let and kind != .@"var") return false;
+        if (!is_const_kind and kind != .let and kind != .@"var") return false;
+        if (!is_const_kind and !follow_written) {
             const range = self.semantic.symbols.getRefRange(sym_id);
             const sym_refs = self.semantic.ref_by_sym[range.start..range.end];
             for (sym_refs) |rid| {
@@ -11524,7 +11524,7 @@ pub const LintContext = struct {
     }
 
     pub fn checkUselessBackrefCall(self: *const LintContext, node: NodeIndex) void {
-        if (!self.isGlobalRegExpCall(node)) return;
+        if (!self.isTrackedRegExpCall(node)) return;
         const data = self.ast.nodeData(node);
         if (data.rhs == .none) return;
         const range = self.extraData(SubRange, @intFromEnum(data.rhs));
@@ -12920,6 +12920,15 @@ pub const LintContext = struct {
     /// `globalThis.RegExp` / `window.RegExp` / `self.RegExp`.  Honours
     /// parenthesised callees and respects explicit globals-off opt-outs.
     pub fn isGlobalRegExpCall(self: *const LintContext, node: NodeIndex) bool {
+        return self.isRegExpCall(node, false);
+    }
+
+    /// Also takes an alias that is written again, as ESLint's ReferenceTracker does.
+    fn isTrackedRegExpCall(self: *const LintContext, node: NodeIndex) bool {
+        return self.isRegExpCall(node, true);
+    }
+
+    fn isRegExpCall(self: *const LintContext, node: NodeIndex, follow_written: bool) bool {
         const tag = self.ast.nodeTag(node);
         if (tag != .call_expr and tag != .new_expr) return false;
         const callee = self.nodeSkipGrouping(self.ast.nodeData(node).lhs);
@@ -12931,7 +12940,7 @@ pub const LintContext = struct {
                 return !self.globalIsExplicitlyDisabled("RegExp");
             }
             // Follow an effective-const alias one hop: `const r = RegExp; new r(...)`.
-            if (self.identifierResolvesToGlobal(callee, "RegExp")) {
+            if (self.identifierResolvesToGlobal(callee, "RegExp", follow_written)) {
                 return !self.globalIsExplicitlyDisabled("RegExp");
             }
             return false;
@@ -12949,8 +12958,18 @@ pub const LintContext = struct {
         return false;
     }
 
+    /// The initializer of the variable `id` names, even if the variable is
+    /// written again: ESLint's ReferenceTracker follows such an alias.
+    pub fn declaredInitializerOf(self: *const LintContext, id: NodeIndex) ?NodeIndex {
+        const decl = self.declOf(id) orelse return null;
+        const parent = self.parentOf(decl);
+        if (parent == .none or self.ast.nodeTag(parent) != .declarator) return null;
+        const init = self.ast.nodeData(parent).rhs;
+        return if (init == .none) null else init;
+    }
+
     pub fn checkMisleadingCharClassCall(self: *const LintContext, node: NodeIndex) void {
-        if (!self.isGlobalRegExpCall(node)) return;
+        if (!self.isTrackedRegExpCall(node)) return;
         const data = self.ast.nodeData(node);
         if (data.rhs == .none) return;
         const range = self.extraData(SubRange, @intFromEnum(data.rhs));

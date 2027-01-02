@@ -16,6 +16,18 @@ First release, to be tagged 0.1.0 (the tag does not exist yet). It contains:
 
 ### Changes
 
+- The `ez` binary now gives every rule the references to each variable. It
+  collected them only when `consistent-type-imports` was on, so without that rule
+  other rules missed writes. `no-unassigned-vars`, `no-loop-func` and
+  `no-shadow-restricted-names` can now report more. `for-direction`,
+  `no-control-regex`, `no-invalid-regexp`, `no-misleading-character-class`,
+  `no-useless-backreference`, `no-unnecessary-condition`,
+  `prefer-string-starts-ends-with` and `unbound-method` can now report less, as
+  they no longer take a reassigned `let` or `var` for a constant.
+  `restrict-template-expressions` and `strict-boolean-expressions` read the same
+  values and can differ too. With `consistent-type-imports` on,
+  `no-misleading-character-class`, `no-obj-calls` and `no-useless-backreference`
+  can report more: they follow a reassigned alias, as ESLint does.
 - The `ez` binary prints ESLint 10.16.0's message for most core rules. The text
   output of `ez --lint` changed from `file:line:col: severity(rule)` to
   `file:line:col: severity: message (rule)`, and `message` in the JSON output

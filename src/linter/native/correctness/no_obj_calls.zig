@@ -119,7 +119,7 @@ pub fn runOnSymbols(ctx: *const LintContext) void {
                     const is_call = (pt == .call_expr or pt == .optional_call_expr or pt == .new_expr) and
                         ctx.calleeOf(parent) == ref_identifier;
                     if (is_call) {
-                        if (ctx.constInitializerOf(ref_identifier)) |init| {
+                        if (ctx.declaredInitializerOf(ref_identifier)) |init| {
                             if (exprIsNonCallableGlobal(init, ctx)) {
                                 ctx.reportWithMessageId(parent, "unexpectedRefCall");
                             }
